@@ -1,0 +1,14 @@
+name = "btc-codec-lean"
+version = "0.1.0"
+defaultTargets = ["BtcCodec", "codec-vectors", "axiom-audit"]
+
+[[lean_lib]]
+name = "BtcCodec"
+
+[[lean_exe]]
+name = "codec-vectors"
+root = "VectorsMain"
+
+[[lean_exe]]
+name = "axiom-audit"
+root = "BtcCodec.AxiomAudit"

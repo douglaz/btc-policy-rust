@@ -1,0 +1,13 @@
+{"version": "1.2.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "«btc-codec»",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "packages/btc-codec-lean",
+   "configFile": "lakefile.toml"}],
+ "name": "«policy-kernel»",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

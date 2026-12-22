@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Planted negative controls proving Lean proofs and axiom audit reject broken semantics."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LEAN_DIR = ROOT / "lean"
+
+
+def run_control(
+    name: str,
+    rel_file: str,
+    old: str,
+    new: str,
+    cmd: list[str],
+    expected_substr: str,
+) -> None:
+    with tempfile.TemporaryDirectory(prefix=f"ctrl-{name}-") as td:
+        work = Path(td) / "lean"
+        shutil.copytree(LEAN_DIR, work, symlinks=True)
+        target = work / rel_file
+        src = target.read_text()
+        if old not in src:
+            raise RuntimeError(f"[{name}] mutation anchor not found in {rel_file}")
+        target.write_text(src.replace(old, new, 1))
+        res = subprocess.run(
+            cmd,
+            cwd=work,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if res.returncode == 0:
+            raise RuntimeError(
+                f"[{name}] NEGATIVE CONTROL FAILED: mutated code passed!\n{res.stdout}"
+            )
+        if expected_substr not in res.stdout:
+            raise RuntimeError(
+                f"[{name}] failed with unexpected error (expected {expected_substr!r}):\n{res.stdout}"
+            )
+        print(f"CONTROL PASS (rejected as expected): {name}")
+
+
+def main() -> int:
+    controls = [
+        (
+            "flat-dust-floor",
+            "PolicyCore/Machine.lean",
+            "BtcCodec.aboveDust relay o && allAboveDust relay rest",
+            "decide (330 ≤ o.amount) && allAboveDust relay rest",
+            ["lake", "build", "PolicyProofs.CodecProofs"],
+            "CodecProofs",
+        ),
+        (
+            "reorg-budget-amplification",
+            "PolicyCore/Machine.lean",
+            "let keep := c.exposed || c.isActive windowSecs now || !evicted.contains c.txid",
+            "let keep := c.exposed || !evicted.contains c.txid",
+            ["lake", "build", "PolicyProofs.SafetyProofs"],
+            "SafetyProofs",
+        ),
+        (
+            "silence-armed-leak",
+            "PolicyCore/Machine.lean",
+            "            statusTag := 0\n            emittedSignatures := 0\n            pendingCount := st\x27.pending.length",
+            "            statusTag := if armed\x27 then 2 else 0\n            emittedSignatures := 0\n            pendingCount := st\x27.pending.length",
+            ["lake", "build", "PolicyProofs.SilenceProofs"],
+            "SilenceProofs",
+        ),
+        (
+            "spn26-dust-before-fee",
+            "PolicyCore/Machine.lean",
+            "  else if st.policy.maxFeeSats < fee then\n    mkRefusal .feeCapExceeded",
+            "  else if !allAboveDust st.policy.dustRelayFee outputs then\n    mkRefusal .dustOutput\n  else if st.policy.maxFeeSats < fee then\n    mkRefusal .feeCapExceeded",
+            ["lake", "build", "PolicyProofs.SafetyProofs"],
+            "SafetyProofs",
+        ),
+        (
+            "sorry-axiom-plant",
+            "PolicyProofs/SafetyProofs.lean",
+            "  cases a with\n  | signRequest txid txClass outputs fee verdict now =>\n      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]",
+            "  sorry\n/-",
+            ["bash", "-c", "lake build PolicyProofs PolicyAudit && lake exe policy-audit"],
+            "forbidden axiom",
+        ),
+    ]
+    # Note: for sorry-axiom-plant, close the block comment cleanly inside SafetyProofs.lean
+    for name, rel_file, old, new, cmd, expected in controls:
+        if name == "sorry-axiom-plant":
+            old = (
+                "theorem law2_lockdown_irreversible (st : NodeState) (a : Action) (hl : st.lockedDown = true) :\n"
+                "    (step st a).state.lockedDown = true := by\n"
+                "  cases a with\n"
+                "  | signRequest txid txClass outputs fee verdict now =>\n"
+                "      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]\n"
+                "  | tick now =>\n"
+                "      by_cases hp : st.poisoned = true <;> simp [step, stepTick, hp, hl]\n"
+                "  | chainReorg newHeight evicted now =>\n"
+                "      by_cases hp : st.poisoned = true <;> simp [step, stepReorg, hp, hl]\n"
+                "  | poison =>\n"
+                "      simp [step, stepPoison]"
+            )
+            new = (
+                "theorem law2_lockdown_irreversible (st : NodeState) (a : Action) (hl : st.lockedDown = true) :\n"
+                "    (step st a).state.lockedDown = true := by\n"
+                "  sorry"
+            )
+        run_control(name, rel_file, old, new, cmd, expected)
+    print(f"All {len(controls)} planted negative controls passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

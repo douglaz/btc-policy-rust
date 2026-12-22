@@ -1,0 +1,73 @@
+import Lean
+import Lean.Util.CollectAxioms
+import PolicyProofs
+import PolicyFfi
+
+open Lean
+
+private def allowedAxioms : List Name :=
+  [``propext, ``Classical.choice, ``Quot.sound]
+
+private def requiredTheorems : List Name :=
+  [ ``PolicyProofs.dust_p2wpkh_exact
+  , ``PolicyProofs.dust_p2wsh_exact
+  , ``PolicyProofs.dust_p2tr_exact
+  , ``PolicyProofs.dust_p2sh_exact
+  , ``PolicyProofs.dust_p2pkh_exact
+  , ``PolicyProofs.dust_op_return_zero
+  , ``PolicyProofs.allAboveDust_implies_mem
+  , ``PolicyProofs.law2_poison_irreversible
+  , ``PolicyProofs.law2_poison_no_effects
+  , ``PolicyProofs.law2_lockdown_irreversible
+  , ``PolicyProofs.law2_armed_irreversible
+  , ``PolicyProofs.law2_armed_never_authorizes_hot
+  , ``PolicyProofs.law4_reorg_never_amplifies_hot_budget
+  , ``PolicyProofs.law4_hot_admit_respects_caps
+  , ``PolicyProofs.law4_spn26_fee_before_dust
+  , ``PolicyProofs.law1_pre_horizon_step_silence
+  , ``PolicyProofs.law1_pre_horizon_trace_silence
+  , ``BtcCodec.bip143_all_signed_fields
+  , ``BtcCodec.parseTx_serializeSegwit
+  , ``BtcCodec.parseCompactSize_encodeCompactSize
+  ]
+
+def main : IO UInt32 := do
+  initSearchPath (← findSysroot)
+  let env ← importModules #[{ module := `PolicyProofs }, { module := `PolicyFfi }] {}
+  let ctx : Core.Context := { fileName := "<policy-audit>", fileMap := default }
+  let st : Core.State := { env := env }
+  let auditAction : CoreM (Bool × Nat × Nat) := do
+    let mut failed := false
+    let mut checkedReq : Nat := 0
+    for nm in requiredTheorems do
+      match env.find? nm with
+      | none =>
+          IO.eprintln s!"FAIL: missing required theorem {nm}"
+          failed := true
+      | some _ =>
+          let axioms ← collectAxioms nm
+          for ax in axioms do
+            if !allowedAxioms.contains ax then
+              IO.eprintln s!"FAIL: forbidden axiom {ax} in {nm}"
+              failed := true
+          checkedReq := checkedReq + 1
+    let mut checkedDecls : Nat := 0
+    for mod in env.header.modules, data in env.header.moduleData do
+      let m := mod.module
+      let inScope :=
+        (`PolicyCore).isPrefixOf m || (`PolicyProofs).isPrefixOf m ||
+        (`PolicyFfi).isPrefixOf m || (`BtcCodec).isPrefixOf m
+      if !inScope then continue
+      for nm in data.constNames do
+        checkedDecls := checkedDecls + 1
+        let axioms ← collectAxioms nm
+        for ax in axioms do
+          if !allowedAxioms.contains ax then
+            IO.eprintln s!"FAIL: forbidden axiom {ax} in {nm}"
+            failed := true
+    return (failed, checkedReq, checkedDecls)
+  let ((failed, checkedReq, checkedDecls), _) ← auditAction.toIO ctx st
+  if failed then
+    return 1
+  IO.println s!"policy-audit: PASS ({checkedReq} required theorems, {checkedDecls} scoped declarations, standard axioms only)"
+  return 0

@@ -1,0 +1,19 @@
+name = "policy-kernel"
+defaultTargets = ["PolicyCore", "PolicyProofs", "PolicyFfi", "policy-audit"]
+
+[[require]]
+name = "btc-codec"
+path = "packages/btc-codec-lean"
+
+[[lean_lib]]
+name = "PolicyCore"
+
+[[lean_lib]]
+name = "PolicyProofs"
+
+[[lean_lib]]
+name = "PolicyFfi"
+
+[[lean_exe]]
+name = "policy-audit"
+root = "PolicyAudit"

@@ -1,0 +1,7 @@
+/target/
+/lean/.lake/
+/lean/packages/btc-codec-lean/.lake/
+*.olean
+*.ilean
+*.trace
+__pycache__/
