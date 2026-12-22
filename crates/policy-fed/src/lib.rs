@@ -210,7 +210,7 @@ impl CarrierInbox {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerEndpoint {
     pub peer_id: u32,
     pub host_port: String,

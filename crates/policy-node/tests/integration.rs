@@ -106,7 +106,6 @@ fn chn19_script_specific_dust_thresholds() {
             fee: 500,
             verdict: PinVerdict::Normal,
             now: 1000,
-            sighash_hex: None,
         })
         .unwrap();
     assert!(!r_low.obs.accepted);
@@ -124,7 +123,6 @@ fn chn19_script_specific_dust_thresholds() {
             fee: 500,
             verdict: PinVerdict::Normal,
             now: 1000,
-            sighash_hex: None,
         })
         .unwrap();
     assert!(r_ok.obs.accepted);
@@ -142,7 +140,6 @@ fn chn19_script_specific_dust_thresholds() {
             fee: 500,
             verdict: PinVerdict::Normal,
             now: 1000,
-            sighash_hex: None,
         })
         .unwrap();
     assert_eq!(r_p2pkh_low.obs.refusal, Refusal::DustOutput);
@@ -158,7 +155,6 @@ fn chn19_script_specific_dust_thresholds() {
             fee: 500,
             verdict: PinVerdict::Normal,
             now: 1000,
-            sighash_hex: None,
         })
         .unwrap();
     assert!(r_p2pkh_ok.obs.accepted);
@@ -211,7 +207,6 @@ fn spn26_fee_before_dust_and_hot_caps_and_refresh_subordination() {
             fee: 5_001,
             verdict: PinVerdict::Normal,
             now: 1000,
-            sighash_hex: None,
         })
         .unwrap();
     assert!(!dual.obs.accepted);
@@ -229,7 +224,6 @@ fn spn26_fee_before_dust_and_hot_caps_and_refresh_subordination() {
             fee: 2_000,
             verdict: PinVerdict::Normal,
             now: 1000,
-            sighash_hex: None,
         })
         .unwrap();
     assert_eq!(over_tx.obs.refusal, Refusal::HotPerTxExceeded);
@@ -246,7 +240,6 @@ fn spn26_fee_before_dust_and_hot_caps_and_refresh_subordination() {
             fee: 1_000,
             verdict: PinVerdict::Normal,
             now: 1000,
-            sighash_hex: None,
         })
         .unwrap();
     assert!(first.obs.accepted);
@@ -302,7 +295,6 @@ fn reorg_non_amplification_and_speculative_rollback() {
             fee: 1_000,
             verdict: PinVerdict::Normal,
             now: 1000,
-            sighash_hex: None,
         })
         .unwrap();
     assert!(spec.obs.accepted);
@@ -323,7 +315,6 @@ fn reorg_non_amplification_and_speculative_rollback() {
             fee: 1_000,
             verdict: PinVerdict::Normal,
             now: 1000,
-            sighash_hex: None,
         })
         .unwrap();
     assert_eq!(committed.obs.remaining_hot_budget, 39_000);

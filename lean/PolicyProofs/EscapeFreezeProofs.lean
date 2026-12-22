@@ -65,19 +65,19 @@ theorem law1_freeze_pre_horizon_silence
   simp only [htwin.notPoisonA, htwin.notPoisonB, htwin.notLockA, htwin.notLockB,
     Bool.false_eq_true, ↓reduceIte, hinv]
   by_cases h3 : (v == .invalid) = true
-  · simp only [h3, ↓reduceIte]
+  · rw [if_pos h3, if_pos h3]
     exact ⟨by simp [hrem, hlen], htwin⟩
-  · simp only [h3, ↓reduceIte]
+  · rw [if_neg h3, if_neg h3]
     have hfilt := pendingShapeEq_filter_txid txid htwin.pendingEq
     have hflen := PendingShapeEq.length_eq hfilt
     refine ⟨?_, ?_⟩
     · simp [remainingHotBudget, htwin.policyEq, htwin.ledgerEq, hflen]
     · exact
         { policyEq := htwin.policyEq
-          notPoisonA := htwin.notPoisonA
-          notPoisonB := htwin.notPoisonB
-          notLockA := htwin.notLockA
-          notLockB := htwin.notLockB
+          notPoisonA := rfl
+          notPoisonB := rfl
+          notLockA := rfl
+          notLockB := rfl
           heightEq := htwin.heightEq
           ledgerEq := htwin.ledgerEq
           pendingEq := hfilt }

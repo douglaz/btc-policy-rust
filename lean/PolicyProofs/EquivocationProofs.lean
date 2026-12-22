@@ -46,8 +46,8 @@ theorem law3_recordSig_preserves_no_equivocation
           | tail _ htl2 => exact hinv t sh1 sh2 htl1 htl2
   | some prev =>
       by_cases heq : (prev == sighash) = true
-      · simp only [heq, ↓reduceIte]; exact hinv
-      · simp only [heq, ↓reduceIte]; exact hinv
+      · simp only [heq]; exact hinv
+      · simp only [heq]; exact hinv
 
 /-- Law 3e (Sign Log Monotonicity): Every previously recorded `(txid, sighash)` stays recorded
     after any subsequent `recordSigIfConsistent` call. -/
@@ -61,7 +61,7 @@ theorem law3_recordSig_monotone
       exact List.Mem.tail _ hmem
   | some prev =>
       by_cases heq : (prev == sighash) = true
-      · simp only [heq, ↓reduceIte]; intro entry hmem; exact hmem
-      · simp only [heq, ↓reduceIte]; intro entry hmem; exact hmem
+      · simp only [heq]; intro entry hmem; exact hmem
+      · simp only [heq]; intro entry hmem; exact hmem
 
 end PolicyProofs

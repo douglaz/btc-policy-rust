@@ -22,8 +22,8 @@ private theorem filterMap_length_le {α β : Type} (f : α → Option β) (xs : 
   | cons x rest ih =>
       dsimp only [List.filterMap, List.length_cons]
       cases f x with
-      | none => omega
-      | some _ => simp only [List.length_cons]; omega
+      | none => dsimp only; omega
+      | some _ => dsimp only [List.length_cons]; omega
 
 /-- Law 3a (Empty Quorum Impossible): For any threshold `t ≥ 1`, an empty receipt set
     never forms a valid threshold signing quorum. -/
@@ -99,15 +99,16 @@ theorem law4_hot_admit_preserves_window_bound
   dsimp only
   cases hcls : txClass
   · -- txClass = .hot
+    have hhot : (TxClass.hot == TxClass.hot) = true := rfl
     have hnot_gt : ¬ (st.policy.hotMaxWindow < activeHotSpend st.policy.hotWindowSecs now st.hotLedger + (sumOutputs outputs + fee)) := by
       intro hlt
       apply h6
-      simp [hcls, hlt]
+      simp [hcls, hhot, hlt]
     have hact : HotCharge.isActive st.policy.hotWindowSecs now
         { txid := txid, amount := sumOutputs outputs + fee, recordedAt := now, exposed := false } = true := by
       dsimp only [HotCharge.isActive]
       exact decide_eq_true (Nat.le_add_right now st.policy.hotWindowSecs)
-    simp only [beq_self_eq_true, ↓reduceIte, activeHotSpend, hact]
+    simp only [hhot, ↓reduceIte, activeHotSpend, hact]
     omega
   · -- txClass = .escape
     exact hbound

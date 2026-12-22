@@ -129,12 +129,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "policy-btc"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "policy-ffi",
+ "serde",
+ "serde_json",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "policy-crypto"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "hex",
  "hmac",
  "policy-ffi",
+ "serde",
+ "sha2",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "policy-fed"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hmac",
+ "policy-ffi",
+ "serde",
+ "serde_json",
  "sha2",
  "subtle",
  "zeroize",
@@ -152,10 +180,56 @@ name = "policy-node"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "policy-btc",
  "policy-crypto",
+ "policy-fed",
+ "policy-ffi",
+ "policy-operator",
+ "policy-wal",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "policy-operator"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "policy-btc",
+ "policy-crypto",
+ "policy-fed",
  "policy-ffi",
  "serde",
  "serde_json",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
+name = "policy-verify"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "policy-btc",
+ "policy-crypto",
+ "policy-ffi",
+ "policy-operator",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "policy-wal"
+version = "0.1.0"
+dependencies = [
+ "hmac",
+ "policy-ffi",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
  "zeroize",
 ]
 

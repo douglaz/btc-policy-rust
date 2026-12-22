@@ -18,16 +18,16 @@ theorem ceremony_valid_implies_blocking_minority_blocks
 theorem recovery_lock_rejects_disable_bit (csvBlocks low : Nat) (hlow : low < 2147483648) :
     recoverySequenceMatchesLock csvBlocks (2147483648 + low) = false := by
   dsimp only [recoverySequenceMatchesLock]
-  have hbit : ((2147483648 + low) / 2147483648) % 2 = 1 := by omega
   have hne : ¬ (((2147483648 + low) / 2147483648) % 2 = 0) := by omega
-  simp [hne]
+  rw [decide_eq_false hne]
+  rfl
 
 /-- BIP-68 time-based lock bit (bit 22) ALWAYS causes `recoverySequenceMatchesLock` to reject. -/
 theorem recovery_lock_rejects_time_bit (csvBlocks low : Nat) (hlow : low < 4194304) :
     recoverySequenceMatchesLock csvBlocks (4194304 + low) = false := by
   dsimp only [recoverySequenceMatchesLock]
-  have hbit : ((4194304 + low) / 4194304) % 2 = 1 := by omega
   have hne : ¬ (((4194304 + low) / 4194304) % 2 = 0) := by omega
-  simp [hne]
+  rw [decide_eq_false hne]
+  simp
 
 end PolicyProofs

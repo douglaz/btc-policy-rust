@@ -111,7 +111,7 @@ def main() -> int:
             "    else if txClass == .hot && st.policy.hotMaxWindow < activeHotSpend st.policy.hotWindowSecs now st.hotLedger + hotCharge then",
             "    else if false then",
             ["lake", "build", "PolicyProofs.ProvenanceProofs"],
-            "ProvenanceProofs",
+            "SafetyProofs",
         ),
         (
             "ceremony-zero-threshold",
@@ -127,7 +127,7 @@ def main() -> int:
             "  if st.poisoned then\n    { state := st",
             "  if st.poisoned then\n    { state := { st with poisoned := false }",
             ["lake", "build", "PolicyProofs.TraceProofs"],
-            "TraceProofs",
+            "SafetyProofs",
         ),
         (
             "carrier-clears-armed",
@@ -135,7 +135,7 @@ def main() -> int:
             "    | .heartbeat => st",
             "    | .heartbeat => { st with armed := false }",
             ["lake", "build", "PolicyProofs.FedTraceProofs"],
-            "FedTraceProofs",
+            "FederationProofs",
         ),
         (
             "quorum-ignores-threshold",
@@ -143,7 +143,7 @@ def main() -> int:
             "  decide (threshold ≤ countHotAuthNodes effss)",
             "  decide (0 ≤ countHotAuthNodes effss)",
             ["lake", "build", "PolicyProofs.FedTraceProofs"],
-            "FedTraceProofs",
+            "FederationProofs",
         ),
         (
             "freeze-clears-armed",
@@ -167,7 +167,7 @@ def main() -> int:
             "    let st' := { st with pending := pending', armed := armed', cutoffAt := cutoff' }",
             "    let st' := { st with pending := pending', armed := armed', cutoffAt := cutoff', hotLedger := [] }",
             ["lake", "build", "PolicyProofs.FreezeEscapeTraceProofs"],
-            "FreezeEscapeTraceProofs",
+            "EscapeFreezeProofs",
         ),
         (
             "escape-unlocks-state",

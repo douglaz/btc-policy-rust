@@ -45,7 +45,7 @@ theorem fed_trace_pre_horizon_silence
       dsimp only [List.map, stepFedTrace, FedPreHorizonTrace] at hpreA hpreB ⊢
       have h1 := fed_broadcast_pre_horizon_silence htwin hpreA.1 hpreB.1
       have hrest := ih h1.2 hpreA.2 hpreB.2
-      exact ⟨congrArg₂ List.cons h1.1 hrest.1, hrest.2⟩
+      exact ⟨by rw [h1.1, hrest.1], hrest.2⟩
 
 /-- Federation Trace Law 2 (Permanent Duress Quorum Block):
     Once fewer than `threshold` guardians remain unarmed (`nodes.length - armedCount nodes < t`),

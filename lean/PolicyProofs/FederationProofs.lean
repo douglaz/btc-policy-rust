@@ -46,7 +46,10 @@ theorem fed_hot_auth_plus_armed_le_total (nodes : List NodeState) (a : Action) :
   induction nodes with
   | nil => exact Nat.le_refl 0
   | cons st rest ih =>
-      dsimp only [stepBroadcast, countHotAuthNodes, armedCount, List.length_cons]
+      dsimp only [stepBroadcast]
+      rcases hrest : stepBroadcast rest a with ⟨sts', obss, effss⟩
+      simp only [hrest] at ih
+      dsimp only [countHotAuthNodes, armedCount, List.length_cons]
       by_cases ha : st.armed = true
       · have hno : hasHotAuth (step st a).effects = false :=
           hasHotAuth_false_of_all_false _ (law2_armed_never_authorizes_hot st a ha)
@@ -116,10 +119,10 @@ theorem fed_broadcast_pre_horizon_silence
   | nil =>
       exact ⟨rfl, FedTwinState.nil⟩
   | cons hnode hrest ih =>
-      have hstep := law1_pre_horizon_step_silence hnode hpreA.1 hpreB.1
+      have hstep := law1_pre_horizon_step_silence _ _ _ hnode hpreA.1 hpreB.1
       have htail := ih hpreA.2 hpreB.2
       dsimp only [stepBroadcast]
-      exact ⟨congrArg₂ List.cons hstep.1 htail.1, FedTwinState.cons hstep.2 htail.2⟩
+      exact ⟨by rw [hstep.1, htail.1], FedTwinState.cons hstep.2 htail.2⟩
 
 /-- NCH-21 Constant-Size Carrier Framing: every encoded carrier frame (heartbeat,
     duress arm, or lockdown) has exact length `carrierWireBytes` (512 bytes). -/
