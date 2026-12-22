@@ -127,8 +127,17 @@ impl GuardianNode {
                 _ => return Err("WAL genesis policy mismatch".into()),
             }
             for entry in &entries[1..] {
-                if let Some(act) = entry.to_action() {
-                    engine.step(&act).map_err(|e| e.to_string())?;
+                match entry {
+                    WalEntry::Carrier { tag, cutoff_at } => {
+                        engine
+                            .apply_carrier(*tag, *cutoff_at)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    other => {
+                        if let Some(act) = other.to_action() {
+                            engine.step(&act).map_err(|e| e.to_string())?;
+                        }
+                    }
                 }
             }
         }
@@ -179,8 +188,17 @@ impl GuardianNode {
                         });
                     }
                     for entry in &entries[1..] {
-                        if let Some(act) = entry.to_action() {
-                            engine.step(&act).map_err(|e| e.to_string())?;
+                        match entry {
+                            WalEntry::Carrier { tag, cutoff_at } => {
+                                engine
+                                    .apply_carrier(*tag, *cutoff_at)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            other => {
+                                if let Some(act) = other.to_action() {
+                                    engine.step(&act).map_err(|e| e.to_string())?;
+                                }
+                            }
                         }
                     }
                 }
@@ -299,9 +317,20 @@ impl GuardianNode {
             .receive(&wire)
             .map_err(|e| e.to_string())?;
 
-        // Propagate authenticated peer lockdown immediately via Poison/Lockdown fail-closed path.
-        if matches!(msg.signal, CarrierSignal::Lockdown) {
-            let _ = self.persist_and_step(&Action::Poison);
+        // Apply authenticated peer carrier transition directly inside verified Lean PolicyCore.
+        let (tag, cutoff_at) = match msg.signal {
+            CarrierSignal::Heartbeat => (0u8, 0u64),
+            CarrierSignal::DuressArm { cutoff_at } => (1u8, cutoff_at),
+            CarrierSignal::Lockdown => (2u8, 0u64),
+        };
+        if tag != 0 {
+            if let Some(wal) = self.wal.lock().unwrap().as_mut() {
+                wal.append(&WalEntry::Carrier { tag, cutoff_at })
+                    .map_err(|e| e.to_string())?;
+            }
+            self.engine
+                .apply_carrier(tag, cutoff_at)
+                .map_err(|e| e.to_string())?;
         }
 
         let summary = self.engine.summary(0).map_err(|e| e.to_string())?;

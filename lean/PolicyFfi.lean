@@ -160,4 +160,17 @@ def policyLeanBip143 (reqBytes : ByteArray) : ByteArray :=
   | Option.none => ByteArray.empty
   | some digest => ofListBytes digest
 
+@[export policy_lean_apply_carrier]
+def policyLeanApplyCarrier (st : NodeState) (tag : UInt8) (cutoffAt : UInt64) : NodeState :=
+  let kind : CarrierKind :=
+    match tag.toNat with
+    | 1 => .duressArm cutoffAt.toNat
+    | 2 => .lockdown
+    | _ => .heartbeat
+  applyCarrier st { senderId := 0, epoch := 0, kind := kind, payload := [] }
+
+@[export policy_lean_recovery_lock]
+def policyLeanRecoveryLock (csvBlocks : UInt32) (nSequence : UInt32) : UInt8 :=
+  if recoverySequenceMatchesLock csvBlocks.toNat nSequence.toNat then 1 else 0
+
 end PolicyFfi

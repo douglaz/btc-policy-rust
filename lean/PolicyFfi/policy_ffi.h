@@ -40,6 +40,11 @@ uint64_t policy_dust_threshold(const uint8_t *script, size_t script_len);
 /* Verified BIP-143 sighash computation via BtcCodec. */
 uint32_t policy_bip143_digest(const uint8_t *req, size_t req_len, uint8_t out_digest[32]);
 
+uint32_t policy_apply_carrier(const struct policy_session *prior,
+                              uint8_t tag, uint64_t cutoff_at,
+                              struct policy_session **next_session);
+uint8_t policy_recovery_lock_ok(uint32_t csv_blocks, uint32_t n_sequence);
+
 void policy_session_free(struct policy_session *session);
 void policy_bytes_free(uint8_t *bytes);
 

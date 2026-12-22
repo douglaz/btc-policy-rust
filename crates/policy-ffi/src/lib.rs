@@ -32,6 +32,13 @@ extern "C" {
     ) -> u32;
     fn policy_dust_threshold(script: *const u8, script_len: usize) -> u64;
     fn policy_bip143_digest(req: *const u8, req_len: usize, out_digest: *mut u8) -> u32;
+    fn policy_apply_carrier(
+        prior: *const PolicySession,
+        tag: u8,
+        cutoff_at: u64,
+        next: *mut *mut PolicySession,
+    ) -> u32;
+    fn policy_recovery_lock_ok(csv_blocks: u32, n_sequence: u32) -> u8;
     fn policy_session_free(session: *mut PolicySession);
     fn policy_bytes_free(bytes: *mut u8);
 }
@@ -416,6 +423,17 @@ enum WorkerCmd {
         req: Vec<u8>,
         tx: mpsc::SyncSender<Result<[u8; 32], FfiError>>,
     },
+    ApplyCarrier {
+        id: u64,
+        tag: u8,
+        cutoff_at: u64,
+        tx: mpsc::SyncSender<Result<(), FfiError>>,
+    },
+    RecoveryLock {
+        csv_blocks: u32,
+        n_sequence: u32,
+        tx: mpsc::SyncSender<bool>,
+    },
     DropSession {
         id: u64,
     },
@@ -529,6 +547,38 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                                 let _ = tx.send(Err(FfiError::Malformed(rc)));
                             }
                         }
+                        WorkerCmd::ApplyCarrier {
+                            id,
+                            tag,
+                            cutoff_at,
+                            tx,
+                        } => {
+                            let res = match sessions.get(&id).copied() {
+                                None => Err(FfiError::SessionNotFound),
+                                Some(prior) => {
+                                    let mut next: *mut PolicySession = std::ptr::null_mut();
+                                    let rc = unsafe {
+                                        policy_apply_carrier(prior, tag, cutoff_at, &mut next)
+                                    };
+                                    if rc != 0 || next.is_null() {
+                                        Err(FfiError::Malformed(rc))
+                                    } else {
+                                        unsafe { policy_session_free(prior) };
+                                        sessions.insert(id, next);
+                                        Ok(())
+                                    }
+                                }
+                            };
+                            let _ = tx.send(res);
+                        }
+                        WorkerCmd::RecoveryLock {
+                            csv_blocks,
+                            n_sequence,
+                            tx,
+                        } => {
+                            let ok = unsafe { policy_recovery_lock_ok(csv_blocks, n_sequence) } != 0;
+                            let _ = tx.send(ok);
+                        }
                         WorkerCmd::DropSession { id } => {
                             if let Some(old) = sessions.remove(&id) {
                                 unsafe { policy_session_free(old) };
@@ -580,6 +630,22 @@ impl PolicyEngine {
                 id: self.id,
                 act: encode_action(action),
                 commit,
+                tx,
+            })
+            .map_err(|_| FfiError::InitFailed(99))?;
+        rx.recv().map_err(|_| FfiError::InitFailed(99))?
+    }
+
+    /// Apply an authenticated peer Carrier transition directly inside verified Lean PolicyCore:
+    /// tag 0 = Heartbeat, tag 1 = DuressArm(cutoff_at), tag 2 = Lockdown.
+    pub fn apply_carrier(&self, tag: u8, cutoff_at: u64) -> Result<(), FfiError> {
+        let rt = runtime()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        rt.tx
+            .send(WorkerCmd::ApplyCarrier {
+                id: self.id,
+                tag,
+                cutoff_at,
                 tx,
             })
             .map_err(|_| FfiError::InitFailed(99))?;
@@ -641,4 +707,18 @@ pub fn bip143_digest(
         .send(WorkerCmd::Bip143 { req, tx })
         .map_err(|_| FfiError::InitFailed(99))?;
     rx.recv().map_err(|_| FfiError::InitFailed(99))?
+}
+
+/// Verified BIP-68 CSV recovery `nSequence` check executed directly by Lean `PolicyCore`.
+pub fn recovery_sequence_matches_lock(csv_blocks: u32, n_sequence: u32) -> Result<bool, FfiError> {
+    let rt = runtime()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    rt.tx
+        .send(WorkerCmd::RecoveryLock {
+            csv_blocks,
+            n_sequence,
+            tx,
+        })
+        .map_err(|_| FfiError::InitFailed(99))?;
+    rx.recv().map_err(|_| FfiError::InitFailed(99))
 }

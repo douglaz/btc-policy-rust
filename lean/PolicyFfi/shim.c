@@ -13,6 +13,8 @@ extern lean_obj_res policy_lean_step(lean_obj_arg state, lean_obj_arg act_bytes)
 extern lean_obj_res policy_lean_summary(lean_obj_arg state, uint64_t now);
 extern uint64_t policy_lean_dust(lean_obj_arg script_bytes);
 extern lean_obj_res policy_lean_bip143(lean_obj_arg req_bytes);
+extern lean_obj_res policy_lean_apply_carrier(lean_obj_arg state, uint8_t tag, uint64_t cutoff_at);
+extern uint8_t policy_lean_recovery_lock(uint32_t csv_blocks, uint32_t n_sequence);
 
 static lean_object *make_byte_array(const uint8_t *data, size_t len) {
     lean_object *ba = lean_alloc_sarray(1, len, len);
@@ -135,6 +137,22 @@ uint32_t policy_bip143_digest(const uint8_t *req, size_t req_len, uint8_t out_di
     memcpy(out_digest, lean_sarray_cptr(bytes), 32);
     lean_dec(bytes);
     return POLICY_OK;
+}
+
+uint32_t policy_apply_carrier(const struct policy_session *prior,
+                              uint8_t tag, uint64_t cutoff_at,
+                              struct policy_session **next_session) {
+    if (!prior || !next_session) return POLICY_MALFORMED;
+    *next_session = NULL;
+    lean_object *st_in = (lean_object *)prior;
+    lean_inc(st_in);
+    lean_object *st_out = policy_lean_apply_carrier(st_in, tag, cutoff_at);
+    *next_session = (struct policy_session *)st_out;
+    return POLICY_OK;
+}
+
+uint8_t policy_recovery_lock_ok(uint32_t csv_blocks, uint32_t n_sequence) {
+    return policy_lean_recovery_lock(csv_blocks, n_sequence);
 }
 
 void policy_session_free(struct policy_session *session) {

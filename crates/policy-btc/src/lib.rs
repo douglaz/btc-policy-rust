@@ -3,6 +3,8 @@
 //! Pure-std Bitcoin Core JSON-RPC client, watch-only UTXO scanner with `scantxoutset` fallback,
 //! chain-tip reorg tracker, and verified Lean `BtcCodec` dust/BIP-143 bridge.
 
+pub mod tx;
+
 use policy_ffi::{bip143_digest, dust_threshold, Action, TxOut};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

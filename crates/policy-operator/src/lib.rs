@@ -1,20 +1,24 @@
 #![forbid(unsafe_code)]
 
-//! Protocol v2 Operator Ceremony, WIR-43 Descriptor Backup, Spend/Refresh/Escape Pre-Validation,
-//! and Timelocked Recovery Kit (`btc-policy-operator-rs`).
+//! Protocol v2 Operator Ceremony, WIR-43 Descriptor Backup, Spend/Refresh/Freeze/Escape Orchestration,
+//! Timelocked Recovery Planning, and Retirement Kit (`btc-policy-operator-rs`).
 //!
-//! Parity targets with `btc-policy-lean`:
-//! - Strict V9 mainnet refusal gate on all non-approved networks.
-//! - WIR-43 checked `descriptor-backup.json` schema (`vault_descriptor` + `network` strictly).
-//! - Deterministic ceremony bundle sealing (`CeremonySpec -> SealedCeremony`).
-//! - BIP-68 CSV `nSequence` validation (`recovery_sequence_matches_lock`) matching Lean `PolicyCore`.
-//! - Core script-specific dust & fee-cap pre-validation before broadcasting to guardians.
+//! Zero duplicated consensus logic: BIP-68 CSV locktime checks and Bitcoin Core script-specific
+//! dust thresholds are delegated directly to verified Lean `PolicyCore` + `BtcCodec` via `policy-ffi`.
 
-use policy_ffi::{dust_threshold, PolicyConfig, TxOut};
+use policy_fed::{PeerEndpoint, QuorumCoordinator, QuorumResult};
+use policy_ffi::{
+    dust_threshold, recovery_sequence_matches_lock as lean_recovery_lock_ok, PolicyConfig,
+    StateSummary, TxClass, TxOut,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OperatorError {
@@ -25,6 +29,7 @@ pub enum OperatorError {
     InvalidRecoverySequence { required_csv: u32, got_nsequence: u32 },
     FeeExceedsCap { fee: u64, cap: u64 },
     DustOutput { index: usize, amount: u64, floor: u64 },
+    QuorumFailed(String),
     Io(String),
     Ffi(String),
 }
@@ -47,7 +52,6 @@ pub fn validate_non_mainnet(network: &str) -> Result<String, OperatorError> {
     }
 }
 
-/// Ceremony input specification assembled before sealing the vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CeremonySpec {
     pub network: String,
@@ -58,7 +62,6 @@ pub struct CeremonySpec {
     pub policy: PolicyConfig,
 }
 
-/// Sealed immutable ceremony artifact persisted at vault setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedCeremony {
     pub network: String,
@@ -78,7 +81,6 @@ pub struct DescriptorBackup {
     pub network: String,
 }
 
-/// Seal a ceremony specification deterministically and derive its canonical `wsh(...)` descriptor.
 pub fn seal_ceremony(spec: &CeremonySpec) -> Result<SealedCeremony, OperatorError> {
     let network = validate_non_mainnet(&spec.network)?;
     let n = spec.guardian_pubkeys_hex.len();
@@ -148,7 +150,6 @@ impl SealedCeremony {
     }
 }
 
-/// Strictly parse and validate a WIR-43 `descriptor-backup.json` document.
 pub fn verify_descriptor_backup_json(raw_json: &str) -> Result<DescriptorBackup, OperatorError> {
     let backup: DescriptorBackup = serde_json::from_str(raw_json)
         .map_err(|e| OperatorError::InvalidBackup(format!("WIR-43 schema violation: {e}")))?;
@@ -166,12 +167,9 @@ pub fn verify_descriptor_backup_file(path: impl AsRef<Path>) -> Result<Descripto
     verify_descriptor_backup_json(&text)
 }
 
-/// BIP-68 block-based relative locktime check matching Lean `PolicyCore.recoverySequenceMatchesLock`.
-pub fn recovery_sequence_matches_lock(csv_blocks: u32, n_sequence: u32) -> bool {
-    let disable_bit = (n_sequence >> 31) & 1;
-    let type_bit = (n_sequence >> 22) & 1;
-    let masked = n_sequence & 0xffff;
-    disable_bit == 0 && type_bit == 0 && masked >= csv_blocks
+/// Verified BIP-68 CSV locktime check delegated directly into Lean `PolicyCore`.
+pub fn recovery_sequence_matches_lock(csv_blocks: u32, n_sequence: u32) -> Result<bool, OperatorError> {
+    lean_recovery_lock_ok(csv_blocks, n_sequence).map_err(|e| OperatorError::Ffi(e.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,8 +183,6 @@ pub struct RecoveryPlan {
     pub output_count: usize,
 }
 
-/// Pre-validate and construct a timelocked Recovery plan against WIR-43 backup,
-/// BIP-68 CSV locktime, `--max-child-fee` cap, and Lean Core script-specific dust rules.
 pub fn plan_recovery(
     backup: &DescriptorBackup,
     csv_blocks: u32,
@@ -196,7 +192,7 @@ pub fn plan_recovery(
     max_child_fee_sats: u64,
 ) -> Result<RecoveryPlan, OperatorError> {
     let network = validate_non_mainnet(&backup.network)?;
-    if !recovery_sequence_matches_lock(csv_blocks, n_sequence) {
+    if !recovery_sequence_matches_lock(csv_blocks, n_sequence)? {
         return Err(OperatorError::InvalidRecoverySequence {
             required_csv: csv_blocks,
             got_nsequence: n_sequence,
@@ -239,13 +235,12 @@ pub fn plan_recovery(
     })
 }
 
-/// Operator-side pre-flight check before sending a spend/refresh/escape to guardians (`test-sign`).
+/// Pre-flight check matching SPN-26 fee-before-dust ordering and Lean `BtcCodec` dust rules.
 pub fn prevalidate_spend_request(
     policy: &PolicyConfig,
     outputs: &[TxOut],
     fee_sats: u64,
 ) -> Result<u64, OperatorError> {
-    // SPN-26 ordering: check fee cap BEFORE dust/shape checks.
     if fee_sats > policy.max_fee_sats {
         return Err(OperatorError::FeeExceedsCap {
             fee: fee_sats,
@@ -273,6 +268,79 @@ pub fn prevalidate_spend_request(
             .ok_or_else(|| OperatorError::InvalidCeremony("outflow overflow".into()))?;
     }
     Ok(outflow)
+}
+
+/// Submit a pre-validated Hot / Escape / Refresh request to a t-of-n federation.
+pub fn submit_federation_sign(
+    ceremony: &SealedCeremony,
+    peers: Vec<PeerEndpoint>,
+    txid_hex: &str,
+    tx_class: TxClass,
+    outputs: &[TxOut],
+    fee_sats: u64,
+    pin: &str,
+    now: u64,
+    budget: Duration,
+) -> Result<QuorumResult, OperatorError> {
+    validate_non_mainnet(&ceremony.network)?;
+    prevalidate_spend_request(&ceremony.policy, outputs, fee_sats)?;
+    let coord = QuorumCoordinator::new(ceremony.threshold, peers, budget)
+        .map_err(|e| OperatorError::QuorumFailed(e.to_string()))?;
+
+    let outs_json: Vec<_> = outputs
+        .iter()
+        .map(|o| {
+            json!({
+                "amount": o.amount,
+                "script_hex": hex::encode(&o.script_pubkey),
+            })
+        })
+        .collect();
+    let body = json!({
+        "txid_hex": txid_hex,
+        "tx_class": tx_class,
+        "outputs": outs_json,
+        "fee": fee_sats,
+        "pin": pin,
+        "now": now,
+    })
+    .to_string();
+    Ok(coord.broadcast_json("/sign", &body))
+}
+
+/// Poll `/healthz` across all federation guardians.
+pub fn federation_status(
+    peers: &[PeerEndpoint],
+    timeout: Duration,
+) -> Vec<(u32, Result<StateSummary, String>)> {
+    peers
+        .iter()
+        .map(|p| (p.peer_id, fetch_healthz(&p.host_port, timeout)))
+        .collect()
+}
+
+/// Retire a vault by broadcasting `POST /poison` across every guardian peer.
+pub fn retire_federation(peers: Vec<PeerEndpoint>, budget: Duration) -> Result<QuorumResult, OperatorError> {
+    let coord = QuorumCoordinator::new(1, peers, budget)
+        .map_err(|e| OperatorError::QuorumFailed(e.to_string()))?;
+    Ok(coord.broadcast_json("/poison", "{}"))
+}
+
+fn fetch_healthz(host_port: &str, timeout: Duration) -> Result<StateSummary, String> {
+    let mut stream = TcpStream::connect(host_port).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "GET /healthz HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    let (_, body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response".to_string())?;
+    serde_json::from_str(body).map_err(|e| e.to_string())
 }
 
 fn validate_compressed_pubkey(pk_hex: &str) -> Result<(), OperatorError> {
@@ -328,28 +396,24 @@ mod tests {
         let parsed = verify_descriptor_backup_json(&json).unwrap();
         assert_eq!(parsed, backup);
 
-        // Legacy `descriptor` key MUST fail WIR-43 schema validation!
         let bad = r#"{"descriptor":"wsh(pk(02))","network":"regtest"}"#;
         assert!(matches!(
             verify_descriptor_backup_json(bad),
             Err(OperatorError::InvalidBackup(_))
         ));
 
-        // V9 mainnet refusal gate!
         let mut main_spec = spec;
         main_spec.network = "mainnet".into();
         assert_eq!(seal_ceremony(&main_spec), Err(OperatorError::MainnetRefused));
     }
 
     #[test]
-    fn recovery_sequence_and_plan_checks() {
-        assert!(recovery_sequence_matches_lock(144, 144));
-        assert!(recovery_sequence_matches_lock(144, 200));
-        assert!(!recovery_sequence_matches_lock(144, 143));
-        // Disable bit set (bit 31) -> refused
-        assert!(!recovery_sequence_matches_lock(144, 0x8000_0090));
-        // Time-based bit set (bit 22) -> refused
-        assert!(!recovery_sequence_matches_lock(144, 0x0040_0090));
+    fn lean_verified_recovery_sequence_and_plan_checks() {
+        assert!(recovery_sequence_matches_lock(144, 144).unwrap());
+        assert!(recovery_sequence_matches_lock(144, 200).unwrap());
+        assert!(!recovery_sequence_matches_lock(144, 143).unwrap());
+        assert!(!recovery_sequence_matches_lock(144, 0x8000_0090).unwrap());
+        assert!(!recovery_sequence_matches_lock(144, 0x0040_0090).unwrap());
 
         let backup = DescriptorBackup {
             vault_descriptor: "wsh(multi(2,02,03))".into(),
@@ -360,7 +424,6 @@ mod tests {
             s.extend_from_slice(&[0xaa; 20]);
             s
         };
-        // Dust output (293 sats) refused by Lean BtcCodec FFI
         let err = plan_recovery(
             &backup,
             144,
@@ -375,7 +438,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, OperatorError::DustOutput { floor: 294, .. }));
 
-        // Valid 294-sat P2WPKH recovery accepted
         let plan = plan_recovery(
             &backup,
             144,

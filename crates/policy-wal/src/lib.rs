@@ -176,6 +176,10 @@ pub enum WalEntry {
         evicted_txids: Vec<Vec<u8>>,
         now: u64,
     },
+    Carrier {
+        tag: u8,
+        cutoff_at: u64,
+    },
     Poison,
 }
 
@@ -239,6 +243,7 @@ impl WalEntry {
                 evicted_txids: evicted_txids.clone(),
                 now: *now,
             }),
+            WalEntry::Carrier { .. } => None,
             WalEntry::Poison => Some(Action::Poison),
         }
     }
