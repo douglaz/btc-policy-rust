@@ -1,0 +1,37 @@
+schema_revision: 5
+target: btc-policy-verify-rs
+requirements:
+  - id: SPN-26
+    status: verified
+    theorems:
+      - PolicyProofs.law4_spn26_fee_before_dust
+    tests:
+      - crates/policy-node/tests/integration.rs
+      - crates/policy-operator/src/test_sign.rs
+      - crates/policy-verify/tests/verifier_vectors.rs
+    controls:
+      - spn26-dust-before-fee
+  - id: CHN-19
+    status: verified
+    theorems:
+      - PolicyProofs.dust_p2wpkh_exact
+      - PolicyProofs.dust_p2wsh_exact
+      - PolicyProofs.dust_p2tr_exact
+      - PolicyProofs.dust_p2sh_exact
+      - PolicyProofs.dust_p2pkh_exact
+      - PolicyProofs.dust_op_return_zero
+      - PolicyProofs.allAboveDust_implies_mem
+    tests:
+      - crates/policy-node/tests/integration.rs
+      - crates/policy-verify/tests/verifier_vectors.rs
+    controls:
+      - flat-dust-floor
+  - id: BIP-143
+    status: verified
+    theorems:
+      - BtcCodec.bip143_all_signed_fields
+      - BtcCodec.parseTx_serializeSegwit
+    tests:
+      - crates/policy-node/tests/integration.rs
+      - crates/policy-node/tests/p2wsh_signing_e2e.rs
+      - crates/policy-node/tests/regtest_bitcoind.rs

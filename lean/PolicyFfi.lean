@@ -173,4 +173,39 @@ def policyLeanApplyCarrier (st : NodeState) (tag : UInt8) (cutoffAt : UInt64) : 
 def policyLeanRecoveryLock (csvBlocks : UInt32) (nSequence : UInt32) : UInt8 :=
   if recoverySequenceMatchesLock csvBlocks.toNat nSequence.toNat then 1 else 0
 
+/-- Decode Freeze frame: txid:varBytes, verdict:u8, now:u64 -/
+def decodeFreeze (bs : List UInt8) : Option (List UInt8 × PinVerdict × Nat) := do
+  let (txid, b1) ← parseVarBytes bs
+  let (vByte, b2) ← takeByte b1
+  let verdict ← PinVerdict.ofCode vByte
+  let (now, b3) ← takeU64 b2
+  if b3.isEmpty then some (txid, verdict, now) else Option.none
+
+/-- Decode LockdownEscape frame: escapeScript:varBytes, txid:varBytes, fee:u64, now:u64, nOuts:compactSize, outputs -/
+def decodeLockdownEscape (bs : List UInt8) : Option (List UInt8 × List UInt8 × Nat × Nat × List TxOut) := do
+  let (escScript, b1) ← parseVarBytes bs
+  let (txid, b2) ← parseVarBytes b1
+  let (fee, b3) ← takeU64 b2
+  let (now, b4) ← takeU64 b3
+  let (nOuts, b5) ← parseCompactSize b4
+  let (outs, b6) ← parseOutputsLoop nOuts b5
+  if b6.isEmpty then some (escScript, txid, fee, now, outs) else Option.none
+
+@[export policy_lean_freeze]
+def policyLeanFreeze (st : NodeState) (reqBytes : ByteArray) : NodeState × ByteArray :=
+  match decodeFreeze (toListBytes reqBytes) with
+  | Option.none => (st, ByteArray.empty)
+  | some (txid, verdict, now) =>
+      let res := stepFreeze st txid verdict now
+      (res.state, encodeStepReply res)
+
+@[export policy_lean_lockdown_escape]
+def policyLeanLockdownEscape (st : NodeState) (reqBytes : ByteArray) : NodeState × ByteArray :=
+  match decodeLockdownEscape (toListBytes reqBytes) with
+  | Option.none => (st, ByteArray.empty)
+  | some (escScript, txid, fee, now, outs) =>
+      let dp : DestinationPolicy := { allowlist := [], escapeScript := escScript }
+      let res := stepLockdownEscape st dp txid outs fee now
+      (res.state, encodeStepReply res)
+
 end PolicyFfi

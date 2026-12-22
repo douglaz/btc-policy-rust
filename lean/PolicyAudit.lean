@@ -58,6 +58,12 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.law2_lockdown_escape_never_authorizes_hot
   , ``PolicyProofs.law2_lockdown_escape_poison_blocked
   , ``PolicyProofs.law4_escape_admit_respects_script_fee_and_dust
+  , ``PolicyProofs.law2_freeze_poison_irreversible
+  , ``PolicyProofs.law2_freeze_lockdown_irreversible
+  , ``PolicyProofs.law4_freeze_never_amplifies_hot_budget
+  , ``PolicyProofs.law2_lockdown_escape_preserves_state
+  , ``PolicyProofs.law4_outputsAllowed_hot_mem
+  , ``PolicyProofs.law4_outputsAllowed_escape_mem
   ]
 
 def main : IO UInt32 := do

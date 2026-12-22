@@ -7,3 +7,4 @@ import PolicyProofs.CeremonyProofs
 import PolicyProofs.TraceProofs
 import PolicyProofs.FedTraceProofs
 import PolicyProofs.EscapeFreezeProofs
+import PolicyProofs.FreezeEscapeTraceProofs

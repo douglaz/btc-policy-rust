@@ -39,6 +39,22 @@ extern "C" {
         next: *mut *mut PolicySession,
     ) -> u32;
     fn policy_recovery_lock_ok(csv_blocks: u32, n_sequence: u32) -> u8;
+    fn policy_freeze(
+        prior: *const PolicySession,
+        req: *const u8,
+        req_len: usize,
+        next: *mut *mut PolicySession,
+        reply: *mut *mut u8,
+        reply_len: *mut usize,
+    ) -> u32;
+    fn policy_lockdown_escape(
+        prior: *const PolicySession,
+        req: *const u8,
+        req_len: usize,
+        next: *mut *mut PolicySession,
+        reply: *mut *mut u8,
+        reply_len: *mut usize,
+    ) -> u32;
     fn policy_session_free(session: *mut PolicySession);
     fn policy_bytes_free(bytes: *mut u8);
 }
@@ -434,6 +450,16 @@ enum WorkerCmd {
         n_sequence: u32,
         tx: mpsc::SyncSender<bool>,
     },
+    Freeze {
+        id: u64,
+        req: Vec<u8>,
+        tx: mpsc::SyncSender<Result<StepReply, FfiError>>,
+    },
+    LockdownEscape {
+        id: u64,
+        req: Vec<u8>,
+        tx: mpsc::SyncSender<Result<StepReply, FfiError>>,
+    },
     DropSession {
         id: u64,
     },
@@ -579,6 +605,70 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                             let ok = unsafe { policy_recovery_lock_ok(csv_blocks, n_sequence) } != 0;
                             let _ = tx.send(ok);
                         }
+                        WorkerCmd::Freeze { id, req, tx } => {
+                            let Some(&prior) = sessions.get(&id) else {
+                                let _ = tx.send(Err(FfiError::SessionNotFound));
+                                continue;
+                            };
+                            let mut next_ptr: *mut PolicySession = std::ptr::null_mut();
+                            let mut reply_ptr: *mut u8 = std::ptr::null_mut();
+                            let mut reply_len: usize = 0;
+                            let rc = unsafe {
+                                policy_freeze(
+                                    prior,
+                                    req.as_ptr(),
+                                    req.len(),
+                                    &mut next_ptr,
+                                    &mut reply_ptr,
+                                    &mut reply_len,
+                                )
+                            };
+                            if rc != 0 || next_ptr.is_null() || reply_ptr.is_null() {
+                                let _ = tx.send(Err(FfiError::Malformed(rc)));
+                                continue;
+                            }
+                            let bytes = unsafe {
+                                let v = std::slice::from_raw_parts(reply_ptr, reply_len).to_vec();
+                                policy_bytes_free(reply_ptr);
+                                v
+                            };
+                            if let Some(old) = sessions.insert(id, next_ptr) {
+                                unsafe { policy_session_free(old) };
+                            }
+                            let _ = tx.send(decode_step_reply(&bytes));
+                        }
+                        WorkerCmd::LockdownEscape { id, req, tx } => {
+                            let Some(&prior) = sessions.get(&id) else {
+                                let _ = tx.send(Err(FfiError::SessionNotFound));
+                                continue;
+                            };
+                            let mut next_ptr: *mut PolicySession = std::ptr::null_mut();
+                            let mut reply_ptr: *mut u8 = std::ptr::null_mut();
+                            let mut reply_len: usize = 0;
+                            let rc = unsafe {
+                                policy_lockdown_escape(
+                                    prior,
+                                    req.as_ptr(),
+                                    req.len(),
+                                    &mut next_ptr,
+                                    &mut reply_ptr,
+                                    &mut reply_len,
+                                )
+                            };
+                            if rc != 0 || next_ptr.is_null() || reply_ptr.is_null() {
+                                let _ = tx.send(Err(FfiError::Malformed(rc)));
+                                continue;
+                            }
+                            let bytes = unsafe {
+                                let v = std::slice::from_raw_parts(reply_ptr, reply_len).to_vec();
+                                policy_bytes_free(reply_ptr);
+                                v
+                            };
+                            if let Some(old) = sessions.insert(id, next_ptr) {
+                                unsafe { policy_session_free(old) };
+                            }
+                            let _ = tx.send(decode_step_reply(&bytes));
+                        }
                         WorkerCmd::DropSession { id } => {
                             if let Some(old) = sessions.remove(&id) {
                                 unsafe { policy_session_free(old) };
@@ -646,6 +736,57 @@ impl PolicyEngine {
                 id: self.id,
                 tag,
                 cutoff_at,
+                tx,
+            })
+            .map_err(|_| FfiError::InitFailed(99))?;
+        rx.recv().map_err(|_| FfiError::InitFailed(99))?
+    }
+
+    /// Cancel a held pending spend directly inside verified Lean `PolicyCore.stepFreeze`
+    /// (preserving Law 1 pre-horizon SILENCE and Law 4 budget non-refund).
+    pub fn freeze(&self, txid: &[u8], verdict: PinVerdict, now: u64) -> Result<StepReply, FfiError> {
+        let rt = runtime()?;
+        let mut req = Vec::new();
+        push_var_bytes(&mut req, txid);
+        req.push(verdict.to_code());
+        req.extend_from_slice(&now.to_le_bytes());
+        let (tx, rx) = mpsc::sync_channel(1);
+        rt.tx
+            .send(WorkerCmd::Freeze {
+                id: self.id,
+                req,
+                tx,
+            })
+            .map_err(|_| FfiError::InitFailed(99))?;
+        rx.recv().map_err(|_| FfiError::InitFailed(99))?
+    }
+
+    /// Evaluate a post-horizon Lockdown Escape request directly inside verified Lean
+    /// `PolicyCore.stepLockdownEscape` (authorizing ONLY outputs to `escape_script`).
+    pub fn lockdown_escape(
+        &self,
+        escape_script: &[u8],
+        txid: &[u8],
+        outputs: &[TxOut],
+        fee: u64,
+        now: u64,
+    ) -> Result<StepReply, FfiError> {
+        let rt = runtime()?;
+        let mut req = Vec::new();
+        push_var_bytes(&mut req, escape_script);
+        push_var_bytes(&mut req, txid);
+        req.extend_from_slice(&fee.to_le_bytes());
+        req.extend_from_slice(&now.to_le_bytes());
+        push_compact_size(&mut req, outputs.len() as u64);
+        for o in outputs {
+            req.extend_from_slice(&o.amount.to_le_bytes());
+            push_var_bytes(&mut req, &o.script_pubkey);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        rt.tx
+            .send(WorkerCmd::LockdownEscape {
+                id: self.id,
+                req,
                 tx,
             })
             .map_err(|_| FfiError::InitFailed(99))?;

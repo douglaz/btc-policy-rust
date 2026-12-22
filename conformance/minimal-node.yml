@@ -1,0 +1,51 @@
+schema_revision: 5
+target: btc-policy-node-rs
+requirements:
+  - id: DUR-1
+    status: verified
+    theorems:
+      - PolicyProofs.law1_pre_horizon_step_silence
+      - PolicyProofs.law1_pre_horizon_trace_silence
+      - PolicyProofs.law1_freeze_pre_horizon_silence
+      - PolicyProofs.fed_trace_pre_horizon_silence
+    tests:
+      - crates/policy-node/tests/integration.rs
+      - crates/policy-node/tests/f22_silence.rs
+      - crates/policy-node/tests/freeze_escape_e2e.rs
+    controls:
+      - silence-armed-leak
+  - id: DUR-9
+    status: verified
+    theorems:
+      - PolicyProofs.law2_poison_irreversible
+      - PolicyProofs.law2_poison_no_effects
+      - PolicyProofs.trace_poison_irreversible_and_zero_effects
+      - PolicyProofs.law2_lockdown_escape_poison_blocked
+    tests:
+      - crates/policy-node/tests/integration.rs
+      - crates/policy-node/tests/freeze_escape_e2e.rs
+    controls:
+      - poison-clears-on-tick
+      - sorry-axiom-plant
+  - id: NCH-21
+    status: verified
+    theorems:
+      - PolicyProofs.fed_carrier_wire_length_constant
+      - PolicyProofs.fed_applyCarrier_poison_inert
+      - PolicyProofs.fed_applyCarrier_armed_monotone
+    tests:
+      - crates/policy-fed/src/lib.rs
+      - crates/policy-fed/src/transport.rs
+      - crates/policy-node/tests/federation_drill.rs
+    controls:
+      - carrier-variable-length
+      - carrier-clears-armed
+  - id: API-5
+    status: verified
+    tests:
+      - crates/policy-node/tests/integration.rs
+  - id: SPN-16
+    status: verified
+    implementation: crates/policy-crypto/src/lib.rs
+    tests:
+      - crates/policy-node/tests/integration.rs

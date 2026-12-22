@@ -45,6 +45,23 @@ pub struct SignHttpRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreezeHttpRequest {
+    pub txid_hex: String,
+    pub pin: String,
+    pub now: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscapeHttpRequest {
+    pub txid_hex: String,
+    pub outputs: Vec<OutputJson>,
+    pub fee: u64,
+    pub now: u64,
+    #[serde(default)]
+    pub sighash_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TickHttpRequest {
     pub now: u64,
 }
@@ -93,6 +110,7 @@ pub struct GuardianNode {
     carrier_ack_psk: PeerPsk,
     carrier_epoch: AtomicU64,
     pending_sighashes: Mutex<std::collections::HashMap<Vec<u8>, [u8; 32]>>,
+    escape_script: Mutex<Vec<u8>>,
     hook_dispatcher: Mutex<hooks::HookDispatcher>,
     events: Mutex<Vec<PublicObs>>,
 }
@@ -110,6 +128,7 @@ impl GuardianNode {
             carrier_ack_psk: PeerPsk::from_bytes([0u8; 32]),
             carrier_epoch: AtomicU64::new(1),
             pending_sighashes: Mutex::new(std::collections::HashMap::new()),
+            escape_script: Mutex::new(Vec::new()),
             hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(0)),
             events: Mutex::new(Vec::new()),
         })
@@ -139,6 +158,9 @@ impl GuardianNode {
             }
             for entry in &entries[1..] {
                 match entry {
+                    WalEntry::Freeze { txid, verdict, now } => {
+                        engine.freeze(txid, *verdict, *now).map_err(|e| e.to_string())?;
+                    }
                     WalEntry::Carrier { tag, cutoff_at } => {
                         engine
                             .apply_carrier(*tag, *cutoff_at)
@@ -162,6 +184,7 @@ impl GuardianNode {
             carrier_ack_psk: ack_psk,
             carrier_epoch: AtomicU64::new(1),
             pending_sighashes: Mutex::new(std::collections::HashMap::new()),
+            escape_script: Mutex::new(Vec::new()),
             hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(0)),
             events: Mutex::new(Vec::new()),
         })
@@ -198,13 +221,18 @@ impl GuardianNode {
                             carrier_ack_psk: ack_psk,
                             carrier_epoch: AtomicU64::new(1),
                             pending_sighashes: Mutex::new(std::collections::HashMap::new()),
-                            hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(node_id)),
+                            escape_script: Mutex::new(Vec::new()),
+                            escape_script: Mutex::new(Vec::new()),
+                    hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(node_id)),
                             events: Mutex::new(Vec::new()),
                         });
                     }
                     for entry in &entries[1..] {
                         match entry {
-                            WalEntry::Carrier { tag, cutoff_at } => {
+                            WalEntry::Freeze { txid, verdict, now } => {
+                        engine.freeze(txid, *verdict, *now).map_err(|e| e.to_string())?;
+                    }
+                    WalEntry::Carrier { tag, cutoff_at } => {
                                 engine
                                     .apply_carrier(*tag, *cutoff_at)
                                     .map_err(|e| e.to_string())?;
@@ -227,6 +255,7 @@ impl GuardianNode {
                     carrier_ack_psk: ack_psk,
                     carrier_epoch: AtomicU64::new(1),
                     pending_sighashes: Mutex::new(std::collections::HashMap::new()),
+                    escape_script: Mutex::new(Vec::new()),
                     hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(node_id)),
                     events: Mutex::new(Vec::new()),
                 })
@@ -244,6 +273,7 @@ impl GuardianNode {
                     carrier_ack_psk: ack_psk,
                     carrier_epoch: AtomicU64::new(1),
                     pending_sighashes: Mutex::new(std::collections::HashMap::new()),
+                    escape_script: Mutex::new(Vec::new()),
                     hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(node_id)),
                     events: Mutex::new(Vec::new()),
                 })
@@ -326,6 +356,70 @@ impl GuardianNode {
             evicted_txids,
             now: req.now,
         })?;
+        Ok(self.finalize_reply(reply))
+    }
+
+    pub fn set_escape_script(&self, script_pubkey: Vec<u8>) {
+        *self.escape_script.lock().unwrap() = script_pubkey;
+    }
+
+    /// Cancel a held pending spend during the Hold window via verified Lean `stepFreeze`.
+    pub fn handle_freeze(&self, req: &FreezeHttpRequest) -> Result<StepHttpResponse, String> {
+        let pin_bytes = Zeroizing::new(req.pin.as_bytes().to_vec());
+        if pin_bytes.is_empty() || pin_bytes.len() > 64 {
+            return Err("PIN must be 1..=64 bytes".into());
+        }
+        let txid = hex::decode(&req.txid_hex).map_err(|_| "invalid txid_hex")?;
+        if txid.len() != 32 {
+            return Err("txid must be 32 bytes".into());
+        }
+        let verdict = self.pins.evaluate(&pin_bytes);
+        if let Some(wal) = self.wal.lock().unwrap().as_mut() {
+            wal.append(&WalEntry::Freeze {
+                txid: txid.clone(),
+                verdict,
+                now: req.now,
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        let reply = self
+            .engine
+            .freeze(&txid, verdict, req.now)
+            .map_err(|e| e.to_string())?;
+        Ok(self.finalize_reply(reply))
+    }
+
+    /// Authorize ONLY a committed Escape sweep during Lockdown via verified Lean `stepLockdownEscape`.
+    pub fn handle_lockdown_escape(
+        &self,
+        req: &EscapeHttpRequest,
+    ) -> Result<StepHttpResponse, String> {
+        let txid = hex::decode(&req.txid_hex).map_err(|_| "invalid txid_hex")?;
+        if txid.len() != 32 {
+            return Err("txid must be 32 bytes".into());
+        }
+        if let Some(ref sh_hex) = req.sighash_hex {
+            let sh_bytes = hex::decode(sh_hex).map_err(|_| "invalid sighash_hex")?;
+            if sh_bytes.len() != 32 {
+                return Err("sighash_hex must be 32 bytes".into());
+            }
+            let mut sh_arr = [0u8; 32];
+            sh_arr.copy_from_slice(&sh_bytes);
+            self.pending_sighashes.lock().unwrap().insert(txid.clone(), sh_arr);
+        }
+        let mut outputs = Vec::with_capacity(req.outputs.len());
+        for o in &req.outputs {
+            let script_pubkey = hex::decode(&o.script_hex).map_err(|_| "invalid script_hex")?;
+            outputs.push(TxOut {
+                amount: o.amount,
+                script_pubkey,
+            });
+        }
+        let esc_script = self.escape_script.lock().unwrap().clone();
+        let reply = self
+            .engine
+            .lockdown_escape(&esc_script, &txid, &outputs, req.fee, req.now)
+            .map_err(|e| e.to_string())?;
         Ok(self.finalize_reply(reply))
     }
 
@@ -518,6 +612,20 @@ fn handle_connection(node: Arc<GuardianNode>, mut stream: TcpStream) -> std::io:
         },
         ("POST", "/carrier") => match serde_json::from_slice::<CarrierHttpRequest>(&body) {
             Ok(req) => match node.handle_carrier(&req) {
+                Ok(resp) => write_json(&mut stream, 200, &serde_json::to_string(&resp).unwrap()),
+                Err(e) => write_json(&mut stream, 400, &format!(r#"{{"error":{:?}}}"#, e)),
+            },
+            Err(_) => write_json(&mut stream, 400, r#"{"error":"invalid json"}"#),
+        },
+        ("POST", "/freeze") => match serde_json::from_slice::<FreezeHttpRequest>(&body) {
+            Ok(req) => match node.handle_freeze(&req) {
+                Ok(resp) => write_json(&mut stream, 200, &serde_json::to_string(&resp).unwrap()),
+                Err(e) => write_json(&mut stream, 400, &format!(r#"{{"error":{:?}}}"#, e)),
+            },
+            Err(_) => write_json(&mut stream, 400, r#"{"error":"invalid json"}"#),
+        },
+        ("POST", "/escape") => match serde_json::from_slice::<EscapeHttpRequest>(&body) {
+            Ok(req) => match node.handle_lockdown_escape(&req) {
                 Ok(resp) => write_json(&mut stream, 200, &serde_json::to_string(&resp).unwrap()),
                 Err(e) => write_json(&mut stream, 400, &format!(r#"{{"error":{:?}}}"#, e)),
             },

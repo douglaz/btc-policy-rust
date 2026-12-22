@@ -15,6 +15,8 @@ extern uint64_t policy_lean_dust(lean_obj_arg script_bytes);
 extern lean_obj_res policy_lean_bip143(lean_obj_arg req_bytes);
 extern lean_obj_res policy_lean_apply_carrier(lean_obj_arg state, uint8_t tag, uint64_t cutoff_at);
 extern uint8_t policy_lean_recovery_lock(uint32_t csv_blocks, uint32_t n_sequence);
+extern lean_obj_res policy_lean_freeze(lean_obj_arg state, lean_obj_arg req_bytes);
+extern lean_obj_res policy_lean_lockdown_escape(lean_obj_arg state, lean_obj_arg req_bytes);
 
 static lean_object *make_byte_array(const uint8_t *data, size_t len) {
     lean_object *ba = lean_alloc_sarray(1, len, len);
@@ -153,6 +155,56 @@ uint32_t policy_apply_carrier(const struct policy_session *prior,
 
 uint8_t policy_recovery_lock_ok(uint32_t csv_blocks, uint32_t n_sequence) {
     return policy_lean_recovery_lock(csv_blocks, n_sequence);
+}
+
+static uint32_t run_pair_transition(
+    lean_obj_res (*fn)(lean_obj_arg, lean_obj_arg),
+    const struct policy_session *prior,
+    const uint8_t *req, size_t req_len,
+    struct policy_session **next_session,
+    uint8_t **reply, size_t *reply_len
+) {
+    if (!prior || !req || !next_session || !reply || !reply_len) return POLICY_MALFORMED;
+    *next_session = NULL;
+    *reply = NULL;
+    *reply_len = 0;
+    if (req_len == 0 || req_len > POLICY_MAX_FRAME) return POLICY_BOUNDS;
+    lean_object *st_in = (lean_object *)prior;
+    lean_inc(st_in);
+    lean_object *pair = fn(st_in, make_byte_array(req, req_len));
+    lean_object *st_out = lean_ctor_get(pair, 0);
+    lean_object *bytes = lean_ctor_get(pair, 1);
+    size_t sz = lean_sarray_size(bytes);
+    if (sz == 0 || sz > POLICY_MAX_FRAME) {
+        lean_dec(pair);
+        return POLICY_MALFORMED;
+    }
+    uint8_t *copy = malloc(sz);
+    if (!copy) {
+        lean_dec(pair);
+        return POLICY_ALLOC_FAILED;
+    }
+    memcpy(copy, lean_sarray_cptr(bytes), sz);
+    lean_inc(st_out);
+    lean_dec(pair);
+    *next_session = (struct policy_session *)st_out;
+    *reply = copy;
+    *reply_len = sz;
+    return POLICY_OK;
+}
+
+uint32_t policy_freeze(const struct policy_session *prior,
+                       const uint8_t *req, size_t req_len,
+                       struct policy_session **next_session,
+                       uint8_t **reply, size_t *reply_len) {
+    return run_pair_transition(policy_lean_freeze, prior, req, req_len, next_session, reply, reply_len);
+}
+
+uint32_t policy_lockdown_escape(const struct policy_session *prior,
+                                const uint8_t *req, size_t req_len,
+                                struct policy_session **next_session,
+                                uint8_t **reply, size_t *reply_len) {
+    return run_pair_transition(policy_lean_lockdown_escape, prior, req, req_len, next_session, reply, reply_len);
 }
 
 void policy_session_free(struct policy_session *session) {

@@ -162,6 +162,22 @@ def main() -> int:
             "EscapeFreezeProofs",
         ),
         (
+            "freeze-refunds-ledger",
+            "PolicyCore/EscapeFreeze.lean",
+            "    let st' := { st with pending := pending', armed := armed', cutoffAt := cutoff' }",
+            "    let st' := { st with pending := pending', armed := armed', cutoffAt := cutoff', hotLedger := [] }",
+            ["lake", "build", "PolicyProofs.FreezeEscapeTraceProofs"],
+            "FreezeEscapeTraceProofs",
+        ),
+        (
+            "escape-unlocks-state",
+            "PolicyCore/EscapeFreeze.lean",
+            "    { state := st\n      obs :=\n        { accepted := true",
+            "    { state := { st with lockedDown := false }\n      obs :=\n        { accepted := true",
+            ["lake", "build", "PolicyProofs.FreezeEscapeTraceProofs"],
+            "FreezeEscapeTraceProofs",
+        ),
+        (
             "sorry-axiom-plant",
             "PolicyProofs/SafetyProofs.lean",
             "  cases a with\n  | signRequest txid txClass outputs fee verdict now =>\n      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]",

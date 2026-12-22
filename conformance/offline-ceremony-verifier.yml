@@ -1,0 +1,30 @@
+schema_revision: 5
+target: btc-policy-verify-rs
+requirements:
+  - id: WIR-43
+    status: verified
+    implementation: crates/policy-operator/src/lib.rs
+    tests:
+      - crates/policy-operator/src/lib.rs
+      - crates/policy-verify/tests/verifier_vectors.rs
+  - id: V9-MAINNET-REFUSAL
+    status: verified
+    implementation:
+      - crates/policy-operator/src/lib.rs
+      - crates/policy-btc/src/vault_script.rs
+      - crates/policy-node/src/main.rs
+    tests:
+      - crates/policy-operator/src/lib.rs
+      - crates/policy-btc/src/vault_script.rs
+  - id: CSV-RECOVERY-LOCK
+    status: verified
+    theorems:
+      - PolicyProofs.recoverySequenceMatchesLock_sound
+      - PolicyProofs.recovery_lock_rejects_disable_bit
+      - PolicyProofs.recovery_lock_rejects_time_bit
+    tests:
+      - crates/policy-operator/src/lib.rs
+      - crates/policy-verify/tests/verifier_vectors.rs
+      - crates/policy-node/tests/regtest_bitcoind.rs
+    controls:
+      - recovery-csv-bypass
