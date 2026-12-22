@@ -5,6 +5,7 @@
 
 pub mod psbt;
 pub mod tx;
+pub mod descriptor;
 pub mod escape;
 pub mod vault_script;
 

@@ -8,3 +8,5 @@ import PolicyProofs.TraceProofs
 import PolicyProofs.FedTraceProofs
 import PolicyProofs.EscapeFreezeProofs
 import PolicyProofs.FreezeEscapeTraceProofs
+import PolicyProofs.EquivocationProofs
+import PolicyProofs.Exhibits

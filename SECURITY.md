@@ -9,7 +9,7 @@ Both `btc-policy-node-rs` and `btc-policy-operator-rs` explicitly refuse `networ
 ## Security Boundaries & Guarantees
 
 1. **Formal Policy Core (`lean/`):**
-   - Zero-Mathlib Lean 4.30.0 executable kernel (`PolicyCore` + `BtcCodec`) checked by 55 audited theorems (`PolicyAudit` + `leanchecker --fresh`, standard axioms only, zero `sorry`) and 17 planted negative-control mutations (`tools/check-controls.py`).
+   - Zero-Mathlib Lean 4.30.0 executable kernel (`PolicyCore` + `BtcCodec`) checked by 61 audited theorems (`PolicyAudit` + `leanchecker --fresh`, standard axioms only, zero `sorry`) and 19 planted negative-control mutations (`tools/check-controls.py`).
 2. **FFI & Secret Isolation (`crates/policy-ffi/`, `crates/policy-crypto/`):**
    - Raw PINs and secp256k1 private keys live strictly in Rust `ZeroizeOnDrop` buffers (`#![forbid(unsafe_code)]`) and **never cross into the Lean runtime**.
    - All Lean FFI calls execute on a single dedicated OS thread with `LEAN_ABORT_ON_PANIC=1`.

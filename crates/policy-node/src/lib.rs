@@ -3,7 +3,9 @@
 //! Memory-safe Rust guardian HTTP/1.1 node backed directly by the formally verified Lean 4 kernel,
 //! encrypted hash-chained WAL (`policy-wal`), and fixed-size authenticated carrier channel (`policy-fed`).
 
+pub mod config;
 pub mod hooks;
+pub mod partial_store;
 pub mod runtime;
 
 use policy_crypto::{double_sha256, GuardianKey, PinSlots};
@@ -111,6 +113,8 @@ pub struct GuardianNode {
     carrier_epoch: AtomicU64,
     pending_sighashes: Mutex<std::collections::HashMap<Vec<u8>, [u8; 32]>>,
     escape_script: Mutex<Vec<u8>>,
+    allowlist_scripts: Mutex<Vec<Vec<u8>>>,
+    partial_store: Mutex<partial_store::PartialStore>,
     hook_dispatcher: Mutex<hooks::HookDispatcher>,
     events: Mutex<Vec<PublicObs>>,
 }
@@ -129,6 +133,8 @@ impl GuardianNode {
             carrier_epoch: AtomicU64::new(1),
             pending_sighashes: Mutex::new(std::collections::HashMap::new()),
             escape_script: Mutex::new(Vec::new()),
+            allowlist_scripts: Mutex::new(Vec::new()),
+            partial_store: Mutex::new(partial_store::PartialStore::new()),
             hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(0)),
             events: Mutex::new(Vec::new()),
         })
@@ -185,6 +191,8 @@ impl GuardianNode {
             carrier_epoch: AtomicU64::new(1),
             pending_sighashes: Mutex::new(std::collections::HashMap::new()),
             escape_script: Mutex::new(Vec::new()),
+            allowlist_scripts: Mutex::new(Vec::new()),
+            partial_store: Mutex::new(partial_store::PartialStore::new()),
             hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(0)),
             events: Mutex::new(Vec::new()),
         })
@@ -222,7 +230,19 @@ impl GuardianNode {
                             carrier_epoch: AtomicU64::new(1),
                             pending_sighashes: Mutex::new(std::collections::HashMap::new()),
                             escape_script: Mutex::new(Vec::new()),
+                    allowlist_scripts: Mutex::new(Vec::new()),
+                    partial_store: Mutex::new(partial_store::PartialStore::new()),
+                            allowlist_scripts: Mutex::new(Vec::new()),
+                            partial_store: Mutex::new(partial_store::PartialStore::new()),
+            allowlist_scripts: Mutex::new(Vec::new()),
+            partial_store: Mutex::new(partial_store::PartialStore::new()),
                             escape_script: Mutex::new(Vec::new()),
+                    allowlist_scripts: Mutex::new(Vec::new()),
+                    partial_store: Mutex::new(partial_store::PartialStore::new()),
+                            allowlist_scripts: Mutex::new(Vec::new()),
+                            partial_store: Mutex::new(partial_store::PartialStore::new()),
+            allowlist_scripts: Mutex::new(Vec::new()),
+            partial_store: Mutex::new(partial_store::PartialStore::new()),
                     hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(node_id)),
                             events: Mutex::new(Vec::new()),
                         });
@@ -256,6 +276,10 @@ impl GuardianNode {
                     carrier_epoch: AtomicU64::new(1),
                     pending_sighashes: Mutex::new(std::collections::HashMap::new()),
                     escape_script: Mutex::new(Vec::new()),
+                    allowlist_scripts: Mutex::new(Vec::new()),
+                    partial_store: Mutex::new(partial_store::PartialStore::new()),
+            allowlist_scripts: Mutex::new(Vec::new()),
+            partial_store: Mutex::new(partial_store::PartialStore::new()),
                     hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(node_id)),
                     events: Mutex::new(Vec::new()),
                 })
@@ -274,6 +298,10 @@ impl GuardianNode {
                     carrier_epoch: AtomicU64::new(1),
                     pending_sighashes: Mutex::new(std::collections::HashMap::new()),
                     escape_script: Mutex::new(Vec::new()),
+                    allowlist_scripts: Mutex::new(Vec::new()),
+                    partial_store: Mutex::new(partial_store::PartialStore::new()),
+            allowlist_scripts: Mutex::new(Vec::new()),
+            partial_store: Mutex::new(partial_store::PartialStore::new()),
                     hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(node_id)),
                     events: Mutex::new(Vec::new()),
                 })
@@ -317,6 +345,13 @@ impl GuardianNode {
                 script_pubkey,
             });
         }
+        if req.tx_class == TxClass::Hot {
+            let al = self.allowlist_scripts.lock().unwrap();
+            if !al.is_empty() && outputs.iter().any(|o| !al.contains(&o.script_pubkey)) {
+                self.partial_store.lock().unwrap().note_allowlist_rejection();
+                return Err("Hot output destination not in guardian allowlist".into());
+            }
+        }
         if let Some(ref sh_hex) = req.sighash_hex {
             let sh_bytes = hex::decode(sh_hex).map_err(|_| "invalid sighash_hex")?;
             if sh_bytes.len() != 32 {
@@ -324,6 +359,11 @@ impl GuardianNode {
             }
             let mut sh_arr = [0u8; 32];
             sh_arr.copy_from_slice(&sh_bytes);
+            self.partial_store
+                .lock()
+                .unwrap()
+                .check_no_equivocation(&txid, &sh_arr)
+                .map_err(|e| e.to_string())?;
             self.pending_sighashes.lock().unwrap().insert(txid.clone(), sh_arr);
         }
         // Raw PIN stays strictly in Rust; Lean receives only discrete PinVerdict.
@@ -357,6 +397,15 @@ impl GuardianNode {
             now: req.now,
         })?;
         Ok(self.finalize_reply(reply))
+    }
+
+    pub fn set_allowlist(&self, scripts: Vec<Vec<u8>>) {
+        *self.allowlist_scripts.lock().unwrap() = scripts;
+    }
+
+    pub fn metrics(&self) -> partial_store::PublicMetrics {
+        let ev_count = self.events.lock().unwrap().len();
+        self.partial_store.lock().unwrap().metrics(ev_count)
     }
 
     pub fn set_escape_script(&self, script_pubkey: Vec<u8>) {
@@ -507,14 +556,23 @@ impl GuardianNode {
                         .unwrap_or_else(|| double_sha256(&txid));
                     let tag = self.key.sign_authority(&txid, &digest);
                     let der = self.key.sign_ecdsa_der(&digest).unwrap_or_default();
-                    receipts.push(SignedReceipt {
+                    let receipt = SignedReceipt {
                         txid_hex: hex::encode(&txid),
                         tx_class,
                         hot_charge,
                         authority_tag_hex: hex::encode(tag),
                         guardian_pubkey_hex: pubkey_hex.clone(),
                         ecdsa_sig_der_hex: hex::encode(der),
-                    });
+                    };
+                    if self
+                        .partial_store
+                        .lock()
+                        .unwrap()
+                        .record_released(txid, digest, receipt.clone())
+                        .is_ok()
+                    {
+                        receipts.push(receipt);
+                    }
                 }
                 Effect::EnterLockdown => {
                     let _ = self
@@ -588,6 +646,10 @@ fn handle_connection(node: Arc<GuardianNode>, mut stream: TcpStream) -> std::io:
         ("GET", "/events") => {
             let evs = node.events();
             write_json(&mut stream, 200, &serde_json::to_string(&evs).unwrap())
+        }
+        ("GET", "/metrics") => {
+            let m = node.metrics();
+            write_json(&mut stream, 200, &serde_json::to_string(&m).unwrap())
         }
         ("POST", "/sign") => match serde_json::from_slice::<SignHttpRequest>(&body) {
             Ok(req) => match node.handle_sign(&req) {

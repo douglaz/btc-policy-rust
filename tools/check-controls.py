@@ -178,6 +178,22 @@ def main() -> int:
             "FreezeEscapeTraceProofs",
         ),
         (
+            "equivocation-overwrites-sighash",
+            "PolicyCore/Equivocation.lean",
+            "      else (false, log)",
+            "      else (true, (txid, sighash) :: log)",
+            ["lake", "build", "PolicyProofs.EquivocationProofs"],
+            "EquivocationProofs",
+        ),
+        (
+            "equivocation-drops-log",
+            "PolicyCore/Equivocation.lean",
+            "      if prev == sighash then (true, log)",
+            "      if prev == sighash then (true, [])",
+            ["lake", "build", "PolicyProofs.EquivocationProofs"],
+            "EquivocationProofs",
+        ),
+        (
             "sorry-axiom-plant",
             "PolicyProofs/SafetyProofs.lean",
             "  cases a with\n  | signRequest txid txClass outputs fee verdict now =>\n      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]",

@@ -64,6 +64,12 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.law2_lockdown_escape_preserves_state
   , ``PolicyProofs.law4_outputsAllowed_hot_mem
   , ``PolicyProofs.law4_outputsAllowed_escape_mem
+  , ``PolicyProofs.law3_recordSig_preserves_no_equivocation
+  , ``PolicyProofs.law3_recordSig_monotone
+  , ``PolicyProofs.exhibit_spn26_dual_fault_fee_first
+  , ``PolicyProofs.exhibit_csv_144_accepts_and_rejects
+  , ``PolicyProofs.exhibit_3of5_twin_pre_horizon_silence
+  , ``PolicyProofs.exhibit_3of5_armed_minority_blocks_quorum
   ]
 
 def main : IO UInt32 := do

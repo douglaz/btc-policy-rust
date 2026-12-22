@@ -6,6 +6,7 @@ use policy_crypto::custody::NodeMasterSeed;
 use policy_crypto::{KdfParams, PinSlots};
 use policy_fed::{PeerEndpoint, PeerPsk};
 use policy_ffi::PolicyConfig;
+use policy_node::config::GuardianConfigFile;
 use policy_node::runtime::{GuardianRuntime, RuntimeConfig};
 use policy_node::{spawn_http_server, GuardianNode};
 use policy_wal::WalKey;
@@ -27,6 +28,7 @@ fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode = "serve".to_string();
+    let mut config_file: Option<String> = None;
     let mut bind = "127.0.0.1:8787".to_string();
     let mut wal_path: Option<String> = None;
     let mut seed_file: Option<String> = None;
@@ -52,6 +54,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--config" if i + 1 < args.len() => {
+                config_file = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--enroll" => {
                 mode = "enroll".to_string();
                 i += 1;
@@ -135,6 +141,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             other => return Err(format!("unknown argument: {other}").into()),
         }
+    }
+
+    if let Some(ref cfg_path) = config_file {
+        let fcfg = GuardianConfigFile::load(cfg_path).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let (seed, pins) = fcfg.load_custody_secrets().map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let key = seed.derive_guardian_key(fcfg.node_id);
+        let wal_master = seed.derive_wal_master_bytes(fcfg.node_id);
+        let ack_psk = seed.derive_peer_psk_bytes(fcfg.node_id, 0);
+        let node = if let Some(ref wp) = fcfg.wal_path {
+            Arc::new(
+                GuardianNode::open_or_poison_on_tamper(
+                    fcfg.node_id,
+                    fcfg.policy,
+                    pins,
+                    key,
+                    wp,
+                    WalKey::from_master_bytes(*wal_master),
+                    PeerPsk::from_bytes(*ack_psk),
+                )
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+            )
+        } else {
+            Arc::new(
+                GuardianNode::new(fcfg.policy, pins, key)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+            )
+        };
+        if let Some(ref hook) = fcfg.hook_binary {
+            node.set_alert_hook(hook.clone());
+        }
+        if let Some(ref esc_hex) = fcfg.escape_script_hex {
+            node.set_escape_script(hex::decode(esc_hex)?);
+        }
+        if !fcfg.allowlist_scripts_hex.is_empty() {
+            let mut al = Vec::with_capacity(fcfg.allowlist_scripts_hex.len());
+            for s in &fcfg.allowlist_scripts_hex {
+                al.push(hex::decode(s)?);
+            }
+            node.set_allowlist(al);
+        }
+        for p in &fcfg.peers {
+            let psk = seed.derive_peer_psk_bytes(fcfg.node_id, p.peer_id);
+            node.register_carrier_peer(p.peer_id, PeerPsk::from_bytes(*psk));
+        }
+        let rpc = match (&fcfg.rpc_host, &fcfg.rpc_cookie) {
+            (Some(host), Some(cookie)) => {
+                Some(Arc::new(BitcoinRpcClient::from_cookie_file(host, cookie, None)?))
+            }
+            _ => None,
+        };
+        let _rt = GuardianRuntime::spawn(
+            Arc::clone(&node),
+            rpc,
+            RuntimeConfig {
+                node_id: fcfg.node_id,
+                tick_interval: Duration::from_secs(fcfg.tick_secs),
+                reorg_poll_interval: Duration::from_secs(fcfg.tick_secs),
+                peers: fcfg.peers.clone(),
+                peer_psk: PeerPsk::from_bytes(*ack_psk),
+            },
+        );
+        let (addr, handle) = spawn_http_server(node, &fcfg.bind)?;
+        println!(
+            "btc-policy-node-rs listening on http://{addr} (config={cfg_path}, network={}, node_id={})",
+            fcfg.network, fcfg.node_id
+        );
+        handle.join().expect("server thread panicked");
+        return Ok(());
     }
 
     // V9 mainnet refusal gate

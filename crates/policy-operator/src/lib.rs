@@ -159,11 +159,8 @@ pub fn verify_descriptor_backup_json(raw_json: &str) -> Result<DescriptorBackup,
     let backup: DescriptorBackup = serde_json::from_str(raw_json)
         .map_err(|e| OperatorError::InvalidBackup(format!("WIR-43 schema violation: {e}")))?;
     validate_non_mainnet(&backup.network)?;
-    if !backup.vault_descriptor.starts_with("wsh(") || !backup.vault_descriptor.ends_with(')') {
-        return Err(OperatorError::InvalidBackup(
-            "vault_descriptor must be a canonical wsh(...) descriptor".into(),
-        ));
-    }
+    policy_btc::descriptor::validate_vault_descriptor(&backup.vault_descriptor)
+        .map_err(|e| OperatorError::InvalidBackup(e.to_string()))?;
     Ok(backup)
 }
 
