@@ -98,6 +98,22 @@ def main() -> int:
             "FederationProofs",
         ),
         (
+            "quorum-accepts-zero",
+            "PolicyCore/Provenance.lean",
+            "  decide (threshold ≤ (matchingGuardianIds known txid sighash rs).length)",
+            "  true",
+            ["lake", "build", "PolicyProofs.ProvenanceProofs"],
+            "ProvenanceProofs",
+        ),
+        (
+            "window-cap-bypass",
+            "PolicyCore/Machine.lean",
+            "    else if txClass == .hot && st.policy.hotMaxWindow < activeHotSpend st.policy.hotWindowSecs now st.hotLedger + hotCharge then",
+            "    else if false then",
+            ["lake", "build", "PolicyProofs.ProvenanceProofs"],
+            "ProvenanceProofs",
+        ),
+        (
             "sorry-axiom-plant",
             "PolicyProofs/SafetyProofs.lean",
             "  cases a with\n  | signRequest txid txClass outputs fee verdict now =>\n      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]",

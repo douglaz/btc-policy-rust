@@ -5,6 +5,9 @@
 //! Raw PIN bytes and guardian signing keys live strictly in Rust `Zeroizing` buffers and
 //! NEVER cross the FFI boundary into the Lean runtime.
 
+pub mod ceremony;
+pub mod secp256k1;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use hmac::{Hmac, Mac};
 use policy_ffi::PinVerdict;
@@ -105,15 +108,33 @@ fn derive_argon2(params: KdfParams, pin: &[u8], salt: &[u8; 16]) -> Result<[u8; 
     Ok(*out)
 }
 
-/// RAM-only 256-bit guardian authority key (zeroized automatically on drop).
+/// RAM-only 256-bit guardian signing key (zeroized automatically on drop).
+/// Supports both HMAC authority receipts and real secp256k1 RFC 6979 low-S DER ECDSA signatures.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct GuardianKey {
     secret: [u8; 32],
+    ecdsa: secp256k1::SecretKey,
 }
 
 impl GuardianKey {
     pub fn from_bytes(secret: [u8; 32]) -> Self {
-        Self { secret }
+        let ecdsa = secp256k1::SecretKey::from_bytes(&secret).unwrap_or_else(|_| {
+            let derived = secp256k1::sha256(&secret);
+            secp256k1::SecretKey::from_bytes(&derived).expect("non-zero sha256 scalar")
+        });
+        Self { secret, ecdsa }
+    }
+
+    pub fn public_key_compressed(&self) -> [u8; 33] {
+        self.ecdsa.public_key().to_compressed()
+    }
+
+    pub fn secret_key(&self) -> &secp256k1::SecretKey {
+        &self.ecdsa
+    }
+
+    pub fn sign_ecdsa_der(&self, sighash: &[u8; 32]) -> Result<Vec<u8>, secp256k1::CryptoError> {
+        Ok(self.ecdsa.sign_prehash(sighash)?.to_der())
     }
 
     pub fn sign_authority(&self, txid: &[u8], sighash: &[u8; 32]) -> [u8; 32] {

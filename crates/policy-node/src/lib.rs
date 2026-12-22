@@ -3,6 +3,8 @@
 //! Memory-safe Rust guardian HTTP/1.1 node backed directly by the formally verified Lean 4 kernel,
 //! encrypted hash-chained WAL (`policy-wal`), and fixed-size authenticated carrier channel (`policy-fed`).
 
+pub mod hooks;
+
 use policy_crypto::{double_sha256, GuardianKey, PinSlots};
 use policy_fed::{
     CarrierInbox, CarrierMessage, CarrierSignal, CarrierWire, PeerPsk,
@@ -68,6 +70,8 @@ pub struct SignedReceipt {
     pub tx_class: TxClass,
     pub hot_charge: u64,
     pub authority_tag_hex: String,
+    pub guardian_pubkey_hex: String,
+    pub ecdsa_sig_der_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -358,24 +362,37 @@ impl GuardianNode {
         self.events.lock().unwrap().clone()
     }
 
+    pub fn public_key_compressed(&self) -> [u8; 33] {
+        self.key.public_key_compressed()
+    }
+
     fn finalize_reply(&self, reply: StepReply) -> StepHttpResponse {
         self.events.lock().unwrap().push(reply.obs.clone());
         let mut receipts = Vec::new();
+        let pubkey_hex = hex::encode(self.key.public_key_compressed());
         for eff in reply.effects {
-            if let Effect::AuthorizeSign {
-                txid,
-                tx_class,
-                hot_charge,
-            } = eff
-            {
-                let digest = double_sha256(&txid);
-                let tag = self.key.sign_authority(&txid, &digest);
-                receipts.push(SignedReceipt {
-                    txid_hex: hex::encode(&txid),
+            match eff {
+                Effect::AuthorizeSign {
+                    txid,
                     tx_class,
                     hot_charge,
-                    authority_tag_hex: hex::encode(tag),
-                });
+                } => {
+                    let digest = double_sha256(&txid);
+                    let tag = self.key.sign_authority(&txid, &digest);
+                    let der = self.key.sign_ecdsa_der(&digest).unwrap_or_default();
+                    receipts.push(SignedReceipt {
+                        txid_hex: hex::encode(&txid),
+                        tx_class,
+                        hot_charge,
+                        authority_tag_hex: hex::encode(tag),
+                        guardian_pubkey_hex: pubkey_hex.clone(),
+                        ecdsa_sig_der_hex: hex::encode(der),
+                    });
+                }
+                Effect::EnterLockdown => {
+                    let _ = hooks::HookDispatcher::disabled(self.node_id)
+                        .dispatch(hooks::AlertEvent::Lockdown);
+                }
             }
         }
         StepHttpResponse {

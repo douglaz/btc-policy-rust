@@ -216,6 +216,10 @@ pub struct PeerReceipt {
     pub tx_class: TxClass,
     pub hot_charge: u64,
     pub authority_tag_hex: String,
+    #[serde(default)]
+    pub guardian_pubkey_hex: String,
+    #[serde(default)]
+    pub ecdsa_sig_der_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

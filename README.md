@@ -10,18 +10,18 @@ The Protocol v2 policy state machine, multi-node federation laws, Bitcoin wire c
 | --- | --- | --- |
 | **Verified Bitcoin Codec** | `lean/packages/btc-codec-lean/` | Zero-Mathlib SegWit/legacy wire codec, BIP-143 preimage soundness, Bitcoin Core script-specific dust (`P2WPKH=294`, `P2WSH/P2TR=330`, `P2SH=540`, `P2PKH=546`, `OP_RETURN=0`). |
 | **Verified Policy & Federation Kernel** | `lean/PolicyCore/` | Deterministic single-node & `t`-of-`n` federation state machine (`Types`, `Machine`, `Federation`): fee-inclusive Hot caps, reorg non-amplification, `SPN-26` fee-before-dust ordering, Duress hold + Lockdown, `NCH-21` 512-byte carrier framing, BIP-68 CSV recovery check, and `Poison` fail-closed. |
-| **Machine-Checked Proofs** | `lean/PolicyProofs/` | 28 audited theorems (`PolicyAudit` + `leanchecker --fresh`): Law 1 single-node & federation pre-horizon `SILENCE`, Law 2 `Poison`/`Lockdown`/`Armed` irreversibility & `t`-of-`n` duress blocking quorum, Law 4 reorg non-amplification, Hot caps, `SPN-26`, `NCH-21` constant wire length, CSV lock soundness, and exact dust floors. |
+| **Machine-Checked Proofs** | `lean/PolicyProofs/` | 32 audited theorems (`PolicyAudit` + `leanchecker --fresh`): Law 1 single-node & federation pre-horizon `SILENCE`, Law 2 `Poison`/`Lockdown`/`Armed` irreversibility & `t`-of-`n` duress blocking quorum, Law 4 reorg non-amplification, Hot caps, `SPN-26`, `NCH-21` constant wire length, CSV lock soundness, and exact dust floors. |
 | **C11 Wire-Bytes FFI** | `lean/PolicyFfi/`, `crates/policy-ffi/` | Static Lean archives + C11 shim (`LEAN_ABORT_ON_PANIC=1`) owned by one dedicated Rust OS thread (`OnceLock` + `mpsc::sync_channel`). Supports O(1) persistent `speculative_step` dry-runs without mutating committed state. |
-| **RAM-Only Crypto** | `crates/policy-crypto/` | `ZeroizeOnDrop` Argon2id dual-slot constant-work PIN evaluation (`SPN-16` double-match -> `Duress`) and signing authority key. **Raw PINs and private keys never enter Lean.** |
+| **RAM-Only Crypto** | `crates/policy-crypto/` | `ZeroizeOnDrop` Argon2id dual-slot PIN evaluation (`SPN-16`), pure-Rust `secp256k1` RFC 6979 low-S DER ECDSA signing, and PoP enrollment / echo-restore. **Raw PINs and private keys never enter Lean.** |
 | **Encrypted WAL** | `crates/policy-wal/` | Encrypt-then-MAC (SHA-256-CTR + HMAC-SHA256) hash-chained append-only WAL (`0o600`, `fsync`), deterministic startup replay, and fail-closed `Poison` (`DUR-9`) on tamper/truncation. |
-| **Bitcoin Core RPC & Reorg** | `crates/policy-btc/` | Pure-std JSON-RPC 1.0 client (zeroized `.cookie`/Basic auth), watch-only `listunspent` with `scantxoutset` fallback, chain-tip `ReorgTracker`, and Lean `BtcCodec` dust/BIP-143 bridge. |
+| **Bitcoin Core RPC, P2WSH & Escape** | `crates/policy-btc/` | Pure-std JSON-RPC 1.0 client (`scantxoutset` fallback), `ReorgTracker`, SegWit BIP-141/143 tx builder, P2WSH vault script + Bech32 + witness assembler, and Escape CPFP (`--max-child-fee`) builder. |
 | **Carrier & Quorum** | `crates/policy-fed/` | Fixed-size 512-byte HMAC-SHA256 `CarrierWire` (`NCH-21`) with monotonic `(sender_id, epoch)` replay guard and serial-pass `t`-of-`n` `QuorumCoordinator`. |
 | **Guardian Node** | `crates/policy-node/` | Bounded HTTP/1.1 server (`MAX_BODY_BYTES = 64 KiB`, `/healthz`, `/events`, `/sign`, `/tick`, `/reorg`, `/carrier`, `/poison`), WAL persistence, V9 mainnet refusal, and `btc-policy-node-rs` binary. |
 | **Operator Kit** | `crates/policy-operator/` | Ceremony sealing, strict `WIR-43` `descriptor-backup.json` (`vault_descriptor` + `network`), V9 mainnet refusal, `test-sign` pre-validation, BIP-68 CSV recovery planning, and `btc-policy-operator-rs` binary. |
 
 ## Verification Gate
 
-Run the full unpiped verification gate (Lean build, static archives, 28-theorem axiom audit, `leanchecker --fresh`, Rust workspace tests, and 7 planted negative-control mutations):
+Run the full unpiped verification gate (Lean build, static archives, 32-theorem axiom audit, `leanchecker --fresh`, Rust workspace tests, and 9 planted negative-control mutations):
 
 ```bash
 nix develop --command bash tools/check-all.sh

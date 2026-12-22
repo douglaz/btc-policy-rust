@@ -2,3 +2,4 @@ import PolicyProofs.CodecProofs
 import PolicyProofs.SafetyProofs
 import PolicyProofs.SilenceProofs
 import PolicyProofs.FederationProofs
+import PolicyProofs.ProvenanceProofs

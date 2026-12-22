@@ -4,6 +4,8 @@
 //! chain-tip reorg tracker, and verified Lean `BtcCodec` dust/BIP-143 bridge.
 
 pub mod tx;
+pub mod escape;
+pub mod vault_script;
 
 use policy_ffi::{bip143_digest, dust_threshold, Action, TxOut};
 use serde::{Deserialize, Serialize};

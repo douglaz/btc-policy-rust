@@ -37,6 +37,10 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.fed_applyCarrier_poison_inert
   , ``PolicyProofs.fed_applyCarrier_armed_monotone
   , ``PolicyProofs.recoverySequenceMatchesLock_sound
+  , ``PolicyProofs.law3_quorum_empty_false
+  , ``PolicyProofs.law3_quorum_requires_t_receipts
+  , ``PolicyProofs.law3_poison_blocks_all_tx_classes
+  , ``PolicyProofs.law4_hot_admit_preserves_window_bound
   ]
 
 def main : IO UInt32 := do
