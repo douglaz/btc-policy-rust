@@ -95,6 +95,100 @@ impl VaultScript {
         })
     }
 
+    /// Compile a Protocol v2 P2WSH vault script with an `r`-of-`m` cold-key recovery multisig
+    /// (e.g., 2-of-3 cold keys after `csv_blocks`, matching `btc-policy-lean` parity):
+    ///   OP_IF <user_pk> OP_CHECKSIGVERIFY <t> <g1..gn> <n> OP_CHECKMULTISIG
+    ///   OP_ELSE <csv> OP_CHECKSEQUENCEVERIFY OP_DROP <r> <c1..cm> <m> OP_CHECKMULTISIG
+    ///   OP_ENDIF
+    pub fn compile_with_cold_recovery(
+        user_pubkey: [u8; 33],
+        threshold: u8,
+        mut guardian_pubkeys: Vec<[u8; 33]>,
+        csv_blocks: u16,
+        cold_threshold: u8,
+        mut cold_pubkeys: Vec<[u8; 33]>,
+    ) -> Result<Self, BtcError> {
+        let n = guardian_pubkeys.len();
+        let m = cold_pubkeys.len();
+        if threshold == 0 || (threshold as usize) > n || n > 16 {
+            return Err(BtcError::Protocol("invalid guardian threshold/count".into()));
+        }
+        if cold_threshold == 0 || (cold_threshold as usize) > m || m > 16 {
+            return Err(BtcError::Protocol("invalid cold recovery threshold/count".into()));
+        }
+        if csv_blocks == 0 {
+            return Err(BtcError::Protocol("csv_blocks must be >= 1".into()));
+        }
+        guardian_pubkeys.sort();
+        cold_pubkeys.sort();
+        for w in guardian_pubkeys.windows(2) {
+            if w[0] == w[1] {
+                return Err(BtcError::Protocol("duplicate guardian pubkey".into()));
+            }
+        }
+        for w in cold_pubkeys.windows(2) {
+            if w[0] == w[1] {
+                return Err(BtcError::Protocol("duplicate cold recovery pubkey".into()));
+            }
+        }
+
+        let mut ws = Vec::new();
+        ws.push(OP_IF);
+        push_data(&mut ws, &user_pubkey);
+        ws.push(OP_CHECKSIGVERIFY);
+        ws.push(OP_1_BASE + threshold);
+        for g in &guardian_pubkeys {
+            push_data(&mut ws, g);
+        }
+        ws.push(OP_1_BASE + (n as u8));
+        ws.push(OP_CHECKMULTISIG);
+        ws.push(OP_ELSE);
+        push_script_num(&mut ws, csv_blocks as i64);
+        ws.push(OP_CHECKSEQUENCEVERIFY);
+        ws.push(OP_DROP);
+        ws.push(OP_1_BASE + cold_threshold);
+        for c in &cold_pubkeys {
+            push_data(&mut ws, c);
+        }
+        ws.push(OP_1_BASE + (m as u8));
+        ws.push(OP_CHECKMULTISIG);
+        ws.push(OP_ENDIF);
+
+        let hash = Sha256::digest(&ws);
+        let mut spk = Vec::with_capacity(34);
+        spk.push(OP_0);
+        spk.push(32);
+        spk.extend_from_slice(&hash);
+
+        Ok(Self {
+            user_pubkey,
+            threshold,
+            guardian_pubkeys,
+            csv_blocks,
+            witness_script: ws,
+            script_pubkey: spk,
+        })
+    }
+
+    /// Assemble the SegWit witness stack for an `r`-of-`m` cold-recovery ELSE branch
+    /// (e.g., 2-of-3 cold keys).
+    pub fn assemble_cold_recovery_witness(
+        &self,
+        ordered_cold_der_sigs: &[Vec<u8>],
+        sighash_type: u8,
+    ) -> Vec<Vec<u8>> {
+        let mut witness = Vec::with_capacity(ordered_cold_der_sigs.len() + 3);
+        witness.push(Vec::new()); // BIP-147 NULLDUMMY for OP_CHECKMULTISIG
+        for der in ordered_cold_der_sigs {
+            let mut s = der.clone();
+            s.push(sighash_type);
+            witness.push(s);
+        }
+        witness.push(Vec::new()); // OP_ELSE
+        witness.push(self.witness_script.clone());
+        witness
+    }
+
     /// Encode the P2WSH SegWit v0 Bech32 address for `regtest` (`bcrt`), `signet`/`testnet` (`tb`).
     /// Explicitly refuses mainnet (`bc`) per V9 gate.
     pub fn bech32_address(&self, network: &str) -> Result<String, BtcError> {

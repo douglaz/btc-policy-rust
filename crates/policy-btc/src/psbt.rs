@@ -1,0 +1,307 @@
+#![forbid(unsafe_code)]
+
+//! Minimal BIP-174 PSBT v0 encoder/decoder for hardware-wallet and Bitcoin Core interoperability.
+//!
+//! Supports:
+//! - Global unsigned transaction (`PSBT_GLOBAL_UNSIGNED_TX = 0x00`)
+//! - Per-input `PSBT_IN_WITNESS_UTXO = 0x01`, `PSBT_IN_PARTIAL_SIG = 0x02`,
+//!   `PSBT_IN_SIGHASH_TYPE = 0x03`, `PSBT_IN_WITNESS_SCRIPT = 0x05`,
+//!   and `PSBT_IN_FINAL_SCRIPTWITNESS = 0x08`
+//! - Strict BIP-174 magic (`psbt\xff`) and duplicate-key rejection.
+
+use crate::tx::{push_compact_size, BitcoinTx};
+use crate::BtcError;
+use policy_ffi::TxOut;
+use std::collections::BTreeMap;
+
+const PSBT_MAGIC: [u8; 5] = [0x70, 0x73, 0x62, 0x74, 0xff];
+const PSBT_GLOBAL_UNSIGNED_TX: u8 = 0x00;
+const PSBT_IN_WITNESS_UTXO: u8 = 0x01;
+const PSBT_IN_PARTIAL_SIG: u8 = 0x02;
+const PSBT_IN_SIGHASH_TYPE: u8 = 0x03;
+const PSBT_IN_WITNESS_SCRIPT: u8 = 0x05;
+const PSBT_IN_FINAL_SCRIPTWITNESS: u8 = 0x08;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PsbtInput {
+    pub witness_utxo: Option<TxOut>,
+    pub witness_script: Option<Vec<u8>>,
+    pub sighash_type: Option<u32>,
+    /// Compressed 33-byte pubkey -> DER signature (including sighash byte).
+    pub partial_sigs: BTreeMap<[u8; 33], Vec<u8>>,
+    pub final_script_witness: Option<Vec<Vec<u8>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsbtV0 {
+    pub unsigned_tx_bytes: Vec<u8>,
+    pub inputs: Vec<PsbtInput>,
+    pub output_count: usize,
+}
+
+impl PsbtV0 {
+    pub fn from_unsigned_tx(tx: &BitcoinTx) -> Self {
+        Self {
+            unsigned_tx_bytes: tx.serialize_legacy(),
+            inputs: vec![PsbtInput::default(); tx.inputs.len()],
+            output_count: tx.outputs.len(),
+        }
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&PSBT_MAGIC);
+
+        // Global map
+        write_kv(&mut out, &[PSBT_GLOBAL_UNSIGNED_TX], &self.unsigned_tx_bytes);
+        out.push(0x00); // end global map
+
+        // Input maps
+        for inp in &self.inputs {
+            if let Some(ref utxo) = inp.witness_utxo {
+                let mut val = Vec::new();
+                val.extend_from_slice(&utxo.amount.to_le_bytes());
+                push_compact_size(&mut val, utxo.script_pubkey.len() as u64);
+                val.extend_from_slice(&utxo.script_pubkey);
+                write_kv(&mut out, &[PSBT_IN_WITNESS_UTXO], &val);
+            }
+            for (pk, sig) in &inp.partial_sigs {
+                let mut key = Vec::with_capacity(34);
+                key.push(PSBT_IN_PARTIAL_SIG);
+                key.extend_from_slice(pk);
+                write_kv(&mut out, &key, sig);
+            }
+            if let Some(sh) = inp.sighash_type {
+                write_kv(&mut out, &[PSBT_IN_SIGHASH_TYPE], &sh.to_le_bytes());
+            }
+            if let Some(ref ws) = inp.witness_script {
+                write_kv(&mut out, &[PSBT_IN_WITNESS_SCRIPT], ws);
+            }
+            if let Some(ref wit) = inp.final_script_witness {
+                let mut val = Vec::new();
+                push_compact_size(&mut val, wit.len() as u64);
+                for item in wit {
+                    push_compact_size(&mut val, item.len() as u64);
+                    val.extend_from_slice(item);
+                }
+                write_kv(&mut out, &[PSBT_IN_FINAL_SCRIPTWITNESS], &val);
+            }
+            out.push(0x00); // end input map
+        }
+
+        // Output maps (empty separator per output)
+        for _ in 0..self.output_count {
+            out.push(0x00);
+        }
+        out
+    }
+
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, BtcError> {
+        if bytes.len() < 6 || bytes[0..5] != PSBT_MAGIC {
+            return Err(BtcError::Protocol("invalid PSBT magic".into()));
+        }
+        let mut cursor = 5usize;
+
+        // Parse global map
+        let mut unsigned_tx_bytes: Option<Vec<u8>> = None;
+        loop {
+            let Some((k, v)) = read_kv(bytes, &mut cursor)? else {
+                break;
+            };
+            if k == [PSBT_GLOBAL_UNSIGNED_TX] {
+                if unsigned_tx_bytes.is_some() {
+                    return Err(BtcError::Protocol("duplicate PSBT_GLOBAL_UNSIGNED_TX".into()));
+                }
+                unsigned_tx_bytes = Some(v);
+            }
+        }
+        let unsigned_tx_bytes = unsigned_tx_bytes
+            .ok_or_else(|| BtcError::Protocol("missing PSBT_GLOBAL_UNSIGNED_TX".into()))?;
+        let (in_count, out_count) = scan_legacy_tx_counts(&unsigned_tx_bytes)?;
+
+        let mut inputs = Vec::with_capacity(in_count);
+        for _ in 0..in_count {
+            let mut pin = PsbtInput::default();
+            loop {
+                let Some((k, v)) = read_kv(bytes, &mut cursor)? else {
+                    break;
+                };
+                match k[0] {
+                    PSBT_IN_WITNESS_UTXO if k.len() == 1 => {
+                        if v.len() < 9 {
+                            return Err(BtcError::Protocol("truncated PSBT witness_utxo".into()));
+                        }
+                        let amount = u64::from_le_bytes(v[0..8].try_into().unwrap());
+                        let mut c = 8usize;
+                        let spk_len = read_compact_size(&v, &mut c)? as usize;
+                        if c + spk_len != v.len() {
+                            return Err(BtcError::Protocol("malformed PSBT witness_utxo script".into()));
+                        }
+                        pin.witness_utxo = Some(TxOut {
+                            amount,
+                            script_pubkey: v[c..c + spk_len].to_vec(),
+                        });
+                    }
+                    PSBT_IN_PARTIAL_SIG if k.len() == 34 => {
+                        let mut pk = [0u8; 33];
+                        pk.copy_from_slice(&k[1..34]);
+                        if pin.partial_sigs.insert(pk, v).is_some() {
+                            return Err(BtcError::Protocol("duplicate PSBT partial sig".into()));
+                        }
+                    }
+                    PSBT_IN_SIGHASH_TYPE if k.len() == 1 && v.len() == 4 => {
+                        pin.sighash_type = Some(u32::from_le_bytes(v.try_into().unwrap()));
+                    }
+                    PSBT_IN_WITNESS_SCRIPT if k.len() == 1 => {
+                        pin.witness_script = Some(v);
+                    }
+                    PSBT_IN_FINAL_SCRIPTWITNESS if k.len() == 1 => {
+                        let mut c = 0usize;
+                        let count = read_compact_size(&v, &mut c)? as usize;
+                        let mut stack = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let len = read_compact_size(&v, &mut c)? as usize;
+                            if c + len > v.len() {
+                                return Err(BtcError::Protocol("truncated final witness".into()));
+                            }
+                            stack.push(v[c..c + len].to_vec());
+                            c += len;
+                        }
+                        pin.final_script_witness = Some(stack);
+                    }
+                    _ => {}
+                }
+            }
+            inputs.push(pin);
+        }
+
+        // Consume output maps
+        for _ in 0..out_count {
+            while read_kv(bytes, &mut cursor)?.is_some() {}
+        }
+
+        Ok(Self {
+            unsigned_tx_bytes,
+            inputs,
+            output_count: out_count,
+        })
+    }
+}
+
+fn write_kv(out: &mut Vec<u8>, key: &[u8], val: &[u8]) {
+    push_compact_size(out, key.len() as u64);
+    out.extend_from_slice(key);
+    push_compact_size(out, val.len() as u64);
+    out.extend_from_slice(val);
+}
+
+fn read_kv(bytes: &[u8], cursor: &mut usize) -> Result<Option<(Vec<u8>, Vec<u8>)>, BtcError> {
+    let klen = read_compact_size(bytes, cursor)? as usize;
+    if klen == 0 {
+        return Ok(None);
+    }
+    if *cursor + klen > bytes.len() {
+        return Err(BtcError::Protocol("truncated PSBT key".into()));
+    }
+    let key = bytes[*cursor..*cursor + klen].to_vec();
+    *cursor += klen;
+    let vlen = read_compact_size(bytes, cursor)? as usize;
+    if *cursor + vlen > bytes.len() {
+        return Err(BtcError::Protocol("truncated PSBT value".into()));
+    }
+    let val = bytes[*cursor..*cursor + vlen].to_vec();
+    *cursor += vlen;
+    Ok(Some((key, val)))
+}
+
+fn read_compact_size(bytes: &[u8], cursor: &mut usize) -> Result<u64, BtcError> {
+    if *cursor >= bytes.len() {
+        return Err(BtcError::Protocol("unexpected EOF in compactSize".into()));
+    }
+    let first = bytes[*cursor];
+    *cursor += 1;
+    match first {
+        0..=0xfc => Ok(first as u64),
+        0xfd => {
+            if *cursor + 2 > bytes.len() {
+                return Err(BtcError::Protocol("truncated u16 compactSize".into()));
+            }
+            let v = u16::from_le_bytes(bytes[*cursor..*cursor + 2].try_into().unwrap()) as u64;
+            *cursor += 2;
+            Ok(v)
+        }
+        0xfe => {
+            if *cursor + 4 > bytes.len() {
+                return Err(BtcError::Protocol("truncated u32 compactSize".into()));
+            }
+            let v = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap()) as u64;
+            *cursor += 4;
+            Ok(v)
+        }
+        0xff => {
+            if *cursor + 8 > bytes.len() {
+                return Err(BtcError::Protocol("truncated u64 compactSize".into()));
+            }
+            let v = u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap());
+            *cursor += 8;
+            Ok(v)
+        }
+    }
+}
+
+fn scan_legacy_tx_counts(raw: &[u8]) -> Result<(usize, usize), BtcError> {
+    if raw.len() < 10 {
+        return Err(BtcError::Protocol("truncated legacy tx in PSBT".into()));
+    }
+    let mut c = 4usize; // version
+    let in_count = read_compact_size(raw, &mut c)? as usize;
+    for _ in 0..in_count {
+        c = c
+            .checked_add(36)
+            .ok_or_else(|| BtcError::Protocol("tx overflow".into()))?; // prevout
+        let slen = read_compact_size(raw, &mut c)? as usize;
+        c = c
+            .checked_add(slen + 4)
+            .ok_or_else(|| BtcError::Protocol("tx overflow".into()))?; // scriptSig + sequence
+        if c > raw.len() {
+            return Err(BtcError::Protocol("truncated tx input in PSBT".into()));
+        }
+    }
+    let out_count = read_compact_size(raw, &mut c)? as usize;
+    Ok((in_count, out_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tx::TxInput;
+
+    #[test]
+    fn psbt_v0_roundtrip_with_partial_sigs_and_witness_script() {
+        let mut p2wpkh = vec![0x00, 0x14];
+        p2wpkh.extend_from_slice(&[0x33; 20]);
+        let inp = TxInput::from_display_txid_hex(&"bb".repeat(32), 0, 0xffff_fffe).unwrap();
+        let tx = BitcoinTx::new_v2(
+            vec![inp],
+            vec![TxOut {
+                amount: 20_000,
+                script_pubkey: p2wpkh.clone(),
+            }],
+            0,
+        );
+        let mut psbt = PsbtV0::from_unsigned_tx(&tx);
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            amount: 21_000,
+            script_pubkey: p2wpkh,
+        });
+        psbt.inputs[0].witness_script = Some(vec![0x51, 0xac]);
+        psbt.inputs[0].sighash_type = Some(1);
+        psbt.inputs[0]
+            .partial_sigs
+            .insert([0x02u8; 33], vec![0x30, 0x44, 0x01]);
+
+        let raw = psbt.serialize();
+        let decoded = PsbtV0::deserialize(&raw).unwrap();
+        assert_eq!(decoded, psbt);
+    }
+}

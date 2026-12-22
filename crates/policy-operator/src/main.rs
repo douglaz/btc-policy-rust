@@ -4,6 +4,9 @@ use policy_crypto::ceremony::EnrollmentOffer;
 use policy_fed::PeerEndpoint;
 use policy_ffi::{PolicyConfig, TxOut};
 use policy_operator::ceremony_ops::assemble_and_seal_from_offers;
+use policy_ffi::TxClass;
+use policy_operator::test_sign::dry_run_test_sign;
+use policy_operator::watch::snapshot_vault;
 use policy_operator::{
     federation_status, plan_recovery, retire_federation, seal_ceremony,
     verify_descriptor_backup_file, CeremonySpec,
@@ -29,6 +32,8 @@ fn print_usage() {
            ceremony-seal <spec.json>\n  \
            backup-verify <descriptor-backup.json>\n  \
            recover-plan <descriptor-backup.json> <csv_blocks> <nsequence> <dest_script_hex> <amount_sats> <fee_sats> <max_child_fee>\n  \
+           test-sign <policy.json> <hot|escape|refresh> <dest_script_hex> <amount_sats> <fee_sats>\n  \
+           watch <threshold> <host1:port,host2:port,...> <descriptor-backup.json>\n  \
            status <host1:port,host2:port,...>\n  \
            retire <host1:port,host2:port,...>"
     );
@@ -102,6 +107,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_child_fee,
             )?;
             println!("{}", serde_json::to_string_pretty(&plan)?);
+            Ok(())
+        }
+        "test-sign" if args.len() == 6 => {
+            let policy: PolicyConfig = serde_json::from_str(&std::fs::read_to_string(&args[1])?)?;
+            let tx_class = match args[2].to_ascii_lowercase().as_str() {
+                "hot" => TxClass::Hot,
+                "escape" => TxClass::Escape,
+                "refresh" => TxClass::Refresh,
+                other => return Err(format!("invalid tx_class: {other}").into()),
+            };
+            let script = hex::decode(&args[3])?;
+            let amount: u64 = args[4].parse()?;
+            let fee: u64 = args[5].parse()?;
+            let report = dry_run_test_sign(
+                &policy,
+                vec![0x01u8; 32],
+                tx_class,
+                vec![TxOut {
+                    amount,
+                    script_pubkey: script,
+                }],
+                fee,
+                1000,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.would_accept {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        "watch" if args.len() == 4 => {
+            let threshold: usize = args[1].parse()?;
+            let peers = parse_peers(&args[2]);
+            let backup = verify_descriptor_backup_file(&args[3])?;
+            let snap = snapshot_vault(
+                threshold,
+                &peers,
+                &backup.vault_descriptor,
+                None,
+                Duration::from_secs(5),
+            );
+            println!("{}", serde_json::to_string_pretty(&snap)?);
+            if !snap.quorum_healthy {
+                std::process::exit(1);
+            }
             Ok(())
         }
         "status" if args.len() == 2 => {

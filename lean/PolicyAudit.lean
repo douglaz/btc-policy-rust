@@ -52,6 +52,12 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.fed_trace_duress_blocks_hot_quorum_forever
   , ``PolicyProofs.fed_trace_reorg_sequence_never_amplifies_any_node
   , ``PolicyProofs.fed_applyCarrier_all_armed_monotone
+  , ``PolicyProofs.law2_freeze_zero_effects
+  , ``PolicyProofs.law2_freeze_armed_irreversible
+  , ``PolicyProofs.law1_freeze_pre_horizon_silence
+  , ``PolicyProofs.law2_lockdown_escape_never_authorizes_hot
+  , ``PolicyProofs.law2_lockdown_escape_poison_blocked
+  , ``PolicyProofs.law4_escape_admit_respects_script_fee_and_dust
   ]
 
 def main : IO UInt32 := do

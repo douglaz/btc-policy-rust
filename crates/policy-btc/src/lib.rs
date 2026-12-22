@@ -3,6 +3,7 @@
 //! Pure-std Bitcoin Core JSON-RPC client, watch-only UTXO scanner with `scantxoutset` fallback,
 //! chain-tip reorg tracker, and verified Lean `BtcCodec` dust/BIP-143 bridge.
 
+pub mod psbt;
 pub mod tx;
 pub mod escape;
 pub mod vault_script;

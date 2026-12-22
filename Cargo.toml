@@ -8,6 +8,7 @@ members = [
     "crates/policy-fed",
     "crates/policy-node",
     "crates/policy-operator",
+    "crates/policy-verify",
 ]
 
 [workspace.package]

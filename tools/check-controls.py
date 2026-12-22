@@ -146,6 +146,22 @@ def main() -> int:
             "FedTraceProofs",
         ),
         (
+            "freeze-clears-armed",
+            "PolicyCore/EscapeFreeze.lean",
+            "    let armed' := st.armed || isDuress",
+            "    let armed' := isDuress",
+            ["lake", "build", "PolicyProofs.EscapeFreezeProofs"],
+            "EscapeFreezeProofs",
+        ),
+        (
+            "escape-skips-dest-check",
+            "PolicyCore/EscapeFreeze.lean",
+            "  else if outs.isEmpty || !outputsAllowed dp .escape outs then",
+            "  else if outs.isEmpty then",
+            ["lake", "build", "PolicyProofs.EscapeFreezeProofs"],
+            "EscapeFreezeProofs",
+        ),
+        (
             "sorry-axiom-plant",
             "PolicyProofs/SafetyProofs.lean",
             "  cases a with\n  | signRequest txid txClass outputs fee verdict now =>\n      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]",
