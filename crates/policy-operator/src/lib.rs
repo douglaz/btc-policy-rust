@@ -6,6 +6,8 @@
 //! Zero duplicated consensus logic: BIP-68 CSV locktime checks and Bitcoin Core script-specific
 //! dust thresholds are delegated directly to verified Lean `PolicyCore` + `BtcCodec` via `policy-ffi`.
 
+pub mod ceremony_ops;
+
 use policy_fed::{PeerEndpoint, QuorumCoordinator, QuorumResult};
 use policy_ffi::{
     dust_threshold, recovery_sequence_matches_lock as lean_recovery_lock_ok, PolicyConfig,

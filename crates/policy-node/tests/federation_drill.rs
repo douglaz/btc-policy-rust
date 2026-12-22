@@ -133,6 +133,7 @@ fn drill_3_of_5_twin_federation_silence_carrier_and_quorum_block() {
         fee: 1_000,
         pin: "pin-one".into(),
         now: 1000,
+        sighash_hex: None,
     })
     .unwrap();
 

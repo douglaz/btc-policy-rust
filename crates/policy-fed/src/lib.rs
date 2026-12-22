@@ -11,6 +11,8 @@
 //! - Monotonic `(sender_id, epoch)` replay guard rejects stale or duplicate carrier frames.
 //! - Serial peer dispatch within a total time budget avoids thundering-herd races.
 
+pub mod transport;
+
 use hmac::{Hmac, Mac};
 use policy_ffi::{PublicObs, TxClass};
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,10 @@ pub struct PeerPsk {
 impl PeerPsk {
     pub fn from_bytes(key: [u8; 32]) -> Self {
         Self { key }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.key
     }
 
     fn compute_mac(&self, body: &[u8; BODY_LEN]) -> [u8; MAC_LEN] {

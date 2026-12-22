@@ -10,7 +10,7 @@ The Protocol v2 policy state machine, multi-node federation laws, Bitcoin wire c
 | --- | --- | --- |
 | **Verified Bitcoin Codec** | `lean/packages/btc-codec-lean/` | Zero-Mathlib SegWit/legacy wire codec, BIP-143 preimage soundness, Bitcoin Core script-specific dust (`P2WPKH=294`, `P2WSH/P2TR=330`, `P2SH=540`, `P2PKH=546`, `OP_RETURN=0`). |
 | **Verified Policy & Federation Kernel** | `lean/PolicyCore/` | Deterministic single-node & `t`-of-`n` federation state machine (`Types`, `Machine`, `Federation`): fee-inclusive Hot caps, reorg non-amplification, `SPN-26` fee-before-dust ordering, Duress hold + Lockdown, `NCH-21` 512-byte carrier framing, BIP-68 CSV recovery check, and `Poison` fail-closed. |
-| **Machine-Checked Proofs** | `lean/PolicyProofs/` | 32 audited theorems (`PolicyAudit` + `leanchecker --fresh`): Law 1 single-node & federation pre-horizon `SILENCE`, Law 2 `Poison`/`Lockdown`/`Armed` irreversibility & `t`-of-`n` duress blocking quorum, Law 4 reorg non-amplification, Hot caps, `SPN-26`, `NCH-21` constant wire length, CSV lock soundness, and exact dust floors. |
+| **Machine-Checked Proofs** | `lean/PolicyProofs/` | 39 audited theorems (`PolicyAudit` + `leanchecker --fresh`): Law 1 single-node & federation pre-horizon `SILENCE`, Law 2 `Poison`/`Lockdown`/`Armed` irreversibility & `t`-of-`n` duress blocking quorum, Law 4 reorg non-amplification, Hot caps, `SPN-26`, `NCH-21` constant wire length, CSV lock soundness, and exact dust floors. |
 | **C11 Wire-Bytes FFI** | `lean/PolicyFfi/`, `crates/policy-ffi/` | Static Lean archives + C11 shim (`LEAN_ABORT_ON_PANIC=1`) owned by one dedicated Rust OS thread (`OnceLock` + `mpsc::sync_channel`). Supports O(1) persistent `speculative_step` dry-runs without mutating committed state. |
 | **RAM-Only Crypto** | `crates/policy-crypto/` | `ZeroizeOnDrop` Argon2id dual-slot PIN evaluation (`SPN-16`), pure-Rust `secp256k1` RFC 6979 low-S DER ECDSA signing, and PoP enrollment / echo-restore. **Raw PINs and private keys never enter Lean.** |
 | **Encrypted WAL** | `crates/policy-wal/` | Encrypt-then-MAC (SHA-256-CTR + HMAC-SHA256) hash-chained append-only WAL (`0o600`, `fsync`), deterministic startup replay, and fail-closed `Poison` (`DUR-9`) on tamper/truncation. |
@@ -21,7 +21,7 @@ The Protocol v2 policy state machine, multi-node federation laws, Bitcoin wire c
 
 ## Verification Gate
 
-Run the full unpiped verification gate (Lean build, static archives, 32-theorem axiom audit, `leanchecker --fresh`, Rust workspace tests, and 9 planted negative-control mutations):
+Run the full unpiped verification gate (Lean build, static archives, 39-theorem axiom audit, `leanchecker --fresh`, Rust workspace tests, and 11 planted negative-control mutations):
 
 ```bash
 nix develop --command bash tools/check-all.sh
@@ -36,6 +36,11 @@ nix develop --command cargo run -p policy-node --bin btc-policy-node-rs -- --net
 ## Status
 
 Experimental regtest/signet/testnet4 implementation; mainnet is explicitly refused (V9 gate). Do not use with real mainnet funds.
+
+## Documentation
+
+- [Operator Guide](docs/operator-guide.md)
+- [Protocol v2 Conformance Matrix](docs/conformance-matrix.md)
 
 ## License
 

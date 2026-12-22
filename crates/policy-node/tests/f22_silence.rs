@@ -90,6 +90,7 @@ fn f22_interleaved_8_pairs_zero_byte_divergence_and_ecdsa_receipts() {
             fee: 600,
             pin: "pin-alpha".into(),
             now: 1000,
+            sighash_hex: None,
         })
         .unwrap();
 

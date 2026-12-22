@@ -114,6 +114,22 @@ def main() -> int:
             "ProvenanceProofs",
         ),
         (
+            "ceremony-zero-threshold",
+            "PolicyCore/Ceremony.lean",
+            "  decide (1 ≤ c.threshold) &&",
+            "  true &&",
+            ["lake", "build", "PolicyProofs.CeremonyProofs"],
+            "CeremonyProofs",
+        ),
+        (
+            "poison-clears-on-tick",
+            "PolicyCore/Machine.lean",
+            "  if st.poisoned then\n    { state := st",
+            "  if st.poisoned then\n    { state := { st with poisoned := false }",
+            ["lake", "build", "PolicyProofs.TraceProofs"],
+            "TraceProofs",
+        ),
+        (
             "sorry-axiom-plant",
             "PolicyProofs/SafetyProofs.lean",
             "  cases a with\n  | signRequest txid txClass outputs fee verdict now =>\n      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]",

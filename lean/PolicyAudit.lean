@@ -41,6 +41,13 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.law3_quorum_requires_t_receipts
   , ``PolicyProofs.law3_poison_blocks_all_tx_classes
   , ``PolicyProofs.law4_hot_admit_preserves_window_bound
+  , ``PolicyProofs.ceremony_valid_implies_blocking_minority_blocks
+  , ``PolicyProofs.recovery_lock_rejects_disable_bit
+  , ``PolicyProofs.recovery_lock_rejects_time_bit
+  , ``PolicyProofs.trace_poison_irreversible_and_zero_effects
+  , ``PolicyProofs.trace_armed_never_authorizes_hot
+  , ``PolicyProofs.trace_reorg_sequence_never_amplifies_budget
+  , ``PolicyProofs.trace_sign_sequence_preserves_window_bound
   ]
 
 def main : IO UInt32 := do

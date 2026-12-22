@@ -3,3 +3,5 @@ import PolicyProofs.SafetyProofs
 import PolicyProofs.SilenceProofs
 import PolicyProofs.FederationProofs
 import PolicyProofs.ProvenanceProofs
+import PolicyProofs.CeremonyProofs
+import PolicyProofs.TraceProofs

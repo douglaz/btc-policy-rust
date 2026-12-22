@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 hex.workspace = true
 policy-btc = { path = "../policy-btc" }
+policy-crypto = { path = "../policy-crypto" }
 policy-fed = { path = "../policy-fed" }
 policy-ffi = { path = "../policy-ffi" }
 serde.workspace = true

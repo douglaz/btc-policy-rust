@@ -39,6 +39,8 @@ pub struct SignHttpRequest {
     pub fee: u64,
     pub pin: String,
     pub now: u64,
+    #[serde(default)]
+    pub sighash_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +91,8 @@ pub struct GuardianNode {
     carrier_inbox: Mutex<CarrierInbox>,
     carrier_ack_psk: PeerPsk,
     carrier_epoch: AtomicU64,
+    pending_sighashes: Mutex<std::collections::HashMap<Vec<u8>, [u8; 32]>>,
+    hook_dispatcher: Mutex<hooks::HookDispatcher>,
     events: Mutex<Vec<PublicObs>>,
 }
 
@@ -104,6 +108,8 @@ impl GuardianNode {
             carrier_inbox: Mutex::new(CarrierInbox::new()),
             carrier_ack_psk: PeerPsk::from_bytes([0u8; 32]),
             carrier_epoch: AtomicU64::new(1),
+            pending_sighashes: Mutex::new(std::collections::HashMap::new()),
+            hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(0)),
             events: Mutex::new(Vec::new()),
         })
     }
@@ -154,6 +160,8 @@ impl GuardianNode {
             carrier_inbox: Mutex::new(CarrierInbox::new()),
             carrier_ack_psk: ack_psk,
             carrier_epoch: AtomicU64::new(1),
+            pending_sighashes: Mutex::new(std::collections::HashMap::new()),
+            hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(0)),
             events: Mutex::new(Vec::new()),
         })
     }
@@ -188,6 +196,8 @@ impl GuardianNode {
                             carrier_inbox: Mutex::new(CarrierInbox::new()),
                             carrier_ack_psk: ack_psk,
                             carrier_epoch: AtomicU64::new(1),
+                            pending_sighashes: Mutex::new(std::collections::HashMap::new()),
+                            hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(node_id)),
                             events: Mutex::new(Vec::new()),
                         });
                     }
@@ -215,6 +225,8 @@ impl GuardianNode {
                     carrier_inbox: Mutex::new(CarrierInbox::new()),
                     carrier_ack_psk: ack_psk,
                     carrier_epoch: AtomicU64::new(1),
+                    pending_sighashes: Mutex::new(std::collections::HashMap::new()),
+                    hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(node_id)),
                     events: Mutex::new(Vec::new()),
                 })
             }
@@ -230,6 +242,8 @@ impl GuardianNode {
                     carrier_inbox: Mutex::new(CarrierInbox::new()),
                     carrier_ack_psk: ack_psk,
                     carrier_epoch: AtomicU64::new(1),
+                    pending_sighashes: Mutex::new(std::collections::HashMap::new()),
+                    hook_dispatcher: Mutex::new(hooks::HookDispatcher::disabled(node_id)),
                     events: Mutex::new(Vec::new()),
                 })
             }
@@ -271,6 +285,15 @@ impl GuardianNode {
                 amount: o.amount,
                 script_pubkey,
             });
+        }
+        if let Some(ref sh_hex) = req.sighash_hex {
+            let sh_bytes = hex::decode(sh_hex).map_err(|_| "invalid sighash_hex")?;
+            if sh_bytes.len() != 32 {
+                return Err("sighash_hex must be 32 bytes".into());
+            }
+            let mut sh_arr = [0u8; 32];
+            sh_arr.copy_from_slice(&sh_bytes);
+            self.pending_sighashes.lock().unwrap().insert(txid.clone(), sh_arr);
         }
         // Raw PIN stays strictly in Rust; Lean receives only discrete PinVerdict.
         let verdict = self.pins.evaluate(&pin_bytes);
@@ -366,6 +389,10 @@ impl GuardianNode {
         self.key.public_key_compressed()
     }
 
+    pub fn set_alert_hook(&self, hook_binary: std::path::PathBuf) {
+        *self.hook_dispatcher.lock().unwrap() = hooks::HookDispatcher::new(self.node_id, hook_binary);
+    }
+
     fn finalize_reply(&self, reply: StepReply) -> StepHttpResponse {
         self.events.lock().unwrap().push(reply.obs.clone());
         let mut receipts = Vec::new();
@@ -377,7 +404,12 @@ impl GuardianNode {
                     tx_class,
                     hot_charge,
                 } => {
-                    let digest = double_sha256(&txid);
+                    let digest = self
+                        .pending_sighashes
+                        .lock()
+                        .unwrap()
+                        .remove(&txid)
+                        .unwrap_or_else(|| double_sha256(&txid));
                     let tag = self.key.sign_authority(&txid, &digest);
                     let der = self.key.sign_ecdsa_der(&digest).unwrap_or_default();
                     receipts.push(SignedReceipt {
@@ -390,7 +422,10 @@ impl GuardianNode {
                     });
                 }
                 Effect::EnterLockdown => {
-                    let _ = hooks::HookDispatcher::disabled(self.node_id)
+                    let _ = self
+                        .hook_dispatcher
+                        .lock()
+                        .unwrap()
                         .dispatch(hooks::AlertEvent::Lockdown);
                 }
             }

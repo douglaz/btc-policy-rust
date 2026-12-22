@@ -1,0 +1,72 @@
+# Operator Guide (`btc-policy-rust`)
+
+Step-by-step operational workflow for enrolling guardians, sealing a `t`-of-`n` Protocol v2 vault ceremony, verifying `WIR-43` descriptor backups, operating Hot/Escape/Refresh spends, and executing a timelocked BIP-68 CSV Recovery.
+
+> **Safety Gate (V9):** `btc-policy-node-rs` and `btc-policy-operator-rs` support `regtest`, `signet`, and `testnet4` only and explicitly refuse `mainnet`.
+
+## 1. Guardian Enrollment (`--enroll`)
+
+Each of the `n` guardians generates its RAM-only `secp256k1` signing key and emits a signed Proof-of-Possession `EnrollmentOffer`:
+
+```bash
+btc-policy-node-rs --enroll --node-id 1 --out offer-1.json
+btc-policy-node-rs --enroll --node-id 2 --out offer-2.json
+btc-policy-node-rs --enroll --node-id 3 --out offer-3.json
+```
+
+Combine the offers into a JSON array `offers.json`.
+
+## 2. Ceremony Assembly & Sealing (`ceremony-assemble`)
+
+The operator verifies every guardian's ECDSA proof-of-possession, compiles the canonical P2WSH `VaultScript`, derives the Bech32 deposit address (`bcrt1q...` / `tb1q...`), produces the `WIR-43` `descriptor-backup.json` (`vault_descriptor` + `network`), and writes per-guardian endorsement bundles:
+
+```bash
+btc-policy-operator-rs ceremony-assemble regtest 2 <user_compressed_pubkey_hex> 144 offers.json ceremony-pkg.json
+```
+
+## 3. Guardian Endorsement & Echo-Restore (`--endorse`)
+
+Each guardian verifies its endorsement bundle and emits an `EchoRestoreAttestation` proving it holds the exact sealed key before serving live traffic:
+
+```bash
+btc-policy-node-rs --endorse --node-id 1 --bundle endorsement-1.json --out echo-1.json
+```
+
+## 4. Backup Verification (`backup-verify`, `WIR-43`)
+
+Verify that `descriptor-backup.json` contains strictly `vault_descriptor` and `network` (non-mainnet):
+
+```bash
+btc-policy-operator-rs backup-verify descriptor-backup.json
+```
+
+## 5. Starting Guardians with Encrypted WAL & Isolated Hooks
+
+```bash
+btc-policy-node-rs \
+  --network regtest \
+  --node-id 1 \
+  --bind 127.0.0.1:8781 \
+  --wal ./state/node-1.wal \
+  --hook /path/to/post-horizon-alert-hook
+```
+
+- Every state transition (including authenticated `Carrier` frames) is encrypted with SHA-256-CTR + HMAC-SHA256, hash-chained, and `fsync`ed before releasing any signature.
+- Any WAL truncation, key mismatch, or bit flip triggers `DUR-9` fail-closed `Poison` inside the verified Lean kernel on startup.
+- Alert hooks fire ONLY on post-horizon `Lockdown` or `Poison` inside a scrubbed environment (`env_clear()`, null stdio).
+
+## 6. Fleet Health & Vault Retirement
+
+```bash
+btc-policy-operator-rs status 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783
+btc-policy-operator-rs retire 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783
+```
+
+## 7. Timelocked BIP-68 CSV Recovery (`recover-plan`)
+
+When guardians are unavailable or retired, plan a recovery spend after `csv_blocks` confirmations using the `WIR-43` backup (validated by Lean `recovery_sequence_matches_lock` and `BtcCodec` Core script-specific dust floors):
+
+```bash
+btc-policy-operator-rs recover-plan \
+  descriptor-backup.json 144 144 <dest_script_pubkey_hex> 40000 500 2000
+```

@@ -106,6 +106,7 @@ fn chn19_script_specific_dust_thresholds() {
             fee: 500,
             verdict: PinVerdict::Normal,
             now: 1000,
+            sighash_hex: None,
         })
         .unwrap();
     assert!(!r_low.obs.accepted);
@@ -123,6 +124,7 @@ fn chn19_script_specific_dust_thresholds() {
             fee: 500,
             verdict: PinVerdict::Normal,
             now: 1000,
+            sighash_hex: None,
         })
         .unwrap();
     assert!(r_ok.obs.accepted);
@@ -140,6 +142,7 @@ fn chn19_script_specific_dust_thresholds() {
             fee: 500,
             verdict: PinVerdict::Normal,
             now: 1000,
+            sighash_hex: None,
         })
         .unwrap();
     assert_eq!(r_p2pkh_low.obs.refusal, Refusal::DustOutput);
@@ -155,6 +158,7 @@ fn chn19_script_specific_dust_thresholds() {
             fee: 500,
             verdict: PinVerdict::Normal,
             now: 1000,
+            sighash_hex: None,
         })
         .unwrap();
     assert!(r_p2pkh_ok.obs.accepted);
@@ -207,6 +211,7 @@ fn spn26_fee_before_dust_and_hot_caps_and_refresh_subordination() {
             fee: 5_001,
             verdict: PinVerdict::Normal,
             now: 1000,
+            sighash_hex: None,
         })
         .unwrap();
     assert!(!dual.obs.accepted);
@@ -224,6 +229,7 @@ fn spn26_fee_before_dust_and_hot_caps_and_refresh_subordination() {
             fee: 2_000,
             verdict: PinVerdict::Normal,
             now: 1000,
+            sighash_hex: None,
         })
         .unwrap();
     assert_eq!(over_tx.obs.refusal, Refusal::HotPerTxExceeded);
@@ -240,6 +246,7 @@ fn spn26_fee_before_dust_and_hot_caps_and_refresh_subordination() {
             fee: 1_000,
             verdict: PinVerdict::Normal,
             now: 1000,
+            sighash_hex: None,
         })
         .unwrap();
     assert!(first.obs.accepted);
@@ -295,6 +302,7 @@ fn reorg_non_amplification_and_speculative_rollback() {
             fee: 1_000,
             verdict: PinVerdict::Normal,
             now: 1000,
+            sighash_hex: None,
         })
         .unwrap();
     assert!(spec.obs.accepted);
@@ -315,6 +323,7 @@ fn reorg_non_amplification_and_speculative_rollback() {
             fee: 1_000,
             verdict: PinVerdict::Normal,
             now: 1000,
+            sighash_hex: None,
         })
         .unwrap();
     assert_eq!(committed.obs.remaining_hot_budget, 39_000);
@@ -370,6 +379,7 @@ fn law1_live_twin_node_http_silence_and_law2_post_horizon_lockdown() {
         fee: 500,
         pin: String::from_utf8(pin_a.to_vec()).unwrap(),
         now: 1000,
+        sighash_hex: None,
     };
     let sign_body = serde_json::to_string(&sign_req).unwrap();
     let (st_n1, body_n1) = http_request(addr_n, "POST", "/sign", &sign_body);
@@ -433,6 +443,7 @@ fn law1_live_twin_node_http_silence_and_law2_post_horizon_lockdown() {
         fee: 500,
         pin: String::from_utf8(pin_b.to_vec()).unwrap(),
         now: 2900,
+        sighash_hex: None,
     };
     let (st_d5, body_d5) = http_request(
         addr_d,
@@ -561,6 +572,7 @@ fn wal_restart_replay_and_dur9_tamper_poison() {
                 fee: 1_000,
                 pin: "pin-n".into(),
                 now: 1000,
+                sighash_hex: None,
             })
             .unwrap();
         assert!(resp.obs.accepted);
@@ -658,6 +670,7 @@ fn federation_2_of_3_quorum_and_carrier_lockdown_propagation() {
         fee: 500,
         pin: "fed-pin".into(),
         now: 1000,
+        sighash_hex: None,
     })
     .unwrap();
     let admit = coord.broadcast_json("/sign", &sign_body);
@@ -706,6 +719,7 @@ fn federation_2_of_3_quorum_and_carrier_lockdown_propagation() {
         fee: 500,
         pin: "fed-pin".into(),
         now: 2000,
+        sighash_hex: None,
     })
     .unwrap();
     let _ = coord.broadcast_json("/sign", &sign2);
