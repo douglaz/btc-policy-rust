@@ -1,37 +1,41 @@
 # btc-policy-rust
 
-Greenfield proof-of-concept **Rust + Lean 4** formally verified Bitcoin Policy soft-vault guardian node.
+Greenfield **Rust + Lean 4** formally verified Bitcoin Policy soft-vault implementation.
 
-The policy state machine, Bitcoin wire codec, script-specific dust rules, and BIP-143 sighash construction are written and machine-checked in **Lean 4** (zero Mathlib, zero `sorry`, standard axioms only). Memory-safe **Rust** handles RAM-only Argon2id PIN custody, constant-time secret zeroization, bounded HTTP/1.1 transport, and a single-threaded C11 wire-bytes FFI bridge into the verified Lean kernel.
+The Protocol v2 policy state machine, multi-node federation laws, Bitcoin wire codec, script-specific dust rules, and BIP-143 sighash construction are written and machine-checked in **Lean 4** (zero Mathlib, zero `sorry`, standard axioms only). Memory-safe **Rust** (`#![forbid(unsafe_code)]` across every systems crate) handles RAM-only Argon2id PIN custody, encrypted hash-chained WAL durability, fixed-size authenticated carrier gossip, Bitcoin Core JSON-RPC + reorg tracking, operator ceremony/recovery tooling, and bounded HTTP/1.1 transport through a single-threaded C11 wire-bytes FFI bridge.
 
 ## Architecture
 
 | Layer | Location | Responsibility & Safety Boundary |
 | --- | --- | --- |
 | **Verified Bitcoin Codec** | `lean/packages/btc-codec-lean/` | Zero-Mathlib SegWit/legacy wire codec, BIP-143 preimage soundness, Bitcoin Core script-specific dust (`P2WPKH=294`, `P2WSH/P2TR=330`, `P2SH=540`, `P2PKH=546`, `OP_RETURN=0`). |
-| **Verified Policy Kernel** | `lean/PolicyCore/` | Pure deterministic Protocol v2 state machine (`NodeState`, `Action`, `PublicObs`, `Effect`): Hot per-tx & rolling fee-inclusive caps, reorg non-amplification, `SPN-26` fee-before-dust refusal ordering, Duress hold + horizon Lockdown, and `Poison` fail-closed. |
-| **Machine-Checked Proofs** | `lean/PolicyProofs/` | 20 audited theorems (`PolicyAudit` + `leanchecker --fresh`): Law 1 pre-horizon trace `SILENCE`, Law 2 `Poison`/`Lockdown`/`Armed` irreversibility & zero Hot authorization while armed, Law 4 reorg non-amplification, fee-inclusive Hot caps, `SPN-26` ordering, and exact dust thresholds. |
+| **Verified Policy & Federation Kernel** | `lean/PolicyCore/` | Deterministic single-node & `t`-of-`n` federation state machine (`Types`, `Machine`, `Federation`): fee-inclusive Hot caps, reorg non-amplification, `SPN-26` fee-before-dust ordering, Duress hold + Lockdown, `NCH-21` 512-byte carrier framing, BIP-68 CSV recovery check, and `Poison` fail-closed. |
+| **Machine-Checked Proofs** | `lean/PolicyProofs/` | 28 audited theorems (`PolicyAudit` + `leanchecker --fresh`): Law 1 single-node & federation pre-horizon `SILENCE`, Law 2 `Poison`/`Lockdown`/`Armed` irreversibility & `t`-of-`n` duress blocking quorum, Law 4 reorg non-amplification, Hot caps, `SPN-26`, `NCH-21` constant wire length, CSV lock soundness, and exact dust floors. |
 | **C11 Wire-Bytes FFI** | `lean/PolicyFfi/`, `crates/policy-ffi/` | Static Lean archives + C11 shim (`LEAN_ABORT_ON_PANIC=1`) owned by one dedicated Rust OS thread (`OnceLock` + `mpsc::sync_channel`). Supports O(1) persistent `speculative_step` dry-runs without mutating committed state. |
-| **RAM-Only Crypto** | `crates/policy-crypto/` (`#![forbid(unsafe_code)]`) | `ZeroizeOnDrop` Argon2id PIN slots (constant-work dual-slot evaluation; double-match classifies as `Duress` per `SPN-16`) and signing authority key. **Raw PINs and private keys never enter Lean.** |
-| **Guardian HTTP Node** | `crates/policy-node/` (`#![forbid(unsafe_code)]`) | Bounded HTTP/1.1 server (`MAX_BODY_BYTES = 64 KiB`, `GET /healthz`, `GET /events`, `POST /sign`, `POST /tick`, `POST /reorg`) and `btc-policy-node-rs` binary. |
+| **RAM-Only Crypto** | `crates/policy-crypto/` | `ZeroizeOnDrop` Argon2id dual-slot constant-work PIN evaluation (`SPN-16` double-match -> `Duress`) and signing authority key. **Raw PINs and private keys never enter Lean.** |
+| **Encrypted WAL** | `crates/policy-wal/` | Encrypt-then-MAC (SHA-256-CTR + HMAC-SHA256) hash-chained append-only WAL (`0o600`, `fsync`), deterministic startup replay, and fail-closed `Poison` (`DUR-9`) on tamper/truncation. |
+| **Bitcoin Core RPC & Reorg** | `crates/policy-btc/` | Pure-std JSON-RPC 1.0 client (zeroized `.cookie`/Basic auth), watch-only `listunspent` with `scantxoutset` fallback, chain-tip `ReorgTracker`, and Lean `BtcCodec` dust/BIP-143 bridge. |
+| **Carrier & Quorum** | `crates/policy-fed/` | Fixed-size 512-byte HMAC-SHA256 `CarrierWire` (`NCH-21`) with monotonic `(sender_id, epoch)` replay guard and serial-pass `t`-of-`n` `QuorumCoordinator`. |
+| **Guardian Node** | `crates/policy-node/` | Bounded HTTP/1.1 server (`MAX_BODY_BYTES = 64 KiB`, `/healthz`, `/events`, `/sign`, `/tick`, `/reorg`, `/carrier`, `/poison`), WAL persistence, V9 mainnet refusal, and `btc-policy-node-rs` binary. |
+| **Operator Kit** | `crates/policy-operator/` | Ceremony sealing, strict `WIR-43` `descriptor-backup.json` (`vault_descriptor` + `network`), V9 mainnet refusal, `test-sign` pre-validation, BIP-68 CSV recovery planning, and `btc-policy-operator-rs` binary. |
 
 ## Verification Gate
 
-Run the full unpiped verification gate (Lean build, static archives, axiom audit, `leanchecker --fresh`, Rust unit/integration/live twin-node HTTP tests, and 5 planted negative-control mutations):
+Run the full unpiped verification gate (Lean build, static archives, 28-theorem axiom audit, `leanchecker --fresh`, Rust workspace tests, and 7 planted negative-control mutations):
 
 ```bash
 nix develop --command bash tools/check-all.sh
 ```
 
-## Running the Local PoC Node
+## Running Locally
 
 ```bash
-nix develop --command cargo run -p policy-node --bin btc-policy-node-rs
+nix develop --command cargo run -p policy-node --bin btc-policy-node-rs -- --network regtest --bind 127.0.0.1:8787
 ```
 
-## Proof-of-Concept Scope
+## Status
 
-This repository is an experimental local proof of concept demonstrating the end-to-end **Lean 4 verified kernel + Rust systems runtime** architecture. It intentionally omits production deployment components (Bitcoin Core RPC settlement, multi-node federation transport, mTLS client certificates, encrypted WAL durability, and hardware custody). Do not use with real mainnet funds.
+Experimental regtest/signet/testnet4 implementation; mainnet is explicitly refused (V9 gate). Do not use with real mainnet funds.
 
 ## License
 

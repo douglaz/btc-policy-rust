@@ -9,9 +9,12 @@ name = "btc-policy-node-rs"
 path = "src/main.rs"
 
 [dependencies]
-hex = { workspace = true }
+hex.workspace = true
+policy-btc = { path = "../policy-btc" }
 policy-crypto = { path = "../policy-crypto" }
+policy-fed = { path = "../policy-fed" }
 policy-ffi = { path = "../policy-ffi" }
-serde = { workspace = true }
-serde_json = { workspace = true }
-zeroize = { workspace = true }
+policy-wal = { path = "../policy-wal" }
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true

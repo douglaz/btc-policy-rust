@@ -82,6 +82,22 @@ def main() -> int:
             "SafetyProofs",
         ),
         (
+            "carrier-variable-length",
+            "PolicyCore/Federation.lean",
+            "  padCarrierBytes header",
+            "  header",
+            ["lake", "build", "PolicyProofs.FederationProofs"],
+            "FederationProofs",
+        ),
+        (
+            "recovery-csv-bypass",
+            "PolicyCore/Federation.lean",
+            "  decide (disableBit = 0) && decide (typeBit = 0) && decide (csvBlocks ≤ masked)",
+            "  decide (typeBit = 0) && decide (csvBlocks ≤ masked)",
+            ["lake", "build", "PolicyProofs.FederationProofs"],
+            "FederationProofs",
+        ),
+        (
             "sorry-axiom-plant",
             "PolicyProofs/SafetyProofs.lean",
             "  cases a with\n  | signRequest txid txClass outputs fee verdict now =>\n      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]",

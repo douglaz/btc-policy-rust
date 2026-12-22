@@ -29,6 +29,14 @@ private def requiredTheorems : List Name :=
   , ``BtcCodec.bip143_all_signed_fields
   , ``BtcCodec.parseTx_serializeSegwit
   , ``BtcCodec.parseCompactSize_encodeCompactSize
+  , ``PolicyProofs.fed_armed_monotone
+  , ``PolicyProofs.fed_duress_blocks_hot_quorum
+  , ``PolicyProofs.fed_reorg_never_amplifies_budget
+  , ``PolicyProofs.fed_broadcast_pre_horizon_silence
+  , ``PolicyProofs.fed_carrier_wire_length_constant
+  , ``PolicyProofs.fed_applyCarrier_poison_inert
+  , ``PolicyProofs.fed_applyCarrier_armed_monotone
+  , ``PolicyProofs.recoverySequenceMatchesLock_sound
   ]
 
 def main : IO UInt32 := do

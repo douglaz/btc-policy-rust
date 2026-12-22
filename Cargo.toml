@@ -3,7 +3,11 @@ resolver = "2"
 members = [
     "crates/policy-ffi",
     "crates/policy-crypto",
+    "crates/policy-wal",
+    "crates/policy-btc",
+    "crates/policy-fed",
     "crates/policy-node",
+    "crates/policy-operator",
 ]
 
 [workspace.package]

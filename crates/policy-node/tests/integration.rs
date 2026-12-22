@@ -522,3 +522,203 @@ fn api5_bounded_body_spn16_double_match_and_poison_fail_closed() {
         .iter()
         .any(|e| matches!(e, Effect::AuthorizeSign { .. })));
 }
+
+#[test]
+fn wal_restart_replay_and_dur9_tamper_poison() {
+    use policy_fed::PeerPsk;
+    use policy_wal::WalKey;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let wal_path = std::env::temp_dir().join(format!("btc-policy-node-wal-{nanos}.wal"));
+    let master = [0x44u8; 32];
+    let cfg = test_config();
+
+    {
+        let node = GuardianNode::open_with_wal(
+            1,
+            cfg,
+            PinSlots::enroll(KdfParams::TEST_FAST, b"pin-n", b"pin-d", [1u8; 16], [2u8; 16])
+                .unwrap(),
+            GuardianKey::from_bytes([0x11u8; 32]),
+            &wal_path,
+            WalKey::from_master_bytes(master),
+            PeerPsk::from_bytes([0x22u8; 32]),
+        )
+        .unwrap();
+
+        let resp = node
+            .handle_sign(&SignHttpRequest {
+                txid_hex: hex::encode([0x88u8; 32]),
+                tx_class: TxClass::Hot,
+                outputs: vec![OutputJson {
+                    amount: 20_000,
+                    script_hex: hex::encode(p2wpkh_script()),
+                }],
+                fee: 1_000,
+                pin: "pin-n".into(),
+                now: 1000,
+            })
+            .unwrap();
+        assert!(resp.obs.accepted);
+        assert_eq!(resp.obs.pending_count, 1);
+        assert_eq!(resp.obs.remaining_hot_budget, 59_000);
+    }
+
+    // Reopen from encrypted WAL: pending spend and reduced Hot budget MUST survive restart.
+    {
+        let reopened = GuardianNode::open_with_wal(
+            1,
+            cfg,
+            PinSlots::enroll(KdfParams::TEST_FAST, b"pin-n", b"pin-d", [1u8; 16], [2u8; 16])
+                .unwrap(),
+            GuardianKey::from_bytes([0x11u8; 32]),
+            &wal_path,
+            WalKey::from_master_bytes(master),
+            PeerPsk::from_bytes([0x22u8; 32]),
+        )
+        .unwrap();
+        let summary = reopened.healthz(1000).unwrap();
+        assert_eq!(summary.pending_count, 1);
+        assert_eq!(summary.remaining_hot_budget, 59_000);
+        assert!(!summary.poisoned);
+    }
+
+    // Tamper 1 byte in encrypted WAL -> DUR-9 fail-closed latches permanent Poison in Lean!
+    let mut raw = std::fs::read(&wal_path).unwrap();
+    let idx = raw.len() / 2;
+    raw[idx] ^= 0x80;
+    std::fs::write(&wal_path, &raw).unwrap();
+
+    let poisoned_node = GuardianNode::open_or_poison_on_tamper(
+        1,
+        cfg,
+        PinSlots::enroll(KdfParams::TEST_FAST, b"pin-n", b"pin-d", [1u8; 16], [2u8; 16]).unwrap(),
+        GuardianKey::from_bytes([0x11u8; 32]),
+        &wal_path,
+        WalKey::from_master_bytes(master),
+        PeerPsk::from_bytes([0x22u8; 32]),
+    )
+    .unwrap();
+    let s = poisoned_node.healthz(1050).unwrap();
+    assert!(s.poisoned);
+    assert!(s.locked_down);
+
+    let _ = std::fs::remove_file(&wal_path);
+}
+
+#[test]
+fn federation_2_of_3_quorum_and_carrier_lockdown_propagation() {
+    use policy_fed::{
+        CarrierMessage, CarrierSignal, CarrierWire, FedError, PeerEndpoint, PeerPsk,
+        QuorumCoordinator, CARRIER_WIRE_BYTES,
+    };
+    use policy_node::{CarrierHttpRequest, CarrierHttpResponse};
+    use std::time::Duration;
+
+    let cfg = test_config();
+    let psk = PeerPsk::from_bytes([0x7Au8; 32]);
+    let mut peers = Vec::new();
+    let mut handles = Vec::new();
+    let mut addrs = Vec::new();
+
+    for peer_id in 1..=3u32 {
+        let node = Arc::new(
+            GuardianNode::new(
+                cfg,
+                PinSlots::enroll(KdfParams::TEST_FAST, b"fed-pin", b"fed-dur", [3u8; 16], [4u8; 16])
+                    .unwrap(),
+                GuardianKey::from_bytes([peer_id as u8; 32]),
+            )
+            .unwrap(),
+        );
+        node.register_carrier_peer(99, psk.clone());
+        let (addr, h) = spawn_http_server(Arc::clone(&node), "127.0.0.1:0").unwrap();
+        peers.push(PeerEndpoint {
+            peer_id,
+            host_port: addr.to_string(),
+        });
+        addrs.push(addr);
+        handles.push(h);
+    }
+
+    let coord = QuorumCoordinator::new(2, peers, Duration::from_secs(5)).unwrap();
+
+    // 1. Broadcast Hot spend + advance past hold_secs -> reaches 2-of-3 quorum (3 distinct signers).
+    let sign_body = serde_json::to_string(&SignHttpRequest {
+        txid_hex: hex::encode([0x31u8; 32]),
+        tx_class: TxClass::Hot,
+        outputs: vec![OutputJson {
+            amount: 5_000,
+            script_hex: hex::encode(p2wpkh_script()),
+        }],
+        fee: 500,
+        pin: "fed-pin".into(),
+        now: 1000,
+    })
+    .unwrap();
+    let admit = coord.broadcast_json("/sign", &sign_body);
+    assert_eq!(admit.responses.len(), 3);
+
+    let tick_body = serde_json::to_string(&TickHttpRequest { now: 1600 }).unwrap();
+    let rel = coord.broadcast_json("/tick", &tick_body);
+    assert_eq!(rel.distinct_signers, 3);
+    assert!(coord.require_signing_quorum(&rel).is_ok());
+
+    // 2. Send fixed-size 512-byte authenticated Lockdown carrier (NCH-21) to peers 1 and 2.
+    let lock_wire = CarrierWire::encode(
+        &CarrierMessage {
+            sender_id: 99,
+            epoch: 1,
+            signal: CarrierSignal::Lockdown,
+        },
+        &psk,
+    );
+    assert_eq!(lock_wire.as_bytes().len(), CARRIER_WIRE_BYTES);
+    let carrier_body = serde_json::to_string(&CarrierHttpRequest {
+        wire_hex: lock_wire.to_hex(),
+    })
+    .unwrap();
+    for addr in &addrs[0..2] {
+        let (st, resp_raw) = http_request(*addr, "POST", "/carrier", &carrier_body);
+        assert_eq!(st, 200);
+        let resp: CarrierHttpResponse = serde_json::from_str(&resp_raw).unwrap();
+        assert!(resp.accepted);
+        // NCH-21: ACK frame is exact 512 bytes (1024 hex chars).
+        assert_eq!(resp.ack_wire_hex.len(), CARRIER_WIRE_BYTES * 2);
+    }
+
+    // Replaying the same carrier frame MUST be rejected (HTTP 400).
+    let (st_replay, _) = http_request(addrs[0], "POST", "/carrier", &carrier_body);
+    assert_eq!(st_replay, 400);
+
+    // 3. Subsequent Hot spend can now get at most 1 signer (< 2) -> quorum permanently blocked!
+    let sign2 = serde_json::to_string(&SignHttpRequest {
+        txid_hex: hex::encode([0x32u8; 32]),
+        tx_class: TxClass::Hot,
+        outputs: vec![OutputJson {
+            amount: 5_000,
+            script_hex: hex::encode(p2wpkh_script()),
+        }],
+        fee: 500,
+        pin: "fed-pin".into(),
+        now: 2000,
+    })
+    .unwrap();
+    let _ = coord.broadcast_json("/sign", &sign2);
+    let rel2 = coord.broadcast_json(
+        "/tick",
+        &serde_json::to_string(&TickHttpRequest { now: 2600 }).unwrap(),
+    );
+    assert_eq!(rel2.distinct_signers, 1);
+    assert_eq!(
+        coord.require_signing_quorum(&rel2),
+        Err(FedError::QuorumNotReached {
+            required: 2,
+            collected: 1
+        })
+    );
+}

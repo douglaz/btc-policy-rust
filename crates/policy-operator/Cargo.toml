@@ -1,0 +1,18 @@
+[package]
+name = "policy-operator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "btc-policy-operator-rs"
+path = "src/main.rs"
+
+[dependencies]
+hex.workspace = true
+policy-btc = { path = "../policy-btc" }
+policy-fed = { path = "../policy-fed" }
+policy-ffi = { path = "../policy-ffi" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

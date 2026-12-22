@@ -1,14 +1,21 @@
 #![forbid(unsafe_code)]
 
-//! Memory-safe Rust guardian HTTP/1.1 node backed directly by the formally verified Lean 4 kernel.
+//! Memory-safe Rust guardian HTTP/1.1 node backed directly by the formally verified Lean 4 kernel,
+//! encrypted hash-chained WAL (`policy-wal`), and fixed-size authenticated carrier channel (`policy-fed`).
 
 use policy_crypto::{double_sha256, GuardianKey, PinSlots};
+use policy_fed::{
+    CarrierInbox, CarrierMessage, CarrierSignal, CarrierWire, PeerPsk,
+};
 use policy_ffi::{
     Action, Effect, PolicyConfig, PolicyEngine, PublicObs, StateSummary, StepReply, TxClass, TxOut,
 };
+use policy_wal::{EncryptedWal, WalEntry, WalError, WalKey};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use zeroize::Zeroizing;
@@ -45,6 +52,17 @@ pub struct ReorgHttpRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarrierHttpRequest {
+    pub wire_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarrierHttpResponse {
+    pub accepted: bool,
+    pub ack_wire_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedReceipt {
     pub txid_hex: String,
     pub tx_class: TxClass,
@@ -59,9 +77,14 @@ pub struct StepHttpResponse {
 }
 
 pub struct GuardianNode {
+    node_id: u32,
     engine: PolicyEngine,
     pins: PinSlots,
     key: GuardianKey,
+    wal: Mutex<Option<EncryptedWal>>,
+    carrier_inbox: Mutex<CarrierInbox>,
+    carrier_ack_psk: PeerPsk,
+    carrier_epoch: AtomicU64,
     events: Mutex<Vec<PublicObs>>,
 }
 
@@ -69,15 +92,144 @@ impl GuardianNode {
     pub fn new(config: PolicyConfig, pins: PinSlots, key: GuardianKey) -> Result<Self, String> {
         let engine = PolicyEngine::new(config).map_err(|e| e.to_string())?;
         Ok(Self {
+            node_id: 0,
             engine,
             pins,
             key,
+            wal: Mutex::new(None),
+            carrier_inbox: Mutex::new(CarrierInbox::new()),
+            carrier_ack_psk: PeerPsk::from_bytes([0u8; 32]),
+            carrier_epoch: AtomicU64::new(1),
             events: Mutex::new(Vec::new()),
         })
     }
 
+    /// Open a guardian node backed by an encrypted, hash-chained WAL.
+    /// Replays every persisted action deterministically into the Lean kernel on startup.
+    pub fn open_with_wal(
+        node_id: u32,
+        config: PolicyConfig,
+        pins: PinSlots,
+        key: GuardianKey,
+        wal_path: impl AsRef<Path>,
+        wal_key: WalKey,
+        ack_psk: PeerPsk,
+    ) -> Result<Self, String> {
+        let engine = PolicyEngine::new(config).map_err(|e| e.to_string())?;
+        let (mut wal, entries) =
+            EncryptedWal::open(wal_path, wal_key).map_err(|e| e.to_string())?;
+        if entries.is_empty() {
+            wal.append(&WalEntry::Genesis { policy: config })
+                .map_err(|e| e.to_string())?;
+        } else {
+            match &entries[0] {
+                WalEntry::Genesis { policy } if *policy == config => {}
+                _ => return Err("WAL genesis policy mismatch".into()),
+            }
+            for entry in &entries[1..] {
+                if let Some(act) = entry.to_action() {
+                    engine.step(&act).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(Self {
+            node_id,
+            engine,
+            pins,
+            key,
+            wal: Mutex::new(Some(wal)),
+            carrier_inbox: Mutex::new(CarrierInbox::new()),
+            carrier_ack_psk: ack_psk,
+            carrier_epoch: AtomicU64::new(1),
+            events: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Open with WAL under DUR-9 fail-closed semantics: if WAL integrity verification fails,
+    /// latch permanent `Action::Poison` in the Lean kernel instead of silently starting fresh.
+    pub fn open_or_poison_on_tamper(
+        node_id: u32,
+        config: PolicyConfig,
+        pins: PinSlots,
+        key: GuardianKey,
+        wal_path: impl AsRef<Path>,
+        wal_key: WalKey,
+        ack_psk: PeerPsk,
+    ) -> Result<Self, String> {
+        match EncryptedWal::open(&wal_path, wal_key) {
+            Ok((mut wal, entries)) => {
+                let engine = PolicyEngine::new(config).map_err(|e| e.to_string())?;
+                if entries.is_empty() {
+                    wal.append(&WalEntry::Genesis { policy: config })
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    let genesis_ok = matches!(&entries[0], WalEntry::Genesis { policy } if *policy == config);
+                    if !genesis_ok {
+                        engine.step(&Action::Poison).map_err(|e| e.to_string())?;
+                        return Ok(Self {
+                            node_id,
+                            engine,
+                            pins,
+                            key,
+                            wal: Mutex::new(None),
+                            carrier_inbox: Mutex::new(CarrierInbox::new()),
+                            carrier_ack_psk: ack_psk,
+                            carrier_epoch: AtomicU64::new(1),
+                            events: Mutex::new(Vec::new()),
+                        });
+                    }
+                    for entry in &entries[1..] {
+                        if let Some(act) = entry.to_action() {
+                            engine.step(&act).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                Ok(Self {
+                    node_id,
+                    engine,
+                    pins,
+                    key,
+                    wal: Mutex::new(Some(wal)),
+                    carrier_inbox: Mutex::new(CarrierInbox::new()),
+                    carrier_ack_psk: ack_psk,
+                    carrier_epoch: AtomicU64::new(1),
+                    events: Mutex::new(Vec::new()),
+                })
+            }
+            Err(WalError::CorruptOrTampered(_)) => {
+                let engine = PolicyEngine::new(config).map_err(|e| e.to_string())?;
+                engine.step(&Action::Poison).map_err(|e| e.to_string())?;
+                Ok(Self {
+                    node_id,
+                    engine,
+                    pins,
+                    key,
+                    wal: Mutex::new(None),
+                    carrier_inbox: Mutex::new(CarrierInbox::new()),
+                    carrier_ack_psk: ack_psk,
+                    carrier_epoch: AtomicU64::new(1),
+                    events: Mutex::new(Vec::new()),
+                })
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn register_carrier_peer(&self, peer_id: u32, psk: PeerPsk) {
+        self.carrier_inbox.lock().unwrap().register_peer(peer_id, psk);
+    }
+
     pub fn healthz(&self, now: u64) -> Result<StateSummary, String> {
         self.engine.summary(now).map_err(|e| e.to_string())
+    }
+
+    fn persist_and_step(&self, action: &Action) -> Result<StepReply, String> {
+        // Persist to encrypted WAL before committing and releasing any signing authority effects.
+        if let Some(wal) = self.wal.lock().unwrap().as_mut() {
+            wal.append(&WalEntry::from_action(action))
+                .map_err(|e| e.to_string())?;
+        }
+        self.engine.step(action).map_err(|e| e.to_string())
     }
 
     pub fn handle_sign(&self, req: &SignHttpRequest) -> Result<StepHttpResponse, String> {
@@ -100,25 +252,20 @@ impl GuardianNode {
         }
         // Raw PIN stays strictly in Rust; Lean receives only discrete PinVerdict.
         let verdict = self.pins.evaluate(&pin_bytes);
-        let reply = self
-            .engine
-            .step(&Action::SignRequest {
-                txid,
-                tx_class: req.tx_class,
-                outputs,
-                fee: req.fee,
-                verdict,
-                now: req.now,
-            })
-            .map_err(|e| e.to_string())?;
+        let action = Action::SignRequest {
+            txid,
+            tx_class: req.tx_class,
+            outputs,
+            fee: req.fee,
+            verdict,
+            now: req.now,
+        };
+        let reply = self.persist_and_step(&action)?;
         Ok(self.finalize_reply(reply))
     }
 
     pub fn handle_tick(&self, now: u64) -> Result<StepHttpResponse, String> {
-        let reply = self
-            .engine
-            .step(&Action::Tick { now })
-            .map_err(|e| e.to_string())?;
+        let reply = self.persist_and_step(&Action::Tick { now })?;
         Ok(self.finalize_reply(reply))
     }
 
@@ -128,15 +275,54 @@ impl GuardianNode {
             let bytes = hex::decode(h).map_err(|_| "invalid evicted txid hex")?;
             evicted_txids.push(bytes);
         }
-        let reply = self
-            .engine
-            .step(&Action::ChainReorg {
-                new_height: req.new_height,
-                evicted_txids,
-                now: req.now,
-            })
-            .map_err(|e| e.to_string())?;
+        let reply = self.persist_and_step(&Action::ChainReorg {
+            new_height: req.new_height,
+            evicted_txids,
+            now: req.now,
+        })?;
         Ok(self.finalize_reply(reply))
+    }
+
+    pub fn handle_poison(&self) -> Result<StepHttpResponse, String> {
+        let reply = self.persist_and_step(&Action::Poison)?;
+        Ok(self.finalize_reply(reply))
+    }
+
+    /// Authenticate a fixed-size 512-byte peer Carrier frame (NCH-21) and emit a fixed-size
+    /// 512-byte authenticated acknowledgement.
+    pub fn handle_carrier(&self, req: &CarrierHttpRequest) -> Result<CarrierHttpResponse, String> {
+        let wire = CarrierWire::from_hex(&req.wire_hex).map_err(|e| e.to_string())?;
+        let msg = self
+            .carrier_inbox
+            .lock()
+            .unwrap()
+            .receive(&wire)
+            .map_err(|e| e.to_string())?;
+
+        // Propagate authenticated peer lockdown immediately via Poison/Lockdown fail-closed path.
+        if matches!(msg.signal, CarrierSignal::Lockdown) {
+            let _ = self.persist_and_step(&Action::Poison);
+        }
+
+        let summary = self.engine.summary(0).map_err(|e| e.to_string())?;
+        let ack_signal = if summary.locked_down || summary.poisoned {
+            CarrierSignal::Lockdown
+        } else {
+            CarrierSignal::Heartbeat
+        };
+        let epoch = self.carrier_epoch.fetch_add(1, Ordering::Relaxed);
+        let ack_wire = CarrierWire::encode(
+            &CarrierMessage {
+                sender_id: self.node_id,
+                epoch,
+                signal: ack_signal,
+            },
+            &self.carrier_ack_psk,
+        );
+        Ok(CarrierHttpResponse {
+            accepted: true,
+            ack_wire_hex: ack_wire.to_hex(),
+        })
     }
 
     pub fn events(&self) -> Vec<PublicObs> {
@@ -247,6 +433,17 @@ fn handle_connection(node: Arc<GuardianNode>, mut stream: TcpStream) -> std::io:
                 Err(e) => write_json(&mut stream, 400, &format!(r#"{{"error":{:?}}}"#, e)),
             },
             Err(_) => write_json(&mut stream, 400, r#"{"error":"invalid json"}"#),
+        },
+        ("POST", "/carrier") => match serde_json::from_slice::<CarrierHttpRequest>(&body) {
+            Ok(req) => match node.handle_carrier(&req) {
+                Ok(resp) => write_json(&mut stream, 200, &serde_json::to_string(&resp).unwrap()),
+                Err(e) => write_json(&mut stream, 400, &format!(r#"{{"error":{:?}}}"#, e)),
+            },
+            Err(_) => write_json(&mut stream, 400, r#"{"error":"invalid json"}"#),
+        },
+        ("POST", "/poison") => match node.handle_poison() {
+            Ok(resp) => write_json(&mut stream, 200, &serde_json::to_string(&resp).unwrap()),
+            Err(e) => write_json(&mut stream, 400, &format!(r#"{{"error":{:?}}}"#, e)),
         },
         _ => write_json(&mut stream, 404, r#"{"error":"not found"}"#),
     }
