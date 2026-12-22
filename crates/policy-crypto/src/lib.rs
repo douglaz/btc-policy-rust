@@ -6,6 +6,7 @@
 //! NEVER cross the FFI boundary into the Lean runtime.
 
 pub mod ceremony;
+pub mod custody;
 pub mod secp256k1;
 
 use argon2::{Algorithm, Argon2, Params, Version};

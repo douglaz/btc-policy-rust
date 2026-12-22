@@ -130,6 +130,22 @@ def main() -> int:
             "TraceProofs",
         ),
         (
+            "carrier-clears-armed",
+            "PolicyCore/Federation.lean",
+            "    | .heartbeat => st",
+            "    | .heartbeat => { st with armed := false }",
+            ["lake", "build", "PolicyProofs.FedTraceProofs"],
+            "FedTraceProofs",
+        ),
+        (
+            "quorum-ignores-threshold",
+            "PolicyCore/Federation.lean",
+            "  decide (threshold ≤ countHotAuthNodes effss)",
+            "  decide (0 ≤ countHotAuthNodes effss)",
+            ["lake", "build", "PolicyProofs.FedTraceProofs"],
+            "FedTraceProofs",
+        ),
+        (
             "sorry-axiom-plant",
             "PolicyProofs/SafetyProofs.lean",
             "  cases a with\n  | signRequest txid txClass outputs fee verdict now =>\n      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]",

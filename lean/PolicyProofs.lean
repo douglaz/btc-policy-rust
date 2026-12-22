@@ -5,3 +5,4 @@ import PolicyProofs.FederationProofs
 import PolicyProofs.ProvenanceProofs
 import PolicyProofs.CeremonyProofs
 import PolicyProofs.TraceProofs
+import PolicyProofs.FedTraceProofs

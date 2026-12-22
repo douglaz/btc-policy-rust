@@ -4,6 +4,7 @@
 //! encrypted hash-chained WAL (`policy-wal`), and fixed-size authenticated carrier channel (`policy-fed`).
 
 pub mod hooks;
+pub mod runtime;
 
 use policy_crypto::{double_sha256, GuardianKey, PinSlots};
 use policy_fed::{

@@ -1,22 +1,42 @@
 #![forbid(unsafe_code)]
 
+use policy_btc::BitcoinRpcClient;
 use policy_crypto::ceremony::{create_echo_restore, create_enrollment_offer, EndorsementBundle};
-use policy_crypto::{GuardianKey, KdfParams, PinSlots};
-use policy_fed::PeerPsk;
+use policy_crypto::custody::NodeMasterSeed;
+use policy_crypto::{KdfParams, PinSlots};
+use policy_fed::{PeerEndpoint, PeerPsk};
 use policy_ffi::PolicyConfig;
+use policy_node::runtime::{GuardianRuntime, RuntimeConfig};
 use policy_node::{spawn_http_server, GuardianNode};
 use policy_wal::WalKey;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
+    spec.split(',')
+        .filter(|s| !s.trim().is_empty())
+        .enumerate()
+        .map(|(i, hp)| PeerEndpoint {
+            peer_id: (i + 1) as u32,
+            host_port: hp.trim().to_string(),
+        })
+        .collect()
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode = "serve".to_string();
     let mut bind = "127.0.0.1:8787".to_string();
     let mut wal_path: Option<String> = None;
+    let mut seed_file: Option<String> = None;
     let mut bundle_path: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut hook_path: Option<PathBuf> = None;
+    let mut rpc_host: Option<String> = None;
+    let mut rpc_cookie: Option<String> = None;
+    let mut peers_spec = String::new();
+    let mut tick_secs: u64 = 5;
     let mut network = "regtest".to_string();
     let mut node_id: u32 = 1;
     let mut cfg = PolicyConfig {
@@ -48,6 +68,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 wal_path = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--seed-file" if i + 1 < args.len() => {
+                seed_file = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--bundle" if i + 1 < args.len() => {
                 bundle_path = Some(args[i + 1].clone());
                 i += 2;
@@ -58,6 +82,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--hook" if i + 1 < args.len() => {
                 hook_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--rpc-host" if i + 1 < args.len() => {
+                rpc_host = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--rpc-cookie" if i + 1 < args.len() => {
+                rpc_cookie = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--peers" if i + 1 < args.len() => {
+                peers_spec = args[i + 1].clone();
+                i += 2;
+            }
+            "--tick-secs" if i + 1 < args.len() => {
+                tick_secs = args[i + 1].parse()?;
                 i += 2;
             }
             "--network" if i + 1 < args.len() => {
@@ -87,9 +127,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--help" | "-h" => {
                 println!(
                     "Usage:\n  \
-                     btc-policy-node-rs --enroll --node-id N [--out offer.json]\n  \
-                     btc-policy-node-rs --endorse --node-id N --bundle endorsement.json [--out echo.json]\n  \
-                     btc-policy-node-rs [--bind ADDR] [--wal PATH] [--hook BIN] [--network regtest|signet|testnet4] [--node-id N]"
+                     btc-policy-node-rs --enroll --node-id N [--seed-file FILE] [--out offer.json]\n  \
+                     btc-policy-node-rs --endorse --node-id N [--seed-file FILE] --bundle endorsement.json [--out echo.json]\n  \
+                     btc-policy-node-rs [--bind ADDR] [--wal PATH] [--seed-file FILE] [--hook BIN] [--rpc-host HOST:PORT --rpc-cookie FILE] [--peers h1:p1,h2:p2] [--tick-secs N] [--network regtest|signet|testnet4] [--node-id N]"
                 );
                 return Ok(());
             }
@@ -97,19 +137,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // V9 mainnet refusal gate (matching Protocol v2 pilot safety rules).
+    // V9 mainnet refusal gate
     if network.eq_ignore_ascii_case("mainnet") || network.eq_ignore_ascii_case("bitcoin") {
         return Err("refusing to run on mainnet: experimental node supports regtest/signet/testnet4 only".into());
     }
 
-    let mut key_seed = [0x42u8; 32];
-    key_seed[0] = (node_id & 0xff) as u8;
-    let key = GuardianKey::from_bytes(key_seed);
-    let psk_bytes = [0x77u8; 32];
+    let seed = if let Some(ref path) = seed_file {
+        NodeMasterSeed::load_hex_file(path)?
+    } else {
+        let mut demo = [0x42u8; 32];
+        demo[0] = (node_id & 0xff) as u8;
+        NodeMasterSeed::from_bytes(demo)
+    };
+    let key = seed.derive_guardian_key(node_id);
+    let wal_master = seed.derive_wal_master_bytes(node_id);
+    let ack_psk_bytes = seed.derive_peer_psk_bytes(node_id, 0);
 
     match mode.as_str() {
         "enroll" => {
-            let offer = create_enrollment_offer(node_id, key.secret_key(), &psk_bytes)?;
+            let offer = create_enrollment_offer(node_id, key.secret_key(), &ack_psk_bytes)?;
             let json = serde_json::to_string_pretty(&offer)?;
             if let Some(out) = out_path {
                 std::fs::write(&out, &json)?;
@@ -149,8 +195,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pins,
                         key,
                         path,
-                        WalKey::from_master_bytes([0x55u8; 32]),
-                        PeerPsk::from_bytes(psk_bytes),
+                        WalKey::from_master_bytes(*wal_master),
+                        PeerPsk::from_bytes(*ack_psk_bytes),
                     )
                     .map_err(|e| e.to_string())?,
                 )
@@ -160,6 +206,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(hook) = hook_path {
                 node.set_alert_hook(hook);
             }
+
+            let peers = parse_peers(&peers_spec);
+            for p in &peers {
+                let psk = seed.derive_peer_psk_bytes(node_id, p.peer_id);
+                node.register_carrier_peer(p.peer_id, PeerPsk::from_bytes(*psk));
+            }
+
+            let rpc = match (rpc_host, rpc_cookie) {
+                (Some(host), Some(cookie)) => {
+                    Some(Arc::new(BitcoinRpcClient::from_cookie_file(host, cookie, None)?))
+                }
+                _ => None,
+            };
+
+            let _runtime = GuardianRuntime::spawn(
+                Arc::clone(&node),
+                rpc,
+                RuntimeConfig {
+                    node_id,
+                    tick_interval: Duration::from_secs(tick_secs.max(1)),
+                    reorg_poll_interval: Duration::from_secs(tick_secs.max(1)),
+                    peers,
+                    peer_psk: PeerPsk::from_bytes(*ack_psk_bytes),
+                },
+            );
+
             let (addr, handle) = spawn_http_server(node, &bind)?;
             println!(
                 "btc-policy-node-rs listening on http://{addr} (network={network}, node_id={node_id})"

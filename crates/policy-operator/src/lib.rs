@@ -7,6 +7,7 @@
 //! dust thresholds are delegated directly to verified Lean `PolicyCore` + `BtcCodec` via `policy-ffi`.
 
 pub mod ceremony_ops;
+pub mod workflow;
 
 use policy_fed::{PeerEndpoint, QuorumCoordinator, QuorumResult};
 use policy_ffi::{

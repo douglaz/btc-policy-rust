@@ -48,6 +48,10 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.trace_armed_never_authorizes_hot
   , ``PolicyProofs.trace_reorg_sequence_never_amplifies_budget
   , ``PolicyProofs.trace_sign_sequence_preserves_window_bound
+  , ``PolicyProofs.fed_trace_pre_horizon_silence
+  , ``PolicyProofs.fed_trace_duress_blocks_hot_quorum_forever
+  , ``PolicyProofs.fed_trace_reorg_sequence_never_amplifies_any_node
+  , ``PolicyProofs.fed_applyCarrier_all_armed_monotone
   ]
 
 def main : IO UInt32 := do
