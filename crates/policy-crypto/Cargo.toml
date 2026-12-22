@@ -11,3 +11,5 @@ policy-ffi = { path = "../policy-ffi" }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 zeroize = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
