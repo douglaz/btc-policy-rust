@@ -83,6 +83,7 @@ fn parse(der: &[u8]) -> Option<X509Certificate<'_>> {
     let ([], _) = BitString::from_der(tail).ok()? else {
         return None;
     };
+    canonical_extension_defaults(tbs.data).ok()?;
     if outer.class() != Class::Universal
         || tbs.class() != Class::Universal
         || outer.tag() != Tag::Sequence
@@ -93,6 +94,40 @@ fn parse(der: &[u8]) -> Option<X509Certificate<'_>> {
         return None;
     }
     Some(certificate)
+}
+
+fn canonical_extension_defaults(tbs: &[u8]) -> der::Result<()> {
+    let mut fields = SliceReader::new(tbs)?;
+    while !fields.is_finished() {
+        let field = AnyRef::decode(&mut fields)?;
+        if field.tag()
+            == (der::Tag::ContextSpecific {
+                constructed: true,
+                number: der::TagNumber::N3,
+            })
+        {
+            let mut wrapper = SliceReader::new(field.value())?;
+            wrapper.sequence(|extensions| {
+                while !extensions.is_finished() {
+                    extensions.sequence(|extension| {
+                        extension.tlv_bytes()?; // extnID
+                                                // DER omits the DEFAULT FALSE critical flag.
+                        if extension.peek_tag()? == der::Tag::Boolean && !bool::decode(extension)? {
+                            return Err(der::ErrorKind::Noncanonical {
+                                tag: der::Tag::Boolean,
+                            }
+                            .into());
+                        }
+                        extension.tlv_bytes()?; // extnValue
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })?;
+            wrapper.finish(())?;
+        }
+    }
+    Ok(())
 }
 
 fn ed25519(cert: &X509Certificate<'_>) -> Option<[u8; 32]> {
@@ -116,8 +151,9 @@ fn canonical_der_headers(bytes: &[u8], depth: usize) -> der::Result<()> {
     while !reader.is_finished() {
         let field = AnyRef::decode(&mut reader)?;
         let value = field.value();
-        // The generic decoder checks only headers. These two types have one encoding per value.
+        // The generic decoder checks only headers. These types have one encoding per value.
         let minimal = match field.tag() {
+            der::Tag::Boolean => matches!(value, [0] | [0xff]),
             der::Tag::Integer => match value {
                 [] => false,
                 [first, second, ..] => !matches!((first, second), (0, 0..=0x7f) | (0xff, 0x80..)),
@@ -395,6 +431,30 @@ fn bad_encoding() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_verifier_rejects_an_explicit_default_critical_flag() {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let mut cert = certificate(&key, &[0; 64]);
+        let extension = cert
+            .windows(EXTENSION.len())
+            .position(|bytes| bytes == EXTENSION)
+            .unwrap();
+        let critical = extension + EXTENSION.len() - 2;
+        for length in [3, 6, extension + 1, extension + 3, extension + 5] {
+            cert[length] += 3;
+        }
+        cert.splice(critical..critical, [1, 1, 0xff]);
+        let verify = |cert: &[u8]| {
+            OptionalClient.verify_client_cert(&CertificateDer::from(cert), &[], UnixTime::now())
+        };
+        assert!(verify(&cert).is_ok());
+        cert[critical + 2] = 0;
+        assert!(matches!(
+            verify(&cert),
+            Err(Error::InvalidCertificate(CertificateError::BadEncoding))
+        ));
+    }
 
     #[test]
     fn f74_certificate_and_binding_classes() {

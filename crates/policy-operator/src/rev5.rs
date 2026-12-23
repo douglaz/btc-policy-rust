@@ -7,7 +7,7 @@ use policy_fed::rev5::{
     unique_map, GuardianConfig, Manifest, Member, PinBudget, ARTIFACT_NAMES, OPERATOR_PLACEHOLDER,
     READ_PLACEHOLDER, REVISION, RPC_PLACEHOLDER,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
@@ -27,6 +27,7 @@ struct Spec {
     hot_allowlist: Vec<String>,
     policy: SpecPolicy,
     guardians: Vec<Guardian>,
+    #[serde(default, deserialize_with = "present")]
     escape_operator: Option<Operator>,
     #[serde(default)]
     read_auth: bool,
@@ -49,9 +50,13 @@ struct SpecPolicy {
     refresh_max_feerate: u64,
     hold_secs: u64,
     max_commitment_age_secs: u64,
+    #[serde(default, deserialize_with = "present")]
     combine_slack_secs: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
     duress_delay_secs: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
     epsilon_secs: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
     delivery_horizon_secs: Option<u64>,
 }
 
@@ -62,6 +67,7 @@ struct Guardian {
     channel_pubkey: String,
     endpoints: Vec<String>,
     chain_backend: String,
+    #[serde(default, deserialize_with = "present")]
     listen_addr: Option<String>,
 }
 
@@ -70,7 +76,15 @@ struct Guardian {
 struct Operator {
     recipient: u32,
     endpoint: String,
+    #[serde(default, deserialize_with = "present")]
     tls_pubkey_hex: Option<String>,
+}
+
+/// A missing field gets its default. A present field must have the declared type.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    source: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(source).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -494,6 +508,52 @@ mod tests {
     use serde_json::json;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::path::PathBuf;
+
+    #[test]
+    fn optional_ceremony_fields_reject_null() {
+        fn rejects<T: serde::de::DeserializeOwned>(mut object: serde_json::Value, fields: &[&str]) {
+            assert!(serde_json::from_value::<T>(object.clone()).is_ok());
+            for field in fields {
+                object[*field] = serde_json::Value::Null;
+                let error = serde_json::from_str::<T>(&object.to_string())
+                    .err()
+                    .unwrap();
+                assert!(
+                    error.to_string().contains("invalid type: null"),
+                    "{field}: {error}"
+                );
+                object.as_object_mut().unwrap().remove(*field);
+            }
+        }
+        rejects::<Guardian>(
+            json!({"signing_pubkey":"", "channel_pubkey":"", "endpoints":[], "chain_backend":""}),
+            &["listen_addr"],
+        );
+        rejects::<Operator>(json!({"recipient":1, "endpoint":""}), &["tls_pubkey_hex"]);
+        let policy = json!({
+            "max_msg_bytes": 1, "hot_max_per_tx": 1, "hot_max_per_window": 1,
+            "hot_window_secs": 1, "max_derivation_index": 1, "escape_feerate_floor": 1,
+            "escape_coverage_pct": 1, "policy_version": 1, "refresh_min_interval_secs": 1,
+            "refresh_max_feerate": 1, "hold_secs": 1, "max_commitment_age_secs": 1
+        });
+        rejects::<SpecPolicy>(
+            policy.clone(),
+            &[
+                "combine_slack_secs",
+                "duress_delay_secs",
+                "epsilon_secs",
+                "delivery_horizon_secs",
+            ],
+        );
+        rejects::<Spec>(
+            json!({
+                "network": "", "user_pubkey": "", "recovery_pubkeys": [], "recovery_timelock": 1,
+                "coordinator_auth_pubkey": "", "escape_descriptor": "", "hot_allowlist": [],
+                "policy": policy, "guardians": []
+            }),
+            &["escape_operator", "read_auth", "pin_attempt_budget"],
+        );
+    }
 
     struct Scratch(PathBuf);
 

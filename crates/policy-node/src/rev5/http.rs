@@ -166,7 +166,12 @@ fn read_request(
             break;
         }
         let (name, value) = field.split_once(':').ok_or_else(bad)?;
-        if name.trim() != name || name.eq_ignore_ascii_case("transfer-encoding") {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
             return Err(bad());
         }
         if let Some(access) = admission.filter(|_| name.eq_ignore_ascii_case("authorization")) {
@@ -451,6 +456,14 @@ mod tests {
             ("", 0),
         ] {
             assert_eq!(since(query), cursor, "{query}");
+        }
+    }
+
+    #[test]
+    fn header_names_must_be_nonempty_http_tokens() {
+        for (name, status) in [("", 400), ("x y", 400), ("x@y", 400), ("x_1!", 200)] {
+            let request = format!("GET /healthz HTTP/1.1\r\n{name}: value\r\n\r\n");
+            assert_eq!(answer(request.as_bytes()).0, status, "{name:?}");
         }
     }
 
