@@ -5,7 +5,7 @@ use crate::vault_script::VaultScript;
 use crate::{BitcoinRpcClient, BtcError};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use policy_crypto::rev5::{point, tagged_hash, verify};
-use policy_ffi::TxOut;
+use policy_ffi::{rev5::Violation, TxOut};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -110,18 +110,84 @@ impl Vault {
     }
 }
 
+fn total(outputs: &[TxOut]) -> u128 {
+    outputs.iter().map(|out| u128::from(out.amount)).sum()
+}
+
 pub use crate::destination::{canonical_destination, destination, Destination};
+
+/// One failing input or output of the check that refused a transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub output: bool,
+    pub index: usize,
+    pub code: &'static str,
+}
+
+/// The first failing check, with every item that fails it where the check has items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub violation: Violation,
+    pub items: Vec<Item>,
+}
+
+impl From<Violation> for Finding {
+    fn from(violation: Violation) -> Self {
+        Self {
+            violation,
+            items: vec![],
+        }
+    }
+}
+
+/// What the backend knows about one input. A coin it cannot confirm has no output here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Coin {
+    pub output: Option<TxOut>,
+    pub age: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Spend,
+    Escape,
+    Refresh,
+}
+
+/// The sealed scripts a transaction is judged against.
+pub struct Rules<'a> {
+    pub vault: &'a VaultScript,
+    pub hot: &'a BTreeSet<Vec<u8>>,
+    pub escape: &'a BTreeSet<Vec<u8>>,
+}
+
+/// The checks on either side of the Hot cap, which the policy core applies to `hot_charge`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Verdict {
+    pub early: Option<Finding>,
+    pub hot_charge: u64,
+    pub late: Option<Finding>,
+}
 
 #[derive(Clone)]
 pub struct Spend {
     pub tx: BitcoinTx,
+    /// SHA-256 of the exact PSBT bytes.
+    pub psbt_hash: [u8; 32],
+    /// One BIP143 digest per input whose user signature verified.
     pub digests: Vec<[u8; 32]>,
+    /// The user's signature on each input, empty where the PSBT has none.
     pub user_signatures: Vec<Vec<u8>>,
     pub prevouts: Vec<TxOut>,
     pub fee: u64,
+    missing: Vec<usize>,
+    derived_outputs: Vec<usize>,
+    wrong_sighash: bool,
+    foreign_script: bool,
 }
 
 impl Spend {
+    /// Decode the PSBT's structure. Policy is judged by `check`, so that a refusal keeps its cause.
     pub fn decode(encoded: &str, vault: &VaultScript) -> Result<Self, String> {
         let bytes = STANDARD
             .decode(encoded)
@@ -129,82 +195,225 @@ impl Spend {
         let psbt = PsbtV0::deserialize_rev5(&bytes).map_err(|err| err.to_string())?;
         let tx = BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes)
             .map_err(|err| err.to_string())?;
-        let mut digests = Vec::new();
-        let mut user_signatures = Vec::new();
-        let mut prevouts = Vec::new();
-        let mut total = 0u64;
-        for (index, input) in psbt.inputs.into_iter().enumerate() {
-            let prevout = input.witness_utxo.ok_or("missing witness UTXO")?;
+        let mut spend = Self {
+            tx,
+            psbt_hash: Sha256::digest(&bytes).into(),
+            digests: vec![],
+            user_signatures: vec![],
+            prevouts: vec![],
+            fee: 0,
+            missing: vec![],
+            derived_outputs: psbt.derived_outputs,
+            wrong_sighash: false,
+            foreign_script: false,
+        };
+        for (index, mut input) in psbt.inputs.into_iter().enumerate() {
             let signature = input
                 .partial_sigs
-                .get(&vault.user_pubkey)
-                .ok_or("missing user signature")?;
-            if prevout.script_pubkey != vault.script_pubkey
-                || input
-                    .witness_script
-                    .as_ref()
-                    .is_some_and(|script| script != &vault.witness_script)
-                || input.sighash_type.unwrap_or(SIGHASH_ALL) != SIGHASH_ALL
-                || signature.last() != Some(&(SIGHASH_ALL as u8))
-                || input.final_script_witness.is_some()
-            {
-                return Err("invalid vault witness input or sighash".into());
+                .remove(&vault.user_pubkey)
+                .unwrap_or_default();
+            spend.wrong_sighash |= input.sighash_type.unwrap_or(SIGHASH_ALL) != SIGHASH_ALL
+                || signature
+                    .last()
+                    .is_some_and(|byte| u32::from(*byte) != SIGHASH_ALL);
+            spend.foreign_script |= input
+                .witness_script
+                .is_some_and(|script| script != vault.witness_script);
+            if input.witness_utxo.is_none() {
+                spend.missing.push(index);
             }
-            let digest = tx
-                .bip143_sighash(
-                    index as u32,
-                    &vault.witness_script,
-                    prevout.amount,
-                    SIGHASH_ALL,
-                )
-                .map_err(|err| err.to_string())?;
-            if !verify(
-                &vault.user_pubkey,
-                &digest,
-                &signature[..signature.len() - 1],
-            ) {
-                return Err("invalid user signature".into());
-            }
-            total = total
-                .checked_add(prevout.amount)
-                .ok_or("PSBT input amount overflow")?;
-            digests.push(digest);
-            user_signatures.push(signature.clone());
-            prevouts.push(prevout);
+            spend
+                .prevouts
+                .push(input.witness_utxo.unwrap_or_else(|| TxOut {
+                    amount: 0,
+                    script_pubkey: vec![],
+                }));
+            spend.user_signatures.push(signature);
         }
-        let fee = tx.fee_sats(total).map_err(|err| err.to_string())?;
-        let inputs: BTreeSet<_> = tx
+        let fee = total(&spend.prevouts).saturating_sub(total(&spend.tx.outputs));
+        spend.fee = u64::try_from(fee).map_err(|_| "PSBT amounts overflow")?;
+        Ok(spend)
+    }
+
+    /// Verify the user's signature on every input, keeping the digests that members sign.
+    fn user_signed(&mut self, vault: &VaultScript) -> bool {
+        self.digests.clear();
+        for (index, (prevout, signature)) in
+            self.prevouts.iter().zip(&self.user_signatures).enumerate()
+        {
+            let Some((_, der)) = signature.split_last() else {
+                return false;
+            };
+            match self.tx.bip143_sighash(
+                index as u32,
+                &vault.witness_script,
+                prevout.amount,
+                SIGHASH_ALL,
+            ) {
+                Ok(digest) if verify(&vault.user_pubkey, &digest, der) => self.digests.push(digest),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Judge the transaction in the order of `SPN-26`. `coins` holds one entry per input.
+    pub fn check(&mut self, role: Role, rules: &Rules<'_>, coins: &[Coin]) -> Verdict {
+        let vault = rules.vault;
+        let is_vault = |out: &TxOut| out.script_pubkey == vault.script_pubkey;
+        let outside: Vec<_> = self
+            .tx
+            .outputs
+            .iter()
+            .filter(|out| !is_vault(out))
+            .collect();
+        let all_in = |scripts: &BTreeSet<Vec<u8>>| {
+            outside
+                .iter()
+                .all(|out| scripts.contains(&out.script_pubkey))
+        };
+        let class = if outside.is_empty() {
+            Some(Role::Refresh)
+        } else if all_in(rules.escape) {
+            Some(Role::Escape)
+        } else if all_in(rules.hot) {
+            Some(Role::Spend)
+        } else {
+            None
+        };
+        let hot_charge = if class == Some(Role::Spend) {
+            let leaving = outside
+                .iter()
+                .map(|out| u128::from(out.amount))
+                .sum::<u128>();
+            u64::try_from(leaving + u128::from(self.fee)).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        let early = self.early(role, rules, coins);
+        let late = if early.is_some() {
+            None
+        } else if self.misshapen(vault) {
+            Some(Violation::Consistency.into())
+        } else if class != Some(role) {
+            Some(Violation::TransactionClass.into())
+        } else if role != Role::Spend
+            && self
+                .tx
+                .inputs
+                .iter()
+                .any(|input| input.sequence != 0xffff_fffd)
+        {
+            Some(Violation::Consistency.into())
+        } else if role == Role::Refresh && self.tx.inputs.len() > 24 {
+            Some(Violation::TransactionClass.into())
+        } else {
+            None
+        };
+        Verdict {
+            early,
+            hot_charge,
+            late,
+        }
+    }
+
+    fn early(&mut self, role: Role, rules: &Rules<'_>, coins: &[Coin]) -> Option<Finding> {
+        let vault = rules.vault;
+        if self.wrong_sighash {
+            return Some(Violation::Sighash.into());
+        }
+        if !self.user_signed(vault) {
+            return Some(Violation::UserSignature.into());
+        }
+        let inputs = |violation, code, fails: &dyn Fn(usize) -> bool| {
+            let items: Vec<_> = (0..self.prevouts.len())
+                .filter(|index| fails(*index))
+                .map(|index| Item {
+                    output: false,
+                    index,
+                    code,
+                })
+                .collect();
+            (!items.is_empty()).then_some(Finding { violation, items })
+        };
+        let known = |index: usize| coins.get(index).and_then(|coin| coin.output.as_ref());
+        inputs(Violation::Prevout, "PSBT_INCONSISTENT", &|index| {
+            !self.missing.contains(&index)
+                && known(index).is_some_and(|output| *output != self.prevouts[index])
+        })
+        .or_else(|| {
+            inputs(Violation::Consistency, "PSBT_INCONSISTENT", &|index| {
+                self.missing.contains(&index)
+            })
+        })
+        .or_else(|| {
+            inputs(Violation::Ownership, "UNKNOWN_INPUT", &|index| {
+                self.prevouts[index].script_pubkey != vault.script_pubkey
+            })
+        })
+        .or_else(|| {
+            // Only a Refresh needs its coins confirmed here. A Spend is checked again at release.
+            inputs(Violation::Replacement, "UNKNOWN_INPUT", &|index| {
+                role == Role::Refresh && known(index).is_none()
+            })
+        })
+        .or_else(|| self.foreign_script.then(|| Violation::Consistency.into()))
+        .or_else(|| self.strangers(rules))
+        .or_else(|| {
+            (10 * u128::from(self.fee) > total(&self.prevouts)).then(|| Violation::Fee.into())
+        })
+    }
+
+    fn strangers(&self, rules: &Rules<'_>) -> Option<Finding> {
+        let items: Vec<_> = self
+            .tx
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, out)| {
+                out.script_pubkey != rules.vault.script_pubkey
+                    && !rules.hot.contains(&out.script_pubkey)
+                    && !rules.escape.contains(&out.script_pubkey)
+            })
+            .map(|(index, _)| Item {
+                output: true,
+                index,
+                code: if self.derived_outputs.contains(&index) {
+                    "CHANGE_NOT_DERIVABLE"
+                } else {
+                    "DEST_NOT_ALLOWED"
+                },
+            })
+            .collect();
+        let violation = if items.first()?.code == "CHANGE_NOT_DERIVABLE" {
+            Violation::Change
+        } else {
+            Violation::Destination
+        };
+        Some(Finding { violation, items })
+    }
+
+    fn misshapen(&self, vault: &VaultScript) -> bool {
+        let points: BTreeSet<_> = self
+            .tx
             .inputs
             .iter()
             .map(|input| (input.prev_txid_le, input.prev_vout))
             .collect();
-        if tx.version != 2
-            || tx.locktime != 0
-            || inputs.len() != tx.inputs.len()
-            || fee > total / 10
-            || tx
-                .outputs
-                .iter()
-                .filter(|out| out.script_pubkey == vault.script_pubkey)
-                .count()
-                > inputs.len()
-            || (psbt.unsigned_tx_bytes.len().saturating_mul(4)
-                + 2
-                + inputs.len()
-                    * (vault.witness_script.len() + 80 + usize::from(vault.threshold) * 74))
-                > 400_000
-        {
-            return Err("invalid transaction shape or fee".into());
-        }
-        tx.validate_outputs_above_dust()
-            .map_err(|err| err.to_string())?;
-        Ok(Self {
-            tx,
-            digests,
-            user_signatures,
-            prevouts,
-            fee,
-        })
+        let kept = self
+            .tx
+            .outputs
+            .iter()
+            .filter(|out| out.script_pubkey == vault.script_pubkey)
+            .count();
+        self.tx.version != 2
+            || self.tx.locktime != 0
+            || points.len() != self.tx.inputs.len()
+            || kept > points.len()
+            || total(&self.tx.outputs) > total(&self.prevouts)
+            || total(&self.prevouts) > u128::from(u64::MAX)
+            || self.upper_vsize(vault) > 100_000
+            || self.tx.validate_outputs_above_dust().is_err()
     }
 
     pub fn upper_vsize(&self, vault: &VaultScript) -> u64 {
@@ -261,28 +470,86 @@ impl Spend {
         tagged_hash("btc-policy/user-sig-hash/v0", &data)
     }
 
+    /// Release needs every input confirmed, unspent and equal to its signed claim.
     pub fn verify_prevouts(&self, rpc: &BitcoinRpcClient) -> Result<(), String> {
         for (input, expected) in self.tx.inputs.iter().zip(&self.prevouts) {
-            let value = rpc
-                .call(
-                    "gettxout",
-                    json!([display_prev(input), input.prev_vout, false]),
-                )
-                .map_err(|err| err.to_string())?;
-            if value
-                .get("confirmations")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                == 0
-                || value.get("value").and_then(sats) != Some(expected.amount)
-                || value.pointer("/scriptPubKey/hex").and_then(Value::as_str)
-                    != Some(&hex::encode(&expected.script_pubkey))
-            {
+            if confirmed_output(rpc, input)?.as_ref() != Some(expected) {
                 return Err("vault input is unconfirmed, unknown or mismatched".into());
             }
         }
         Ok(())
     }
+}
+
+fn backend_output(value: &Value) -> Result<TxOut, String> {
+    Ok(TxOut {
+        amount: value
+            .get("value")
+            .and_then(sats)
+            .ok_or("backend output has no amount")?,
+        script_pubkey: value
+            .pointer("/scriptPubKey/hex")
+            .and_then(Value::as_str)
+            .and_then(|script| hex::decode(script).ok())
+            .ok_or("backend output has no script")?,
+    })
+}
+
+/// The unspent output in the confirmed set, or nothing when the backend has none.
+fn confirmed_output(rpc: &BitcoinRpcClient, input: &TxInput) -> Result<Option<TxOut>, String> {
+    let value = rpc
+        .call(
+            "gettxout",
+            json!([display_prev(input), input.prev_vout, false]),
+        )
+        .map_err(|err| err.to_string())?;
+    if value
+        .get("confirmations")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        == 0
+    {
+        return Ok(None);
+    }
+    backend_output(&value).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Acceptance {
+    Accepted,
+    /// Only the relay fee is missing.
+    BelowFee,
+    Refused,
+}
+
+/// What the backend's mempool would do with a finalized transaction.
+pub fn acceptance(rpc: &BitcoinRpcClient, raw: &str) -> Result<Acceptance, String> {
+    let verdict = rpc
+        .call("testmempoolaccept", json!([[raw]]))
+        .map_err(|err| err.to_string())?;
+    Ok(
+        match (
+            verdict[0]["allowed"].as_bool(),
+            verdict[0]["reject-reason"].as_str(),
+        ) {
+            (Some(true), _) => Acceptance::Accepted,
+            (_, Some("min relay fee not met" | "mempool min fee not met")) => Acceptance::BelowFee,
+            _ => Acceptance::Refused,
+        },
+    )
+}
+
+/// Admission evidence for a Spend or its Escape. An absent or unconfirmed coin is not an error.
+pub fn spend_coins(rpc: &BitcoinRpcClient, inputs: &[TxInput]) -> Result<Vec<Coin>, String> {
+    inputs
+        .iter()
+        .map(|input| {
+            Ok(Coin {
+                output: confirmed_output(rpc, input)?,
+                age: None,
+            })
+        })
+        .collect()
 }
 
 pub fn display_prev(input: &TxInput) -> String {
@@ -373,7 +640,10 @@ pub fn active_block(
     previous: &Anchor,
     script: &[u8],
 ) -> Result<VaultBlock, String> {
-    let height = previous.height.checked_add(1).ok_or("watch height overflow")?;
+    let height = previous
+        .height
+        .checked_add(1)
+        .ok_or("watch height overflow")?;
     let hash = rpc.get_block_hash(height).map_err(|err| err.to_string())?;
     let value = rpc
         .call("getblock", json!([hash, 3]))
@@ -435,26 +705,220 @@ fn outpoint(value: &Value) -> Option<String> {
     ))
 }
 
-pub fn confirmation_age(rpc: &BitcoinRpcClient, inputs: &[TxInput]) -> Result<u64, String> {
+/// Admission evidence for a Refresh. Each coin is found by its creating transaction and is as old
+/// as the chain's median time since that transaction confirmed. An unconfirmed coin has no age.
+pub fn refresh_coins(rpc: &BitcoinRpcClient, inputs: &[TxInput]) -> Result<Vec<Coin>, String> {
+    // Core answers "Invalid address or key" for a transaction it does not know.
+    const UNKNOWN_TRANSACTION: i64 = -5;
     let tip = rpc
         .call("getblockchaininfo", json!([]))
         .map_err(|err| err.to_string())?;
     let current = tip["mediantime"]
         .as_u64()
         .ok_or("tip median time missing")?;
-    let mut age = u64::MAX;
-    for input in inputs {
-        let tx = rpc
-            .call("getrawtransaction", json!([display_prev(input), true]))
-            .map_err(|err| err.to_string())?;
-        let hash = tx["blockhash"].as_str().ok_or("coin block not confirmed")?;
-        let header = rpc
-            .call("getblockheader", json!([hash]))
-            .map_err(|err| err.to_string())?;
-        let median = header["mediantime"]
-            .as_u64()
-            .ok_or("coin median time missing")?;
-        age = age.min(current.saturating_sub(median));
+    inputs
+        .iter()
+        .map(|input| {
+            let tx = match rpc.call("getrawtransaction", json!([display_prev(input), true])) {
+                Ok(tx) => tx,
+                Err(BtcError::Rpc {
+                    code: UNKNOWN_TRANSACTION,
+                    ..
+                }) => return Ok(Coin::default()),
+                Err(err) => return Err(err.to_string()),
+            };
+            let Some(hash) = tx["blockhash"].as_str() else {
+                let output = tx["vout"].get(input.prev_vout as usize);
+                return Ok(Coin {
+                    output: output.map(backend_output).transpose()?,
+                    age: None,
+                });
+            };
+            let header = rpc
+                .call("getblockheader", json!([hash]))
+                .map_err(|err| err.to_string())?;
+            let median = header["mediantime"]
+                .as_u64()
+                .ok_or("coin median time missing")?;
+            Ok(Coin {
+                output: confirmed_output(rpc, input)?,
+                age: Some(current.saturating_sub(median)),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use policy_crypto::rev5::Key;
+
+    const HOT: [u8; 22] = [0x11; 22];
+    const ESCAPE: [u8; 22] = [0x22; 22];
+
+    fn sign(spend: &mut Spend, vault: &VaultScript, user: &Key) {
+        spend.user_signatures = (0..spend.tx.inputs.len())
+            .map(|index| {
+                let digest = spend
+                    .tx
+                    .bip143_sighash(
+                        index as u32,
+                        &vault.witness_script,
+                        spend.prevouts[index].amount,
+                        SIGHASH_ALL,
+                    )
+                    .unwrap();
+                let mut signature = user.sign(&digest).unwrap();
+                signature.push(1);
+                signature
+            })
+            .collect();
     }
-    Ok(age)
+
+    #[test]
+    fn a_refusal_keeps_its_cause_and_its_items() {
+        let user = Key::generate().unwrap();
+        let guardians = (0..3).map(|_| Key::generate().unwrap().public_key());
+        let vault = VaultScript::compile(user.public_key(), 2, guardians.collect(), 4).unwrap();
+        let (hot, escape) = (
+            BTreeSet::from([HOT.to_vec()]),
+            BTreeSet::from([ESCAPE.to_vec()]),
+        );
+        let rules = Rules {
+            vault: &vault,
+            hot: &hot,
+            escape: &escape,
+        };
+        let coin = TxOut {
+            amount: 1_000_000,
+            script_pubkey: vault.script_pubkey.clone(),
+        };
+        // Each case edits a valid two-input Spend, which is then signed unless the case forbids it.
+        let judge = |edit: &dyn Fn(&mut Spend, &mut Vec<Coin>), signed: bool, role: Role| {
+            let input = |byte| TxInput {
+                prev_txid_le: [byte; 32],
+                prev_vout: 0,
+                script_sig: vec![],
+                sequence: 0xffff_fffd,
+                witness: vec![],
+            };
+            let outputs = [
+                (HOT.to_vec(), 900_000),
+                (vault.script_pubkey.clone(), 1_000_000),
+            ];
+            let outputs = outputs.map(|(script_pubkey, amount)| TxOut {
+                amount,
+                script_pubkey,
+            });
+            let mut spend = Spend {
+                tx: BitcoinTx::new_v2(vec![input(1), input(2)], outputs.to_vec(), 0),
+                psbt_hash: [0; 32],
+                digests: vec![],
+                user_signatures: vec![vec![]; 2],
+                prevouts: vec![coin.clone(); 2],
+                fee: 100_000,
+                missing: vec![],
+                derived_outputs: vec![],
+                wrong_sighash: false,
+                foreign_script: false,
+            };
+            let known = Coin {
+                output: Some(coin.clone()),
+                age: Some(9),
+            };
+            let mut coins = vec![known; 2];
+            edit(&mut spend, &mut coins);
+            if signed {
+                sign(&mut spend, &vault, &user);
+            }
+            let verdict = spend.check(role, &rules, &coins);
+            (verdict, spend.digests.len())
+        };
+        let accepted = Verdict {
+            early: None,
+            hot_charge: 1_000_000,
+            late: None,
+        };
+        assert_eq!(judge(&|_, _| {}, true, Role::Spend), (accepted, 2));
+        // An absent or unconfirmed coin does not stop a Spend here (`SPN-25`).
+        let absent = |_: &mut Spend, coins: &mut Vec<Coin>| coins[1] = Coin::default();
+        assert_eq!(judge(&absent, true, Role::Spend).0.early, None);
+
+        type Edit<'a> = &'a dyn Fn(&mut Spend, &mut Vec<Coin>);
+        let stranger = |spend: &mut Spend| {
+            for output in &mut spend.tx.outputs {
+                output.script_pubkey = vec![0x33; 22];
+            }
+        };
+        let cases: [(Edit<'_>, bool, Violation, &[(bool, usize, &str)]); 8] = [
+            // The signature check comes before the destination check.
+            (&|s, _| stranger(s), false, Violation::UserSignature, &[]),
+            (
+                &|s, _| {
+                    stranger(s);
+                    s.wrong_sighash = true;
+                },
+                true,
+                Violation::Sighash,
+                &[],
+            ),
+            (
+                &|s, _| stranger(s),
+                true,
+                Violation::Destination,
+                &[(true, 0, "DEST_NOT_ALLOWED"), (true, 1, "DEST_NOT_ALLOWED")],
+            ),
+            (
+                &|s, _| {
+                    stranger(s);
+                    s.derived_outputs = vec![0];
+                },
+                true,
+                Violation::Change,
+                &[
+                    (true, 0, "CHANGE_NOT_DERIVABLE"),
+                    (true, 1, "DEST_NOT_ALLOWED"),
+                ],
+            ),
+            (&|s, _| s.fee = 200_001, true, Violation::Fee, &[]),
+            (
+                &|_, coins| coins[1].output.as_mut().unwrap().amount += 1,
+                true,
+                Violation::Prevout,
+                &[(false, 1, "PSBT_INCONSISTENT")],
+            ),
+            (
+                &|s, _| s.missing = vec![0],
+                true,
+                Violation::Consistency,
+                &[(false, 0, "PSBT_INCONSISTENT")],
+            ),
+            (
+                &|s, coins| {
+                    s.prevouts[1].script_pubkey = vec![0x44; 34];
+                    coins[1] = Coin::default();
+                },
+                true,
+                Violation::Ownership,
+                &[(false, 1, "UNKNOWN_INPUT")],
+            ),
+        ];
+        for (edit, signed, violation, items) in cases {
+            let found = judge(edit, signed, Role::Spend).0.early.unwrap();
+            assert_eq!(found.violation, violation);
+            let found: Vec<_> = found
+                .items
+                .iter()
+                .map(|item| (item.output, item.index, item.code))
+                .collect();
+            assert_eq!(found, items, "{violation:?}");
+        }
+        // The class is judged only after everything above, and after the Hot cap.
+        let verdict = judge(&|_, _| {}, true, Role::Escape).0;
+        assert_eq!(verdict.early, None);
+        assert_eq!(verdict.late, Some(Violation::TransactionClass.into()));
+        // A Refresh does need its coins.
+        let verdict = judge(&absent, true, Role::Refresh).0;
+        assert_eq!(verdict.early.unwrap().violation, Violation::Replacement);
+    }
 }

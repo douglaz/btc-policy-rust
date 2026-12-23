@@ -72,6 +72,18 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_armed_blocks_hot
   , ``PolicyProofs.revision5_escape_requires_lockdown
   , ``PolicyProofs.revision5_conflicting_authority_rejected
+  , ``PolicyProofs.revision5_spend_relay_gates
+  , ``PolicyProofs.revision5_staged_gates_relay
+  , ``PolicyProofs.revision5_policy_refusal_private
+  , ``PolicyProofs.revision5_remember_answers_by_gate
+  , ``PolicyProofs.revision5_admission_relay
+  , ``PolicyProofs.revision5_violating_spend_stays_local
+  , ``PolicyProofs.revision5_violation_preserved
+  , ``PolicyProofs.revision5_violation_order
+  , ``PolicyProofs.revision5_retained_key_repeats
+  , ``PolicyProofs.revision5_repeat_is_verbatim
+  , ``PolicyProofs.revision5_acceptance_retained
+  , ``PolicyProofs.revision5_export_window
   , ``PolicyProofs.exhibit_spn26_dual_fault_fee_first
   , ``PolicyProofs.exhibit_csv_144_accepts_and_rejects
   , ``PolicyProofs.exhibit_3of5_twin_pre_horizon_silence

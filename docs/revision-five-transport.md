@@ -14,8 +14,8 @@ signature and gives authority only to bindings from its own sealed manifest.
 
 A guardian dials each peer using the channel key sealed for that particular
 member. Routable connections use X25519, Ed25519, and either AES-256-GCM or
-ChaCha20-Poly1305. Every connection completes a fresh handshake and carries one
-request and response.
+ChaCha20-Poly1305. Every connection completes a fresh handshake. A connection to
+a guardian carries one request and response.
 
 | Route | Routable access |
 | --- | --- |
@@ -23,8 +23,10 @@ request and response.
 | `POST /channel` | Member certificate matching the envelope sender |
 | `GET /healthz`, `GET /pending`, `GET /events` | Coordinator certificate or the guardian's read credential |
 
-A write request with a bearer credential is closed without an HTTP response,
-as is a write from a caller without the required certificate. Unauthorized
+The read credential authorizes reads only. A write request that carries it is
+closed without an HTTP response, as is a write from a caller without the
+required certificate. Any other `Authorization` value on a write is ignored.
+Unauthorized
 reads return an empty HTTP 401 response. Configure the optional read credential
 on the guardian only.
 
@@ -35,6 +37,46 @@ bearer_hex = "<64 lowercase hexadecimal characters>"
 
 Present it in the `Authorization: Bearer <bearer_hex>` header. A caller
 without a certificate can use this header for reads.
+
+## Request limits
+
+| Limit | Reply past the limit |
+| --- | --- |
+| 5 seconds for the TLS handshake and the headers together | 408, or a closed connection before the handshake ends |
+| 5 seconds for the body | 408 on `/sign`, 429 with a one-second retry on `/channel` |
+| 1048576 body bytes on `/sign` | 413 |
+| `max_msg_bytes` on `/channel` | 400 `OVERSIZED_BODY` |
+| 2 concurrent `/sign` requests, refreshes included | 429 |
+| 64 concurrent `/channel` requests | 429 with a one-second retry |
+| 1 concurrent `/pending` request | 429 |
+
+A guardian acknowledges a peer's copy of a spend request only once it has ruled
+on the request and started to relay it. Until then it answers 429, and the peer
+retries. A request refused by policy is not relayed. An over-cap spend and
+refusals that depend on one guardian's own state, such as its clock, are.
+
+## Escape operator
+
+A guardian can hand an Escape that pays less than the current relay fee to an
+escape operator, who can attach a fee-paying child. The table is optional and
+stays on the guardian.
+
+```toml
+[escape_operator]
+recipient = 1
+credential_hex = "<64 lowercase hexadecimal characters>"
+endpoint = "127.0.0.1:9900"
+```
+
+A loopback endpoint uses plaintext HTTP. A routable endpoint uses TLS 1.3 and
+needs `tls_pubkey_hex`, the operator's 32-byte Ed25519 key. The credential must
+differ from the read credential, and `delivery_horizon_secs` must be below
+`combine_slack_secs`. The guardian sends the finalized Escape only inside the
+export window after Lockdown, and only on a connection where the operator has
+proved that it holds the credential. An export is not a broadcast: the guardian
+keeps trying to settle the Escape.
+
+## Mixed federation test
 
 The mixed regtest exercises two Rust and three pure-Lean guardians in each
 endpoint form. The routable run checks TLS negotiation, certificate bindings,

@@ -1,9 +1,10 @@
 use policy_btc::rev5::{canonical_destination, vault_descriptor};
 use policy_crypto::rev5::{random, Key};
 use policy_crypto::secp256k1::sha256;
+use policy_fed::object_only;
 use policy_fed::rev5::{
-    array, endpoint, object, quote, read_ceremony, read_public_file, routable_listen_addr,
-    GuardianConfig, Manifest, Member, PinBudget, ARTIFACT_NAMES, OPERATOR_PLACEHOLDER,
+    array, endpoint, object, quote, read_ceremony, read_public_file, routable_listen_addr, trimmed,
+    unique_map, GuardianConfig, Manifest, Member, PinBudget, ARTIFACT_NAMES, OPERATOR_PLACEHOLDER,
     READ_PLACEHOLDER, REVISION, RPC_PLACEHOLDER,
 };
 use serde::Deserialize;
@@ -15,7 +16,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct Spec {
     network: String,
     user_pubkey: String,
@@ -34,7 +35,7 @@ struct Spec {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct SpecPolicy {
     max_msg_bytes: usize,
     hot_max_per_tx: u64,
@@ -55,7 +56,7 @@ struct SpecPolicy {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct Guardian {
     signing_pubkey: String,
     channel_pubkey: String,
@@ -65,26 +66,29 @@ struct Guardian {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct Operator {
-    recipient: u16,
+    recipient: u32,
     endpoint: String,
     tls_pubkey_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct Backup {
     vault_descriptor: String,
     network: String,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct Index {
     generation: String,
+    #[serde(deserialize_with = "unique_map")]
     files: BTreeMap<String, String>,
 }
+
+object_only!(Spec, SpecPolicy, Guardian, Operator, Backup, Index);
 
 fn create_file(path: &Path, text: &str) -> Result<(), String> {
     let mut file = OpenOptions::new()
@@ -381,7 +385,7 @@ pub fn seal(assembly: &Path) -> Result<(), String> {
     let endorsements = (0..spec.guardians.len())
         .map(|index| {
             read_public_file(&assembly.join(format!("endorsement-{index}.txt")))
-                .map(|text| text.trim_end_matches(['\r', '\n']).to_owned())
+                .map(|text| trimmed(&text).to_owned())
         })
         .collect::<Result<_, _>>()?;
     let manifest = spec.manifest(endorsements)?;
@@ -510,6 +514,80 @@ mod tests {
         }
     }
 
+    /// Change one sealed file at a time, read the set with the change, then put the file back.
+    fn check_artifact_forms(sealed: &Path, spec: &Path) {
+        let read = |name: &str, change: &dyn Fn(&Path, &str), backup: bool| {
+            let path = sealed.join(name);
+            let text = fs::read_to_string(&path).unwrap();
+            change(&path, &text);
+            let result = if backup {
+                check_backup(sealed)
+            } else {
+                read_ceremony(sealed)
+            };
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, text).unwrap();
+            result.err().unwrap_or_default()
+        };
+        let padded = |path: &Path, text: &str| {
+            fs::write(path, format!(" \x0b{text}\n ")).unwrap();
+        };
+        assert_eq!(read("wallet-id.txt", &padded, false), "");
+
+        let target = sealed.with_file_name("elsewhere");
+        let linked = |path: &Path, text: &str| {
+            fs::write(&target, text).unwrap();
+            fs::remove_file(path).unwrap();
+            std::os::unix::fs::symlink(&target, path).unwrap();
+        };
+        // Opening a FIFO without a writer would hang here.
+        let fifo = |path: &Path, _: &str| {
+            use rustix::fs::{mkfifoat, Mode, CWD};
+            fs::remove_file(path).unwrap();
+            mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR).unwrap();
+        };
+        for (name, change, backup) in [
+            ("wallet-id.txt", &linked as &dyn Fn(&Path, &str), false),
+            ("wallet-id.txt", &fifo, false),
+            ("backup-index.json", &fifo, true),
+            ("descriptor-backup.json", &fifo, true),
+        ] {
+            assert_eq!(
+                read(name, change, backup),
+                "artifact must be a regular file"
+            );
+        }
+
+        let values = |text: &str| {
+            let object: serde_json::Value = serde_json::from_str(text).unwrap();
+            let values: Vec<_> = object.as_object().unwrap().values().cloned().collect();
+            json!(values)
+        };
+        let array = |path: &Path, text: &str| fs::write(path, values(text).to_string()).unwrap();
+        assert!(read("manifest.json", &array, false).contains("expected an object"));
+        assert!(read("backup-index.json", &array, true).contains("expected an object"));
+        let text = fs::read_to_string(sealed.join("descriptor-backup.json")).unwrap();
+        assert!(serde_json::from_str::<Backup>(&text).is_ok());
+        assert!(serde_json::from_value::<Backup>(values(&text)).is_err());
+        let twice = |path: &Path, text: &str| {
+            let name = "\"descriptor-backup.json\":";
+            fs::write(
+                path,
+                text.replacen(name, &format!("{name}\"00\",{name}"), 1),
+            )
+            .unwrap();
+        };
+        assert!(read("backup-index.json", &twice, true).contains("duplicate name"));
+        check_backup(sealed).unwrap();
+
+        let mut listed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(spec).unwrap()).unwrap();
+        listed["guardians"][0] = values(&listed["guardians"][0].to_string());
+        fs::write(spec, listed.to_string()).unwrap();
+        let refused = assemble(spec, &sealed.with_file_name("other")).unwrap_err();
+        assert!(refused.contains("expected an object"));
+    }
+
     #[test]
     fn ceremony_binds_endorsements_and_backup_even_if_the_index_is_rewritten() {
         let root = Scratch::create();
@@ -566,6 +644,7 @@ mod tests {
         let sealed = assembly.join("sealed");
         let mut manifest = check_backup(&sealed).unwrap();
         let original = manifest.json();
+        check_artifact_forms(&sealed, &path);
         manifest.hot_max_per_tx += 1;
         assert!(manifest.validate(true).is_err());
         fs::write(sealed.join("manifest.json"), manifest.json()).unwrap();

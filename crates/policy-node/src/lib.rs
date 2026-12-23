@@ -588,7 +588,7 @@ fn handle_connection(node: Arc<GuardianNode>, stream: TcpStream) -> std::io::Res
     let mut stream = DeadlineSocket::new(stream, Instant::now() + IO_TIMEOUT)?;
     let mut reader = BufReader::new(&mut stream);
     let mut remaining = HEADER_LIMIT;
-    let Some(req_line) = line(&mut reader, &mut remaining) else {
+    let Ok(req_line) = line(&mut reader, &mut remaining) else {
         return write_json(&mut stream, 400, r#"{"error":"invalid request framing"}"#);
     };
     let parts: Vec<&str> = req_line.split_whitespace().collect();
@@ -598,7 +598,7 @@ fn handle_connection(node: Arc<GuardianNode>, stream: TcpStream) -> std::io::Res
     let (method, path) = (parts[0], parts[1]);
     let mut content_length = None;
     loop {
-        let Some(header) = line(&mut reader, &mut remaining) else {
+        let Ok(header) = line(&mut reader, &mut remaining) else {
             return write_json(&mut stream, 400, r#"{"error":"invalid request framing"}"#);
         };
         if header.is_empty() {

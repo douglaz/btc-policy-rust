@@ -27,6 +27,12 @@ structure Config where
   pinLockout : Nat
   deriving FromJson
 
+/-- The federation-uniform checks of one transaction. Every honest member decides them alike. -/
+inductive Violation where
+  | consistency | sighash | userSignature | prevout | ownership | replacement
+  | destination | change | fee | hotBudget | transactionClass
+  deriving DecidableEq, FromJson, ToJson
+
 structure Command where
   kind : String
   now : Nat
@@ -52,7 +58,75 @@ structure Command where
   present : Bool
   escapeAmount : Nat
   vaultAmount : Nat
+  refresh : Bool
+  /-- Exact role, PSBT bytes and commitment context of the request. -/
+  key : String
+  oversize : Bool
+  malformed : Bool
+  /-- The admission reading of the subordination rule, which also refuses. -/
+  subordinated : Bool
+  /-- The first violation checked before the Hot cap, and the first checked after it. -/
+  early : Option Violation
+  late : Option Violation
+  escapeViolation : Option Violation
   deriving FromJson
+
+/-- The gate that ended one admitted request. -/
+inductive Gate where
+  | accepted | repeated
+  | oversize | horizon | lateExpiry | lateHorizon | pinBudget | pin | malformed | preflight
+  | violation (reason : Violation) | velocity | escapeViolation (reason : Violation) | coverage
+  | schedule | identity | capacity
+  | subordinated | refreshAge | refreshRate
+  deriving DecidableEq
+
+def Violation.code : Violation → String
+  | .consistency => "consistency"
+  | .sighash => "sighash"
+  | .userSignature => "user_signature"
+  | .prevout => "prevout"
+  | .ownership => "ownership"
+  | .replacement => "replacement"
+  | .destination => "destination"
+  | .change => "change"
+  | .fee => "fee"
+  | .hotBudget => "hot_tx"
+  | .transactionClass => "class"
+
+def Gate.code : Gate → String
+  | .accepted => "accepted"
+  | .repeated => "repeated"
+  | .oversize => "oversize"
+  | .horizon | .lateHorizon => "horizon"
+  | .lateExpiry => "expiry"
+  | .pinBudget => "pin_budget"
+  | .pin => "pin"
+  | .malformed => "undecodable"
+  | .preflight => "preflight"
+  | .violation reason => reason.code
+  | .velocity => "hot_window"
+  | .escapeViolation reason => "escape:" ++ reason.code
+  | .coverage => "escape:" ++ Violation.transactionClass.code
+  | .schedule => "schedule"
+  | .identity => "identity"
+  | .capacity => "capacity"
+  | .subordinated => "subordinated"
+  | .refreshAge => "refresh_age"
+  | .refreshRate => "refresh_fee"
+
+/-- Whether a Spend that ends here counts this node as a holder of its Carrier (`SPN-5`). -/
+def Gate.stages : Gate → Bool
+  | .accepted | .repeated | .lateExpiry | .lateHorizon | .pinBudget | .pin | .preflight
+  | .violation .hotBudget | .velocity | .schedule | .identity | .capacity => true
+  | _ => false
+
+/-- Node-local outcomes are relayed. A policy refusal is not, except an over-cap Spend (`SPN-19`).
+A Refresh relays only its acceptance and its subordination (`SPN-43`). -/
+def Gate.propagates (gate : Gate) (refresh : Bool) : Bool :=
+  if refresh then match gate with
+    | .accepted | .repeated | .subordinated => true
+    | _ => false
+  else gate.stages || gate == .horizon
 
 structure Candidate where
   id : String
@@ -73,7 +147,20 @@ structure Candidate where
   refresh : Bool
   admitted : Bool
   settled : Bool := false
+  /-- The Carrier carries an acceptance, so its holder quorum opens the resident pair. -/
+  accepts : Bool := false
+  /-- First sight of the latest Carrier whose holder decision named this pair. -/
+  decidedSeen : Nat := 0
   deriving BEq
+
+/-- One `Accepted` answer, retained until its commitment expires (`SPN-23`). -/
+structure Acceptance where
+  key : String
+  id : String
+  escape : String
+  firstSeen : Nat
+  remaining : Nat
+  expiry : Nat
 
 structure State where
   config : Config
@@ -82,6 +169,9 @@ structure State where
   locked : Bool := false
   poisoned : Bool := false
   candidates : List Candidate := []
+  /-- Every coordinator nonce consumed here, with its expiry. -/
+  consumed : List (String × Nat) := []
+  acceptances : List Acceptance := []
   charges : List HotCharge := []
   channelNonces : List (Nat × String × Nat) := []
   channelAttempts : List (Nat × Nat) := []
@@ -120,10 +210,17 @@ def State.advance (s : State) (raw : Nat) : State :=
     locked := s.locked || s.cutoff.any (· ≤ now)
     charges := s.charges.filter (HotCharge.isActive s.config.hotWindow now)
     candidates := s.candidates.filter (fun c =>
-      now ≤ c.expiry ||
-        (!c.refresh && c.opened && now ≤ c.firstSeen + s.config.duressDelay + s.config.slack))
+      now ≤ c.expiry || (!c.refresh && c.opened &&
+        now ≤ max c.firstSeen c.decidedSeen + s.config.duressDelay + s.config.slack))
+    consumed := s.consumed.filter (fun row => now ≤ row.2)
+    acceptances := s.acceptances.filter (fun row => now ≤ row.expiry)
     channelNonces := s.channelNonces.filter (fun row => now ≤ row.2.2 + 300)
     channelAttempts := s.channelAttempts.filter (fun row => now < row.2 + 60) }
+
+/-- Two Carriers of one Spend commitment share their duress bit (`DUR-5`). -/
+def State.pairDuress (s : State) (c : Candidate) : Bool :=
+  c.duress || s.candidates.any fun row =>
+    row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id
 
 def State.noteHolder (s : State) (c : Candidate) (peer : Nat) : State :=
   if c.opened || c.holders.contains peer || c.expiry ≤ s.wall then s
@@ -135,32 +232,43 @@ def State.noteHolder (s : State) (c : Candidate) (peer : Nat) : State :=
       if candidate.admitted && !candidate.refresh && !candidate.settled && s.wall ≤ candidate.close s.config then
         min limit (candidate.fireAt - s.config.epsilon)
       else limit) initial
-    let cutoff := if opened && (c.duress || s.cutoff.isSome)
+    let duress := s.pairDuress c
+    let cutoff := if opened && (duress || s.cutoff.isSome)
       then some (max s.wall (min cap (s.cutoff.getD cap)))
       else s.cutoff
     let candidates := s.candidates.map fun row =>
-      if row.nonce == c.nonce then { row with holders, opened } else row
+      if row.nonce == c.nonce then { row with holders, opened, duress := if opened then duress else row.duress }
+      else if opened && row.admitted && !row.refresh && row.id == c.id && row.escape == c.escape then
+        -- Only an accepted Carrier opens the pair. Any decision may select its Escape.
+        { row with
+          opened := row.opened || c.accepts, duress
+          decidedSeen := max row.decidedSeen c.firstSeen }
+      else row
     { s with
       cutoff := cutoff
       locked := s.locked || cutoff.any (· ≤ s.wall)
       candidates := candidates }
 
-def State.chargePin (s : State) (input : Command) : State × String × Nat :=
-  if input.elapsed / 1000 < s.pinLockedUntil then (s, "pin_budget", 0)
-  else if input.pin != 0 then (s, "ok", 0)
+def State.chargePin (s : State) (input : Command) : State × Option Gate × Nat :=
+  if input.elapsed / 1000 < s.pinLockedUntil then (s, some .pinBudget, 0)
+  else if input.pin != 0 then (s, none, 0)
   else
     let failures := s.pinFailures.filter (fun seen => input.elapsed / 1000 ≤ seen + s.config.pinWindow)
     let backoff := s.config.pinBackoff
     let delay := backoff[min failures.length (backoff.length - 1)]?.getD 0
     let locked := if s.config.pinAttempts ≤ failures.length + 1 then input.elapsed / 1000 + delay + s.config.pinLockout else 0
-    ({ s with pinFailures := input.elapsed / 1000 :: failures, pinLockedUntil := locked }, "pin", delay)
+    ({ s with pinFailures := input.elapsed / 1000 :: failures, pinLockedUntil := locked }, some .pin, delay)
+
+def State.knows (s : State) (nonce : String) : Bool :=
+  s.consumed.any (fun row => row.1 == nonce)
 
 def State.receipt (s : State) (input : Command) : State × Reply := Id.run do
   let quiet := if input.outerStale then "stale" else "known"
   let reject := fun code => (s, s.observe code)
   if s.poisoned || s.locked then return reject quiet
   let some peer := input.peer | return reject quiet
-  let some c := s.candidates.find? (fun c => c.nonce == input.nonce) | return reject "new"
+  let some c := s.candidates.find? (fun c => c.nonce == input.nonce)
+    | return reject (if s.knows input.nonce then quiet else "new")
   if c.refresh || c.opened || c.holders.contains peer || input.expiry != c.expiry then return reject quiet
   if c.expiry ≤ s.wall then return reject "retry"
   let alternate := (c.alternateClaims.find? (fun pair => pair.1 == peer)).map Prod.snd
@@ -176,65 +284,147 @@ def State.receipt (s : State) (input : Command) : State × Reply := Id.run do
   let next := next.noteHolder c peer
   return (next, next.observe "known")
 
-def State.remember (s : State) (input : Command) (refresh admitted duress : Bool)
-    (code : String) (delay : Nat := 0) : State × Reply :=
-  let fireAt := s.wall + if refresh then 0 else s.config.hold
-  let firstSeen := min s.wall input.seen
-  let c : Candidate := {
-    id := input.id, escape := input.escape, coins := input.coins,
-    escapeCoins := input.escapeCoins, nonce := input.nonce
-    signature := input.signature, carrier := input.carrier, expiry := input.expiry
-    firstSeen, fireAt, holdAt := input.elapsed + 1000 * s.config.hold
-    duress, holders := [s.config.selfId], opened := refresh, refresh, admitted }
-  let charges := if refresh || !admitted then s.charges
-    else { txid := input.id.toUTF8.data.toList, amount := input.hotCharge,
-           recordedAt := s.wall, exposed := false } :: s.charges
-  let cutoff := s.cutoff.map fun limit =>
-    if admitted && !refresh then max s.wall (min limit (fireAt - s.config.epsilon)) else limit
-  let next := { s with
-    candidates := c :: s.candidates
-    charges := charges
-    cutoff := cutoff
-    locked := s.locked || cutoff.any (· ≤ s.wall) }
-  let next := (input.peer.map (next.noteHolder c)).getD next
-  let reply := next.observe code c.firstSeen (c.fireAt - c.firstSeen) (delay := delay)
-  (next, { reply with relay := true })
+/-- The retained answer for this request's exact pair. -/
+def State.acceptance (s : State) (input : Command) : Option Acceptance :=
+  s.acceptances.find? (fun row => row.id == input.id && row.escape == input.escape)
 
+def State.charged (s : State) (input : Command) (gate : Gate) : List HotCharge :=
+  if input.refresh || gate != .accepted then s.charges
+  else { txid := input.id.toUTF8.data.toList, amount := input.hotCharge,
+         recordedAt := s.wall, exposed := false } :: s.charges
+
+/-- Consume the nonce and settle what the deciding gate does with the request: whether it is
+relayed, whether this node becomes a holder, and which answer it gets. -/
+def State.remember (s : State) (input : Command) (gate : Gate) (duress : Bool := false)
+    (delay : Nat := 0) : State × Reply :=
+  let propagate := gate.propagates input.refresh
+  let accepted := gate == .accepted
+  let consumed := (input.nonce, input.expiry) :: s.consumed
+  if !accepted && (input.refresh || !gate.stages) then
+    let row := s.acceptance input
+    let reply := if gate == .repeated then
+        s.observe gate.code ((row.map (·.firstSeen)).getD 0) ((row.map (·.remaining)).getD 0)
+      else s.observe gate.code
+    ({ s with consumed }, { reply with relay := propagate })
+  else
+    let fireAt := s.wall + if input.refresh then 0 else s.config.hold
+    let firstSeen := min s.wall input.seen
+    let answer := ((if gate == .repeated then s.acceptance input else none).getD
+      { key := input.key, id := input.id, escape := input.escape, firstSeen
+        remaining := fireAt - firstSeen, expiry := input.expiry })
+    let c : Candidate := {
+      id := input.id, escape := input.escape, coins := input.coins,
+      escapeCoins := input.escapeCoins, nonce := input.nonce
+      signature := input.signature, carrier := input.carrier, expiry := input.expiry
+      firstSeen, fireAt, holdAt := input.elapsed + 1000 * s.config.hold
+      duress, holders := [s.config.selfId], opened := input.refresh, refresh := input.refresh
+      admitted := accepted, accepts := accepted || gate == .repeated }
+    let cutoff := s.cutoff.map fun limit =>
+      if accepted && !input.refresh then max s.wall (min limit (fireAt - s.config.epsilon)) else limit
+    let next := { s with
+      consumed
+      candidates := c :: s.candidates
+      acceptances := if c.accepts then { answer with key := input.key } :: s.acceptances else s.acceptances
+      charges := s.charged input gate
+      cutoff := cutoff
+      locked := s.locked || cutoff.any (· ≤ s.wall) }
+    (next, { next.observe gate.code answer.firstSeen answer.remaining (delay := delay) with relay := propagate })
+
+/-- The gates that leave the nonce unused. `seen` is this node's effective admission time. -/
 def State.ingressGate (s : State) (input : Command) : String :=
   if s.locked || s.poisoned then "lockdown"
   else if input.nonce.isEmpty then "nonce"
-  else if input.expiry ≤ s.wall || input.now + s.config.maxAge < input.expiry then "expiry"
+  else if input.expiry ≤ min s.wall input.seen || input.now + s.config.maxAge < input.expiry then "expiry"
+  else if s.knows input.nonce then "replay"
+  else if 4096 ≤ s.consumed.length then "nonce_capacity"
   else "ok"
 
-def State.admit (s : State) (input : Command) : State × Reply := Id.run do
-  let reject := fun code => (s, s.observe code)
+/-- Gates 9 and 10: they end the request before any PIN or backend work. -/
+def State.entryGate (s : State) (input : Command) : Option Gate :=
+  if input.oversize then some .oversize
+  else if !input.refresh && input.expiry < min s.wall input.seen + s.config.deliveryHorizon then some .horizon
+  else none
+
+def State.ingress (s : State) (input : Command) : State × Reply :=
+  let input := { input with seen := s.wall }
   let gate := s.ingressGate input
-  if gate != "ok" then return reject gate
-  if s.candidates.any (fun c => c.nonce == input.nonce) then
-    if input.peer.isSome then return s.receipt input
-    return reject "replay"
-  let refresh := input.escape.isEmpty
-  if !refresh && input.expiry < s.wall + s.config.deliveryHorizon then return reject "horizon"
-  if s.candidates.length ≥ 1024 then return reject "capacity"
-  let (s, verdict, delay) := if refresh then (s, "ok", 0) else s.chargePin input
-  let reject := fun code => if refresh then (s, s.observe code)
-    else s.remember input false false (input.pin == 2) code delay
-  if verdict != "ok" then return reject verdict
-  if !input.present then return reject "preflight"
-  if !refresh && input.expiry < s.wall + s.config.hold + s.config.slack then return reject "schedule"
-  if refresh then
-    if s.refreshBlocked || s.cutoff.isSome then return reject "subordinated"
-    if input.age < s.config.refreshAge then return reject "refresh_age"
-    if s.config.refreshRate * input.size < input.fee then return reject "refresh_fee"
-  else
-    if s.config.hotMaxTx < input.hotCharge then return reject "hot_tx"
-    if s.config.hotMaxWindow < activeHotSpend s.config.hotWindow s.wall s.charges + input.hotCharge then
-      return reject "hot_window"
-    if input.escapeAmount * 100 < input.vaultAmount * s.config.coverage then return reject "coverage"
-  if s.candidates.any (fun c => c.admitted && (c.id == input.id || c.escape == input.id ||
-      (!input.escape.isEmpty && (c.id == input.escape || c.escape == input.escape)))) then
-    return reject "identity"
-  return s.remember input refresh true (input.pin == 2) "accepted"
+  let code := if gate != "ok" then gate
+    else match s.entryGate input with
+      | some gate => gate.code
+      | none => if input.refresh && s.refreshBlocked then "subordinated" else "ok"
+  (s, s.observe code (seen := s.wall))
+
+/-- Clocks read again after the slow work. The node has recorded an intent by now. -/
+def State.lateGate (s : State) (input : Command) : Option Gate :=
+  if input.expiry ≤ s.wall then some .lateExpiry
+  else if !input.refresh && input.expiry < s.wall + s.config.deliveryHorizon then some .lateHorizon
+  else none
+
+/-- The first policy violation of the principal transaction, in `SPN-26` order. -/
+def Command.violation (input : Command) (cfg : Config) : Option Violation :=
+  input.early.or ((if cfg.hotMaxTx < input.hotCharge then some .hotBudget else none).or input.late)
+
+def State.retained (s : State) (input : Command) : Bool :=
+  !input.key.isEmpty && s.acceptances.any (fun row => row.key == input.key)
+
+/-- The registered pair both commitments name, so changed PSBT bytes cannot charge it again. -/
+def State.resident (s : State) (input : Command) : Bool :=
+  s.candidates.any (fun c => c.admitted && !c.refresh && !c.settled && c.id == input.id && c.escape == input.escape)
+
+def State.taken (s : State) (input : Command) : Bool :=
+  input.id == input.escape || s.candidates.any (fun c => c.admitted && (c.id == input.id || c.escape == input.id ||
+    (!input.escape.isEmpty && (c.id == input.escape || c.escape == input.escape))))
+
+def State.full (s : State) : Bool :=
+  1024 ≤ s.candidates.countP (fun c => c.admitted && s.wall ≤ c.expiry)
+
+def State.ruleSpend (s : State) (input : Command) : Gate :=
+  if input.malformed then .malformed
+  else if s.retained input then .repeated
+  else if !input.present then .preflight
+  else match input.violation s.config with
+    | some reason => .violation reason
+    | none =>
+      if !s.resident input &&
+          s.config.hotMaxWindow < activeHotSpend s.config.hotWindow s.wall s.charges + input.hotCharge then .velocity
+      else match input.escapeViolation with
+        | some reason => .escapeViolation reason
+        | none =>
+          if input.escapeAmount * 100 < input.vaultAmount * s.config.coverage then .coverage
+          else if s.resident input then .repeated
+          else if input.expiry < s.wall + s.config.hold + s.config.slack then .schedule
+          else if s.taken input then .identity
+          else if s.full then .capacity
+          else .accepted
+
+def State.ruleRefresh (s : State) (input : Command) : Gate :=
+  if input.malformed then .malformed
+  else if input.subordinated || s.refreshBlocked || s.cutoff.isSome then .subordinated
+  else if s.retained input then .repeated
+  else if !input.present then .preflight
+  else match input.violation s.config with
+    | some reason => .violation reason
+    | none =>
+      if input.age < s.config.refreshAge then .refreshAge
+      else if s.config.refreshRate * input.size < input.fee then .refreshRate
+      else if s.taken input then .identity
+      else if s.full then .capacity
+      else .accepted
+
+/-- Rule on one request. A relaying peer is counted afterwards, by its `receipt`. -/
+def State.admit (s : State) (input : Command) : State × Reply :=
+  let gate := s.ingressGate input
+  let duress := input.pin == 2
+  if gate != "ok" then (s, s.observe gate)
+  else match s.entryGate input with
+    | some gate => s.remember input gate
+    | none => match s.lateGate input with
+      | some gate => s.remember input gate duress
+      | none =>
+        if input.refresh then s.remember input (s.ruleRefresh input)
+        else match s.chargePin input with
+          | (charged, some gate, delay) => charged.remember input gate duress delay
+          | (charged, none, _) => charged.remember input (charged.ruleSpend input) duress
 
 def State.deadline (s : State) (c : Candidate) (escape : Bool) : Nat :=
   if escape then s.cutoff.getD 0 + s.config.slack else c.close s.config
@@ -267,6 +457,19 @@ def State.release (s : State) (input : Command) : State × Reply := Id.run do
   let next := { s with released := entries ++ s.released }
   return (next, next.observe "release" (deadline := s.deadline c escape))
 
+/-- A below-relay-fee Escape may leave only as an export to the provisioned operator, strictly
+after the concealment horizon and inside the Escape window (`DUR-38`). -/
+def State.exportWindow (s : State) : Bool :=
+  s.cutoff.any fun start =>
+    start + s.config.deliveryHorizon < s.wall && s.wall ≤ start + s.config.slack
+
+def State.exportParent (s : State) (input : Command) : State × Reply :=
+  let released := (s.release input).2
+  if released.code == "release" && s.exportWindow &&
+      s.candidates.any (fun c => c.admitted && c.escape == input.id) then
+    (s, { released with code := "export" })
+  else (s, s.observe "waiting")
+
 def State.channel (s : State) (input : Command) : State × Reply := Id.run do
   let some peer := input.peer | return (s, s.observe "unknown_sender")
   if s.channelAttempts.countP (fun row => row.1 == peer) ≥ 600 then
@@ -281,10 +484,11 @@ def State.channel (s : State) (input : Command) : State × Reply := Id.run do
 def step (prior : State) (input : Command) : State × Reply :=
   let s := prior.advance input.now
   match input.kind with
-  | "ingress" => (s, s.observe (s.ingressGate input))
+  | "ingress" => s.ingress input
   | "admit" => s.admit input
   | "receipt" => s.receipt input
   | "release" => s.release input
+  | "export" => s.exportParent input
   | "channel" => s.channel input
   | "settle" =>
     let next := { s with candidates := s.candidates.map fun c =>

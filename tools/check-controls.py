@@ -146,6 +146,14 @@ def main() -> int:
             "FederationProofs",
         ),
         (
+            "policy-refusal-relayed",
+            "PolicyCore/Revision5.lean",
+            "  else gate.stages || gate == .horizon",
+            "  else true",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
             "freeze-clears-armed",
             "PolicyCore/EscapeFreeze.lean",
             "    let armed' := st.armed || isDuress",

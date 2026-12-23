@@ -2,7 +2,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use super::transport::{DeadlineSocket, TLS_TIMEOUT};
+use super::transport::{DeadlineSocket, Permit, NET_TIMEOUT};
 
 use policy_fed::rev5::{tls::Caller, MAX_BODY};
 use rustls::{ServerConnection, StreamOwned};
@@ -11,7 +11,8 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub(crate) const HEADER_LIMIT: usize = 16 * 1024;
-pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// The connection deadline of the legacy listener.
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Reply {
     pub status: u16,
@@ -33,6 +34,17 @@ impl Reply {
         }
     }
 
+    pub fn error(status: u16, detail: &str) -> Self {
+        Self::json(status, json!({"error": detail}))
+    }
+
+    pub fn limited(seconds: u64) -> Self {
+        Self::json(
+            429,
+            json!({"status": "RATE_LIMITED", "retry_after_secs": seconds}),
+        )
+    }
+
     pub fn rejected(code: &str) -> Self {
         Self::json(400, json!({"status": "REJECTED", "reason": code}))
     }
@@ -48,6 +60,7 @@ impl Reply {
             401 => "Unauthorized",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            408 => "Request Timeout",
             409 => "Conflict",
             413 => "Content Too Large",
             429 => "Too Many Requests",
@@ -60,7 +73,7 @@ impl Reply {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Sign,
     Channel,
@@ -69,18 +82,25 @@ pub enum Route {
     Events(u64),
 }
 
-pub(crate) fn line(reader: &mut impl BufRead, remaining: &mut usize) -> Option<String> {
-    if *remaining == 0 {
-        return None;
-    }
+/// What the connection layer needs from the guardian behind it.
+pub trait Service {
+    /// The largest `/channel` body.
+    fn channel_bound(&self) -> usize;
+    /// Take the route's own permit before any body byte is read.
+    fn admit(&self, route: Route) -> Result<Option<Permit>, Reply>;
+    fn handle(&self, member: Option<u16>, route: Route, body: &[u8]) -> Reply;
+}
+
+/// Read one CRLF line within the header budget. A malformed line is `InvalidData`.
+pub(crate) fn line(reader: &mut impl BufRead, remaining: &mut usize) -> io::Result<String> {
     let mut line = String::new();
-    let len = reader.take(*remaining as u64).read_line(&mut line).ok()?;
+    let len = reader.take(*remaining as u64).read_line(&mut line)?;
     *remaining -= len;
     if !line.ends_with("\r\n") {
-        return None;
+        return Err(io::ErrorKind::InvalidData.into());
     }
     line.truncate(len - 2);
-    Some(line)
+    Ok(line)
 }
 
 #[derive(Clone, Copy)]
@@ -89,13 +109,30 @@ pub struct Admission<'a> {
     pub bearer: Option<&'a str>,
 }
 
+/// The cursor of `/events?since=`. Anything but a decimal number reads from the start.
+fn since(query: &str) -> u64 {
+    query
+        .strip_prefix("since=")
+        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Read the request line and headers. The error is the reply, or nothing for a dropped caller.
 fn read_request(
     reader: &mut impl BufRead,
     admission: Option<Admission<'_>>,
 ) -> Result<(Route, usize), Option<Reply>> {
-    let bad = || Some(Reply::empty(400));
+    let bad = || Some(Reply::error(400, "invalid request headers"));
+    let unread = |error: io::Error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            Some(Reply::error(408, "request header timeout"))
+        } else {
+            bad()
+        }
+    };
     let mut remaining = HEADER_LIMIT;
-    let first_line = line(reader, &mut remaining).ok_or_else(bad)?;
+    let first_line = line(reader, &mut remaining).map_err(unread)?;
     let fields: Vec<_> = first_line.split(' ').collect();
     let [method, target, "HTTP/1.1" | "HTTP/1.0"] = fields.as_slice() else {
         return Err(bad());
@@ -114,17 +151,7 @@ fn read_request(
         "/channel" => ("POST", Route::Channel),
         "/healthz" => ("GET", Route::Health),
         "/pending" => ("GET", Route::Pending),
-        "/events" => (
-            "GET",
-            Route::Events(if query.is_empty() {
-                0
-            } else {
-                query
-                    .strip_prefix("since=")
-                    .and_then(|since| since.parse().ok())
-                    .ok_or_else(bad)?
-            }),
-        ),
+        "/events" => ("GET", Route::Events(since(query))),
         _ => return Err(Some(Reply::empty(404))),
     };
     if *method != allowed && !(write && admission.is_some()) {
@@ -134,7 +161,7 @@ fn read_request(
     let mut credentials = 0;
     let mut matched = false;
     loop {
-        let field = Zeroizing::new(line(reader, &mut remaining).ok_or_else(bad)?);
+        let field = Zeroizing::new(line(reader, &mut remaining).map_err(unread)?);
         if field.is_empty() {
             break;
         }
@@ -144,14 +171,6 @@ fn read_request(
         }
         if let Some(access) = admission.filter(|_| name.eq_ignore_ascii_case("authorization")) {
             let value = value.trim_matches([' ', '\t']);
-            if write
-                && value
-                    .split_ascii_whitespace()
-                    .next()
-                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
-            {
-                return Err(None);
-            }
             credentials += 1;
             matched = access
                 .bearer
@@ -165,18 +184,19 @@ fn read_request(
             {
                 return Err(bad());
             }
-            let size = value.parse::<usize>().unwrap_or(usize::MAX);
-            if size > MAX_BODY {
-                return Err(Some(Reply::empty(413)));
-            }
-            length = Some(size);
+            length = Some(value.parse::<usize>().unwrap_or(usize::MAX));
         }
     }
     if let Some(access) = admission {
+        let credential = credentials == 1 && matched;
+        // The read credential authorizes reads only, so a write that carries it gets no answer.
+        if write && credential {
+            return Err(None);
+        }
         if *method != allowed {
             return Err(Some(Reply::empty(405)));
         }
-        if !write && access.caller != Caller::Coordinator && !(credentials == 1 && matched) {
+        if !write && access.caller != Caller::Coordinator && !credential {
             return Err(Some(Reply::empty(401)));
         }
         if !write {
@@ -189,54 +209,75 @@ fn read_request(
 fn exchange<R: Read>(
     reader: &mut BufReader<R>,
     admission: Option<Admission<'_>>,
+    service: &impl Service,
     renew: impl FnOnce(&mut BufReader<R>),
-    handler: impl FnOnce(Route, &[u8]) -> Reply,
 ) -> Option<Reply> {
-    match read_request(reader, admission) {
-        Ok((route, size)) => {
-            renew(reader);
-            let mut bytes = Zeroizing::new(vec![0; size]);
-            Some(if reader.read_exact(&mut bytes).is_ok() {
-                handler(route, &bytes)
-            } else if matches!(route, Route::Channel) {
-                Reply::rejected("MALFORMED_JSON")
-            } else {
-                Reply::empty(400)
-            })
-        }
-        Err(reply) => reply,
+    let (route, size) = match read_request(reader, admission) {
+        Ok(request) => request,
+        Err(reply) => return reply,
+    };
+    let _permit = match service.admit(route) {
+        Ok(permit) => permit,
+        Err(reply) => return Some(reply),
+    };
+    let channel = route == Route::Channel;
+    if channel && size > service.channel_bound() {
+        return Some(Reply::rejected("OVERSIZED_BODY"));
     }
+    if size > MAX_BODY {
+        let detail = format!("request body exceeds {MAX_BODY} bytes");
+        return Some(Reply::error(413, &detail));
+    }
+    renew(reader);
+    let mut bytes = Zeroizing::new(vec![0; size]);
+    let member = admission.and_then(|access| match access.caller {
+        Caller::Member(id) => Some(id),
+        _ => None,
+    });
+    Some(match reader.read_exact(&mut bytes) {
+        Ok(()) => service.handle(member, route, &bytes),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            if channel {
+                Reply::limited(1)
+            } else {
+                Reply::error(408, "request body timeout")
+            }
+        }
+        Err(_) if channel => Reply::rejected("MALFORMED_JSON"),
+        Err(_) => Reply::error(400, "request body could not be read"),
+    })
 }
 
-pub fn serve_plain(stream: TcpStream, handler: impl FnOnce(Route, &[u8]) -> Reply) {
-    let Ok(mut stream) = DeadlineSocket::new(stream, Instant::now() + IO_TIMEOUT) else {
-        return;
-    };
+pub fn serve_plain(stream: TcpStream, service: &impl Service) -> io::Result<()> {
+    let mut stream = DeadlineSocket::new(stream, Instant::now() + NET_TIMEOUT)?;
     let mut reader = BufReader::new(&mut stream);
-    if let Some(reply) = exchange(&mut reader, None, |_| {}, handler) {
-        stream.renew_for(IO_TIMEOUT);
-        let _ = stream.write_all(reply.header().as_bytes());
-        let _ = stream.write_all(&reply.body);
+    if let Some(reply) = exchange(&mut reader, None, service, |reader| {
+        reader.get_mut().renew();
+    }) {
+        stream.renew();
+        stream.write_all(reply.header().as_bytes())?;
+        stream.write_all(&reply.body)?;
     }
+    Ok(())
 }
 
 pub fn serve_tls<'a>(
     stream: TcpStream,
     mut tls: ServerConnection,
     authenticate: impl FnOnce(&ServerConnection) -> Admission<'a>,
-    handler: impl FnOnce(Caller, Route, &[u8]) -> Reply,
+    service: &impl Service,
 ) -> io::Result<()> {
-    let mut socket = DeadlineSocket::new(stream, Instant::now() + TLS_TIMEOUT)?;
+    // One deadline covers the handshake and the headers.
+    let mut socket = DeadlineSocket::new(stream, Instant::now() + NET_TIMEOUT)?;
     tls.complete_io(&mut socket)?;
+    if tls.is_handshaking() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     let access = authenticate(&tls);
-    socket.renew();
     let mut reader = BufReader::new(StreamOwned::new(tls, socket));
-    let reply = exchange(
-        &mut reader,
-        Some(access),
-        |reader| reader.get_mut().sock.renew(),
-        |route, body| handler(access.caller, route, body),
-    );
+    let reply = exchange(&mut reader, Some(access), service, |reader| {
+        reader.get_mut().sock.renew();
+    });
     if let Some(reply) = reply {
         let mut stream = reader.into_inner();
         stream.sock.renew();
@@ -252,28 +293,49 @@ pub fn serve_tls<'a>(
     Ok(())
 }
 
-pub fn post_plain(endpoint: SocketAddr, body: &[u8]) -> Option<(u16, Value)> {
-    let timeout = Duration::from_millis(800);
-    let stream = TcpStream::connect_timeout(&endpoint, timeout).ok()?;
-    let stream = DeadlineSocket::new(stream, Instant::now() + timeout).ok()?;
-    post(stream, &endpoint.to_string(), body)
+/// Send one envelope over loopback. A peer may hold its answer while it relays the Carrier, so
+/// the reply gets the full deadline and only the connection attempt is short.
+pub fn post_plain(endpoint: SocketAddr, body: &[u8], started: &dyn Fn()) -> Option<(u16, Value)> {
+    let stream = TcpStream::connect_timeout(&endpoint, Duration::from_millis(800)).ok()?;
+    let mut stream = DeadlineSocket::new(stream, Instant::now() + NET_TIMEOUT).ok()?;
+    let (status, body) = post(
+        &mut stream,
+        &endpoint.to_string(),
+        "/channel",
+        false,
+        body,
+        started,
+    )?;
+    Some((status, serde_json::from_slice(&body).ok()?))
 }
 
-pub fn post(mut stream: impl Read + Write, endpoint: &str, body: &[u8]) -> Option<(u16, Value)> {
-    let header = format!("POST /channel HTTP/1.1\r\nHost: {endpoint}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n", body.len());
+/// Post one JSON body and read the bounded reply. `started` runs once bytes are on their way.
+pub fn post(
+    stream: &mut (impl Read + Write),
+    endpoint: &str,
+    path: &str,
+    keep_alive: bool,
+    body: &[u8],
+    started: &dyn Fn(),
+) -> Option<(u16, Vec<u8>)> {
+    const REPLY_LIMIT: usize = 4096;
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    let header = format!("POST {path} HTTP/1.1\r\nHost: {endpoint}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: {connection}\r\n\r\n", body.len());
     stream.write_all(header.as_bytes()).ok()?;
+    started();
     stream.write_all(body).ok()?;
     stream.flush().ok()?;
     let mut reader = BufReader::new(stream);
     let mut remaining = HEADER_LIMIT;
-    let status = line(&mut reader, &mut remaining)?
+    let status = line(&mut reader, &mut remaining)
+        .ok()?
         .split_whitespace()
         .nth(1)?
         .parse()
         .ok()?;
     let mut length = None;
     loop {
-        let field = line(&mut reader, &mut remaining)?;
+        let field = line(&mut reader, &mut remaining).ok()?;
         if field.is_empty() {
             break;
         }
@@ -285,53 +347,111 @@ pub fn post(mut stream: impl Read + Write, endpoint: &str, body: &[u8]) -> Optio
             length = Some(value.trim().parse::<usize>().ok()?);
         }
     }
-    let length = length?;
-    if length > HEADER_LIMIT {
-        return None;
-    }
+    let length = length.filter(|length| *length <= REPLY_LIMIT)?;
     let mut response = vec![0; length];
     reader.read_exact(&mut response).ok()?;
-    Some((status, serde_json::from_slice(&response).ok()?))
+    Some((status, response))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn route_and_size_boundaries_precede_reading_body() {
-        for request in [
-            b"GET /sign HTTP/1.1\r\n\r\n".as_slice(),
-            b"POST /pending HTTP/1.1\r\n\r\n",
-        ] {
-            assert!(matches!(
-                read_request(&mut &*request, None),
-                Err(Some(Reply { status: 405, .. }))
-            ));
+    struct Stub;
+
+    impl Service for Stub {
+        fn channel_bound(&self) -> usize {
+            4096
         }
-        let mut oversized = b"POST /sign HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n".as_slice();
-        assert!(matches!(
-            read_request(&mut oversized, None),
-            Err(Some(Reply { status: 413, .. }))
-        ));
-        let mut boundary = b"POST /sign HTTP/1.1\r\nContent-Length: 1048576\r\n\r\n".as_slice();
-        assert!(matches!(
-            read_request(&mut boundary, None),
-            Ok((Route::Sign, MAX_BODY))
-        ));
+
+        fn admit(&self, _: Route) -> Result<Option<Permit>, Reply> {
+            Ok(None)
+        }
+
+        fn handle(&self, _: Option<u16>, _: Route, _: &[u8]) -> Reply {
+            Reply::accepted()
+        }
+    }
+
+    /// Serves its bytes and then times out, like a peer that stops sending.
+    struct Stalled<'a>(&'a [u8]);
+
+    impl Read for Stalled<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(buffer) {
+                Ok(0) => Err(io::ErrorKind::TimedOut.into()),
+                result => result,
+            }
+        }
+    }
+
+    fn answer(source: impl Read) -> (u16, String) {
+        let reply = exchange(&mut BufReader::new(source), None, &Stub, |_| {}).unwrap();
+        (reply.status, String::from_utf8(reply.body).unwrap())
     }
 
     #[test]
-    fn incomplete_channel_schema_returns_a_structured_rejection() {
-        let reason = policy_fed::rev5::wire::Envelope::parse(b"{}")
-            .err()
-            .unwrap();
-        let reply = Reply::rejected(reason);
-        assert_eq!(reply.status, 400);
+    fn each_failure_has_its_own_status_and_body() {
+        let request = |path: &str, size: usize| {
+            format!("POST {path} HTTP/1.1\r\nContent-Length: {size}\r\n\r\n")
+        };
+        let limited = r#"{"retry_after_secs":1,"status":"RATE_LIMITED"}"#;
+        for (head, status, body) in [
+            ("GET /sign HTTP/1.1\r\n\r\n".to_owned(), 405, ""),
+            ("POST /pending HTTP/1.1\r\n\r\n".into(), 405, ""),
+            ("GET /absent HTTP/1.1\r\n\r\n".into(), 404, ""),
+            (
+                "nonsense\r\n".into(),
+                400,
+                r#"{"error":"invalid request headers"}"#,
+            ),
+            (
+                "GET /pend".into(),
+                408,
+                r#"{"error":"request header timeout"}"#,
+            ),
+            (
+                request("/sign", 9),
+                408,
+                r#"{"error":"request body timeout"}"#,
+            ),
+            (request("/channel", 9), 429, limited),
+            (
+                request("/sign", MAX_BODY + 1),
+                413,
+                r#"{"error":"request body exceeds 1048576 bytes"}"#,
+            ),
+            (
+                request("/channel", 4097),
+                400,
+                r#"{"reason":"OVERSIZED_BODY","status":"REJECTED"}"#,
+            ),
+        ] {
+            assert_eq!(
+                answer(Stalled(head.as_bytes())),
+                (status, body.into()),
+                "{head}"
+            );
+        }
         assert_eq!(
-            serde_json::from_slice::<Value>(&reply.body).unwrap(),
-            json!({"status": "REJECTED", "reason": "MALFORMED_JSON"})
+            answer(request("/sign", 9).as_bytes()).1,
+            r#"{"error":"request body could not be read"}"#
         );
+        assert_eq!(answer(request("/sign", 0).as_bytes()).0, 200);
+    }
+
+    #[test]
+    fn the_event_cursor_takes_decimal_digits_only() {
+        for (query, cursor) in [
+            ("since=12", 12),
+            ("since=+1", 0),
+            ("since=", 0),
+            ("since=1&x=y", 0),
+            ("since=99999999999999999999", 0),
+            ("", 0),
+        ] {
+            assert_eq!(since(query), cursor, "{query}");
+        }
     }
 
     #[test]
@@ -354,8 +474,18 @@ mod tests {
             read(b"GET /channel HTTP/1.1\r\n", Caller::Coordinator),
             Err(None)
         ));
-        let write = b"POST /sign HTTP/1.1\r\nAuthorization: Bearer credential\r\n";
+        let write = b"POST /sign HTTP/1.1\r\nAuthorization: Bearer credential\r\n\r\n";
         assert!(matches!(read(write, Caller::Coordinator), Err(None)));
+        let other = b"POST /sign HTTP/1.1\r\nAuthorization: Bearer credentials\r\n\r\n";
+        assert!(matches!(
+            read(other, Caller::Coordinator),
+            Ok((Route::Sign, 0))
+        ));
+        let cursor = b"GET /events?since=x HTTP/1.1\r\n\r\n";
+        assert!(matches!(
+            read(cursor, Caller::Unbound),
+            Err(Some(Reply { status: 401, .. }))
+        ));
         let read_auth = b"GET /pending HTTP/1.1\r\nAuthorization: Bearer credential\r\n\r\n";
         assert!(matches!(
             read(read_auth, Caller::Unbound),

@@ -1,7 +1,7 @@
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,48 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use socket2::{Domain, SockAddr, Socket, Type};
 
-pub const TLS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds one phase of a connection: its headers with any handshake, its body, or its reply.
+pub const NET_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A fixed number of concurrent uses of one surface or resource.
+pub struct Permits {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+pub struct Permit(Arc<Permits>);
+
+impl Permits {
+    pub fn new(count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            free: Mutex::new(count),
+            freed: Condvar::new(),
+        })
+    }
+
+    /// Take a permit, waiting for one until the deadline.
+    pub fn take(self: &Arc<Self>, deadline: Instant) -> Option<Permit> {
+        let free = self.free.lock().expect("permit count");
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let (mut free, _) = self
+            .freed
+            .wait_timeout_while(free, wait, |free| *free == 0)
+            .expect("permit count");
+        *free = free.checked_sub(1)?;
+        Some(Permit(Arc::clone(self)))
+    }
+
+    pub fn try_take(self: &Arc<Self>) -> Option<Permit> {
+        self.take(Instant::now())
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        *self.0.free.lock().expect("permit count") += 1;
+        self.0.freed.notify_one();
+    }
+}
 
 pub fn canonical(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
@@ -119,7 +160,7 @@ impl DeadlineSocket {
     }
 
     pub fn renew(&mut self) {
-        self.renew_for(TLS_TIMEOUT);
+        self.renew_for(NET_TIMEOUT);
     }
 
     pub fn renew_for(&mut self, timeout: Duration) {
@@ -132,11 +173,31 @@ impl DeadlineSocket {
     }
 }
 
+/// The TLS engine takes `WouldBlock` for a socket that is merely busy, and would then report an
+/// unfinished handshake as progress.
+fn expired(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        io::ErrorKind::TimedOut.into()
+    } else {
+        error
+    }
+}
+
 impl Read for DeadlineSocket {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream
-            .set_read_timeout(Some(remaining(self.deadline)?))?;
-        self.stream.read(buffer)
+        // The kernel may stretch a socket timeout by an eighth. A poll keeps to the deadline.
+        loop {
+            let wait = remaining(self.deadline)?;
+            let wait = Timespec {
+                tv_sec: wait.as_secs() as i64,
+                tv_nsec: wait.subsec_nanos().into(),
+            };
+            match poll(&mut [PollFd::new(&self.stream, PollFlags::IN)], Some(&wait)) {
+                Ok(0) | Err(Errno::INTR) => {}
+                Ok(_) => return self.stream.read(buffer),
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 }
 
@@ -144,16 +205,50 @@ impl Write for DeadlineSocket {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.stream
             .set_write_timeout(Some(remaining(self.deadline)?))?;
-        self.stream.write(bytes)
+        self.stream.write(bytes).map_err(expired)
     }
 
     fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
         self.stream
             .set_write_timeout(Some(remaining(self.deadline)?))?;
-        self.stream.write_vectored(buffers)
+        self.stream.write_vectored(buffers).map_err(expired)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permits_bound_their_holders_and_the_wait_for_one() {
+        let permits = Permits::new(1);
+        let held = permits.try_take().unwrap();
+        assert!(permits.try_take().is_none());
+        assert!(permits
+            .take(Instant::now() + Duration::from_millis(20))
+            .is_none());
+        let waiting = thread::spawn({
+            let permits = Arc::clone(&permits);
+            move || permits.take(Instant::now() + NET_TIMEOUT).is_some()
+        });
+        drop(held);
+        assert!(waiting.join().unwrap());
+        assert!(permits.try_take().is_some());
+    }
+
+    #[test]
+    fn a_silent_peer_times_out_at_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let wait = Duration::from_millis(100);
+        let started = Instant::now();
+        let mut socket = DeadlineSocket::new(listener.accept().unwrap().0, started + wait).unwrap();
+        let error = socket.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= wait);
     }
 }

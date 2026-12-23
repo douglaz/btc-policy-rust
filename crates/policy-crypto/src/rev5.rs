@@ -85,8 +85,17 @@ impl Key {
     }
 }
 
+/// Decode a public key in its one wire form: 33 bytes, compressed, with prefix 02 or 03.
+/// The SEC1 decoder alone also takes the compact form, whose prefix 05 leaves the parity unsaid.
+fn public_key(bytes: &[u8]) -> Option<VerifyingKey> {
+    if bytes.len() != 33 || !matches!(bytes[0], 2 | 3) {
+        return None;
+    }
+    VerifyingKey::from_sec1_bytes(bytes).ok()
+}
+
 pub fn point(bytes: &[u8]) -> bool {
-    bytes.len() == 33 && VerifyingKey::from_sec1_bytes(bytes).is_ok()
+    public_key(bytes).is_some()
 }
 
 pub fn verify(key: &[u8], digest: &[u8; 32], der: &[u8]) -> bool {
@@ -98,7 +107,7 @@ pub fn verify_compact(key: &[u8], digest: &[u8; 32], compact: &[u8; 64]) -> bool
 }
 
 fn verify_low_s(key: &[u8], digest: &[u8; 32], sig: &Signature) -> bool {
-    let Ok(key) = VerifyingKey::from_sec1_bytes(key) else {
+    let Some(key) = public_key(key) else {
         return false;
     };
     sig.normalize_s().is_none() && key.verify_prehash(digest, sig).is_ok()
@@ -112,7 +121,7 @@ pub fn public_child(
     if index >= 1 << 31 {
         return None;
     }
-    let key = VerifyingKey::from_sec1_bytes(point).ok()?;
+    let key = public_key(point)?;
     let mut mac = Hmac::<Sha512>::new_from_slice(chain).ok()?;
     mac.update(point);
     mac.update(&index.to_be_bytes());
@@ -206,5 +215,27 @@ impl Pins {
     pub fn carrier(&self, digest: &[u8; 32], salt: &[u8; 32]) -> Result<[u8; 32], String> {
         let data = stretch(self.weak, digest, salt)?;
         Ok(tagged_hash("btc-policy/vault-node/arm-carrier/v0", &*data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_keys_have_one_wire_form() {
+        let key = Key::generate().unwrap();
+        let good = key.public_key();
+        let digest = [7; 32];
+        let der = key.sign(&digest).unwrap();
+        assert!(point(&good) && verify(&good, &digest, &der));
+        // 05 is the SEC1 compact form of the same x coordinate, which the curve library accepts.
+        for prefix in [0, 4, 5, 6] {
+            let mut other = good;
+            other[0] = prefix;
+            assert!(!point(&other), "{prefix}");
+            assert!(!verify(&other, &digest, &der), "{prefix}");
+        }
+        assert!(!point(&good[..32]));
     }
 }

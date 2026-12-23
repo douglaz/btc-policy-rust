@@ -37,6 +37,8 @@ pub struct PsbtV0 {
     pub unsigned_tx_bytes: Vec<u8>,
     pub inputs: Vec<PsbtInput>,
     pub output_count: usize,
+    /// Outputs whose map claims a key derivation, which marks them as intended change.
+    pub(crate) derived_outputs: Vec<usize>,
 }
 
 impl PsbtV0 {
@@ -45,6 +47,7 @@ impl PsbtV0 {
             unsigned_tx_bytes: tx.serialize_legacy(),
             inputs: vec![PsbtInput::default(); tx.inputs.len()],
             output_count: tx.outputs.len(),
+            derived_outputs: vec![],
         }
     }
 
@@ -142,6 +145,9 @@ impl PsbtV0 {
         let unsigned_tx_bytes = unsigned_tx_bytes
             .ok_or_else(|| BtcError::Protocol("missing PSBT_GLOBAL_UNSIGNED_TX".into()))?;
         let (in_count, out_count) = if rev5 {
+            if unsigned_tx_bytes.len() > 100_000 {
+                return Err(crate::rev5::error("unsigned transaction is too large"));
+            }
             let tx = BitcoinTx::deserialize_unsigned(&unsigned_tx_bytes)?;
             (tx.inputs.len(), tx.outputs.len())
         } else {
@@ -228,9 +234,13 @@ impl PsbtV0 {
         }
 
         // Consume output maps
-        for _ in 0..out_count {
+        let mut derived_outputs = Vec::new();
+        for index in 0..out_count {
             keys.clear();
             while let Some((key, value)) = read_kv(bytes, &mut cursor)? {
+                if key[0] == 2 && derived_outputs.last() != Some(&index) {
+                    derived_outputs.push(index);
+                }
                 if rev5
                     && (!keys.insert(key.clone())
                         || (key[0] == 2
@@ -252,6 +262,7 @@ impl PsbtV0 {
             unsigned_tx_bytes,
             inputs,
             output_count: out_count,
+            derived_outputs,
         })
     }
 }

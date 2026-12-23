@@ -1,4 +1,5 @@
 use super::{frame, MAX_BODY, REVISION};
+use crate::object_only;
 use policy_btc::rev5::{destination, hex_bytes, pubkey, Destination, Vault};
 use policy_crypto::rev5::{tagged_hash, verify};
 use policy_crypto::secp256k1::sha256;
@@ -6,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 pub const ARTIFACT_NAMES: [&str; 5] = [
     "manifest.json",
@@ -15,19 +17,19 @@ pub const ARTIFACT_NAMES: [&str; 5] = [
     "coordinator-auth.pubkey",
 ];
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Member {
     pub node_id: u16,
     pub signing_pubkey: String,
     pub channel_pubkey: String,
     pub transport_endpoints: Vec<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub channel_endorsement: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Manifest {
     pub protocol_version: u32,
     pub network: String,
@@ -52,6 +54,18 @@ pub struct Manifest {
     pub refresh_max_feerate: u64,
     pub nodes: Vec<Member>,
 }
+
+object_only!(
+    Member,
+    Manifest,
+    GuardianConfig,
+    ChainBackend,
+    ReadAuth,
+    EscapeOperator,
+    PinBudget,
+    ChannelConfig,
+    ConfigMember,
+);
 
 pub struct CheckedManifest {
     pub vault: Vault,
@@ -395,10 +409,22 @@ pub fn canonical_der(text: &str) -> Result<Vec<u8>, String> {
 
 pub fn read_public_file(path: &Path) -> Result<String, String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
-    if !file.metadata().map_err(|err| err.to_string())?.is_file() {
-        return Err("artifact must be a regular file".into());
-    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let regular = |metadata: std::io::Result<std::fs::Metadata>| match metadata {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err("artifact must be a regular file".to_owned()),
+        Err(err) => Err(err.to_string()),
+    };
+    // Opening a FIFO waits for a writer and opening a device can act on it, so look first. The
+    // flags and the second look cover a path that is replaced in between.
+    regular(path.symlink_metadata())?;
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+        .map_err(|err| err.to_string())?;
+    regular(file.metadata())?;
     let mut text = String::new();
     file.take((MAX_BODY + 1) as u64)
         .read_to_string(&mut text)
@@ -409,9 +435,14 @@ pub fn read_public_file(path: &Path) -> Result<String, String> {
     Ok(text)
 }
 
+/// The text of an authority file, without the ASCII whitespace around it.
+pub fn trimmed(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+}
+
 pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
     let manifest: Manifest =
-        serde_json::from_str(&read_public_file(path)?).map_err(|err| err.to_string())?;
+        serde_json::from_str(trimmed(&read_public_file(path)?)).map_err(|err| err.to_string())?;
     manifest.validate(true)?;
     Ok(manifest)
 }
@@ -420,7 +451,7 @@ pub fn read_ceremony(directory: &Path) -> Result<Manifest, String> {
     let manifest = read_manifest(&directory.join("manifest.json"))?;
     for (name, value) in manifest.artifacts().into_iter().skip(1) {
         let sibling = read_public_file(&directory.join(&name))?;
-        if sibling.trim_end_matches(['\r', '\n']) != value.trim_end_matches('\n') {
+        if trimmed(&sibling) != trimmed(&value) {
             return Err(format!("{name} does not match the sealed manifest"));
         }
     }
@@ -433,7 +464,7 @@ pub const OPERATOR_PLACEHOLDER: &str =
     "REPLACE-ON-THE-GUARDIAN:64-hex-shared-with-the-escape-wallet";
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct GuardianConfig {
     pub protocol_version: u32,
     pub network: String,
@@ -478,7 +509,7 @@ fn default_horizon() -> u64 {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ChainBackend {
     pub rpc_addr: String,
     pub auth: String,
@@ -492,7 +523,7 @@ impl Drop for ChainBackend {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ReadAuth {
     pub bearer_hex: String,
 }
@@ -504,17 +535,24 @@ impl Drop for ReadAuth {
     }
 }
 
+impl Drop for EscapeOperator {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.credential_hex.zeroize();
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct EscapeOperator {
-    pub recipient: u16,
+    pub recipient: u32,
     pub endpoint: String,
     pub credential_hex: String,
     pub tls_pubkey_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(remote = "Self", default, deny_unknown_fields)]
 pub struct PinBudget {
     pub max_attempts: usize,
     pub window_secs: u64,
@@ -543,7 +581,7 @@ impl PinBudget {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ChannelConfig {
     pub node_id: u16,
     pub expected_manifest_hash: String,
@@ -552,7 +590,7 @@ pub struct ChannelConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ConfigMember {
     pub node_id: u16,
     pub signing_pubkey: String,
@@ -561,7 +599,54 @@ pub struct ConfigMember {
     pub endpoints: Vec<String>,
 }
 
+/// The escape operator this node may hand a below-relay-fee Escape to.
+pub struct OperatorLink {
+    pub recipient: u32,
+    pub endpoint: String,
+    pub credential: Zeroizing<[u8; 32]>,
+    /// Present exactly on a routable link.
+    pub tls_key: Option<[u8; 32]>,
+}
+
 impl GuardianConfig {
+    /// Check the `[escape_operator]` table before the node starts. Templates hold a placeholder
+    /// instead of the credential, so `parse` leaves this to the guardian.
+    pub fn operator_link(&self) -> Result<Option<OperatorLink>, &'static str> {
+        let Some(table) = &self.escape_operator else {
+            return Ok(None);
+        };
+        let (loopback, _) =
+            endpoint(&table.endpoint).ok_or("escape_operator endpoint is not a pinned form")?;
+        let credential = hex_bytes(&table.credential_hex)
+            .map(Zeroizing::new)
+            .map_err(|_| "escape_operator credential_hex must be 64 lowercase hex characters")?;
+        let tls_key = table
+            .tls_pubkey_hex
+            .as_deref()
+            .map(hex_bytes)
+            .transpose()
+            .map_err(|_| "escape_operator tls_pubkey_hex must be 64 lowercase hex characters")?;
+        if tls_key.is_some() == loopback {
+            return Err("escape_operator needs tls_pubkey_hex exactly on a routable endpoint");
+        }
+        if self.delivery_horizon_secs >= self.combine_slack_secs {
+            return Err("escape_operator needs delivery_horizon_secs below combine_slack_secs");
+        }
+        if self
+            .read_auth
+            .as_ref()
+            .is_some_and(|auth| auth.bearer_hex == table.credential_hex)
+        {
+            return Err("read credential repeats the escape operator credential");
+        }
+        Ok(Some(OperatorLink {
+            recipient: table.recipient,
+            endpoint: table.endpoint.clone(),
+            credential,
+            tls_key,
+        }))
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let cfg: Self = toml::from_str(text).map_err(|_| "invalid guardian TOML")?;
         if !cfg.pin_attempt_budget.valid()

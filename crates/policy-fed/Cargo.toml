@@ -19,5 +19,6 @@ sha2.workspace = true
 subtle.workspace = true
 zeroize.workspace = true
 ring.workspace = true
+rustix.workspace = true
 rustls.workspace = true
 x509-parser = { version = "0.18", default-features = false }

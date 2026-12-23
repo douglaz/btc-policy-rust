@@ -1,4 +1,5 @@
 use super::{canonical_der, frame, REVISION};
+use crate::object_only;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use policy_btc::rev5::hex_bytes;
 use policy_crypto::rev5::{tagged_hash, Key};
@@ -25,8 +26,10 @@ pub enum Request {
     Refresh(RefreshFields),
 }
 
+object_only!(SpendFields, RefreshFields);
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct SpendFields {
     spend: String,
     escape: String,
@@ -49,7 +52,7 @@ impl Drop for SpendFields {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct RefreshFields {
     refresh: String,
     #[serde(default)]
@@ -273,7 +276,8 @@ impl Envelope {
                 .bytes()
                 .any(|byte| !byte.is_ascii_hexdigit() || byte.is_ascii_uppercase())
             || value.channel_sig.len() % 2 != 0
-            || pad(&value, OUTER_OVERHEAD + value.payload_b64.len())?.as_slice() != bytes
+            || pad(&value, OUTER_OVERHEAD + value.payload_b64.len())
+                .map_or(true, |canonical| canonical.as_slice() != bytes)
         {
             return Err("MALFORMED_JSON");
         }
@@ -323,7 +327,7 @@ impl Envelope {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Partial {
     pub commitment_id: String,
@@ -332,6 +336,7 @@ pub struct Partial {
     pub input: u32,
     pub signer_node_id: u16,
     pub sighash_type: u32,
+    /// The sender's hint. The receiver uses the class of its own candidate (`NCH-23`).
     pub spend_purpose: String,
     pub user_sig_hash: String,
     pub partial_sig: String,
@@ -349,7 +354,6 @@ impl Partial {
         .iter()
         .all(|value| hex_bytes::<32>(value).is_ok());
         if !valid_ids
-            || !matches!(value.spend_purpose.as_str(), "spend" | "escape")
             || value
                 .partial_sig
                 .bytes()
@@ -420,6 +424,23 @@ mod tests {
         ));
         *signed.last_mut().unwrap() = b'\n';
         assert!(matches!(Envelope::parse(&signed), Err("MALFORMED_JSON")));
+        // A member name or type outside the vocabulary never leaks an internal reason.
+        frame.msg_type = "x".repeat(100);
+        let oversize = serde_json::to_vec(&frame).unwrap();
+        assert!(matches!(Envelope::parse(&oversize), Err("MALFORMED_JSON")));
+    }
+
+    #[test]
+    fn a_request_is_an_object_at_every_level() {
+        for body in [
+            r#"{"refresh":{"refresh":"YQ==","nonce":"n"}}"#,
+            r#"{"refresh":["YQ==","n",600,1,""]}"#,
+            r#"{"spend":["YQ==","Yg==","123","n",600,1,""]}"#,
+            r#"["refresh",{"refresh":"YQ==","nonce":"n"}]"#,
+        ] {
+            let object = body.starts_with(r#"{"refresh":{"#);
+            assert_eq!(Request::parse(body.as_bytes()).is_ok(), object, "{body}");
+        }
     }
 
     #[test]
@@ -443,6 +464,11 @@ mod tests {
             partial.partial_sig
         );
         assert!(Partial::parse(&bytes[..561]).is_err());
+        let hinted = Partial {
+            spend_purpose: "sweeps".into(),
+            ..partial.clone()
+        };
+        assert!(Partial::parse(&hinted.padded().unwrap()).is_ok());
         assert_eq!(
             hex::encode(tagged_hash(
                 "btc-policy/vault-node/arm-carrier/v0",

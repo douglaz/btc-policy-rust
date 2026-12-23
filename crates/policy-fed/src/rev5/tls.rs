@@ -115,6 +115,26 @@ fn canonical_der_headers(bytes: &[u8], depth: usize) -> der::Result<()> {
     let mut reader = SliceReader::new(bytes)?;
     while !reader.is_finished() {
         let field = AnyRef::decode(&mut reader)?;
+        let value = field.value();
+        // The generic decoder checks only headers. These two types have one encoding per value.
+        let minimal = match field.tag() {
+            der::Tag::Integer => match value {
+                [] => false,
+                [first, second, ..] => !matches!((first, second), (0, 0..=0x7f) | (0xff, 0x80..)),
+                _ => true,
+            },
+            der::Tag::ObjectIdentifier => {
+                value.last().is_some_and(|byte| byte & 0x80 == 0)
+                    && value[0] != 0x80
+                    && !value
+                        .windows(2)
+                        .any(|pair| pair[0] & 0x80 == 0 && pair[1] == 0x80)
+            }
+            _ => true,
+        };
+        if !minimal {
+            return Err(der::ErrorKind::Noncanonical { tag: field.tag() }.into());
+        }
         if field.tag().is_constructed() {
             canonical_der_headers(field.value(), depth + 1)?;
         }
@@ -167,10 +187,17 @@ pub fn classify(
 pub struct Transport {
     pub server: Arc<ServerConfig>,
     pub peers: Vec<Arc<ClientConfig>>,
+    pub operator: Option<Arc<ClientConfig>>,
 }
 
 impl Transport {
-    pub fn new(manifest: [u8; 32], channel: &Key, peers: &[[u8; 33]]) -> Result<Self, String> {
+    /// `operator` is the Ed25519 key pinned for a routable escape operator.
+    pub fn new(
+        manifest: [u8; 32],
+        channel: &Key,
+        peers: &[[u8; 33]],
+        operator: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
         let seed = Zeroizing::new(random::<32>()?);
         let key =
             Ed25519KeyPair::from_seed_unchecked(seed.as_slice()).map_err(|err| err.to_string())?;
@@ -199,26 +226,32 @@ impl Transport {
         server.send_tls13_tickets = 0;
         server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
 
+        let dial = |verifier: Arc<dyn ServerCertVerifier>| {
+            let mut client = ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|err| err.to_string())?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_cert_resolver(identity.clone());
+            client.enable_sni = false;
+            client.resumption = rustls::client::Resumption::disabled();
+            Ok::<_, String>(Arc::new(client))
+        };
         let clients = peers
             .iter()
             .map(|channel| {
-                let mut client = ClientConfig::builder_with_provider(provider.clone())
-                    .with_protocol_versions(&[&rustls::version::TLS13])
-                    .map_err(|err| err.to_string())?
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(PinnedPeer {
-                        manifest,
-                        channel: *channel,
-                    }))
-                    .with_client_cert_resolver(identity.clone());
-                client.enable_sni = false;
-                client.resumption = rustls::client::Resumption::disabled();
-                Ok(Arc::new(client))
+                dial(Arc::new(PinnedPeer {
+                    manifest,
+                    channel: *channel,
+                }))
             })
             .collect::<Result<_, String>>()?;
         Ok(Self {
             server: Arc::new(server),
             peers: clients,
+            operator: operator
+                .map(|key| dial(Arc::new(PinnedOperator(key))))
+                .transpose()?,
         })
     }
 }
@@ -329,6 +362,32 @@ impl ServerCertVerifier for PinnedPeer {
     handshake_signatures!();
 }
 
+/// The escape operator holds no sealed key, so its certificate is pinned by its own TLS key.
+#[derive(Debug)]
+struct PinnedOperator([u8; 32]);
+
+impl ServerCertVerifier for PinnedOperator {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let public = parse(end_entity)
+            .and_then(|cert| ed25519(&cert))
+            .ok_or_else(bad_encoding)?;
+        if public == self.0 {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(CertificateError::ApplicationVerificationFailure.into())
+        }
+    }
+
+    handshake_signatures!();
+}
+
 fn bad_encoding() -> Error {
     CertificateError::BadEncoding.into()
 }
@@ -374,6 +433,35 @@ mod tests {
         let mut malformed = der.clone();
         malformed[0] = 0x10; // A certificate sequence must be constructed.
         assert_eq!(classify(&malformed), Caller::Unbound);
+
+        // An object identifier and an integer have one encoding each (`WIR-39` step 1).
+        let padded = [0xa0, 3, 2, 1, 2, 2, 1, 1];
+        let serial = der.windows(8).position(|bytes| bytes == padded).unwrap() + 5;
+        let oid = der
+            .windows(ED25519_OID.len())
+            .position(|bytes| bytes == ED25519_OID)
+            .unwrap();
+        assert!(parse(&der).is_some());
+        for (at, byte) in [(oid, 0x80), (oid + ED25519_OID.len() - 1, 0xf0)] {
+            let mut changed = der.clone();
+            changed[at] = byte;
+            assert!(parse(&changed).is_none());
+        }
+        for (value, minimal) in [
+            (&[2, 1, 0][..], true),
+            (&[2, 2, 0, 0x80], true),
+            (&[2, 2, 0, 1], false),
+            (&[2, 2, 0xff, 0x80], false),
+            (&[2, 0], false),
+            (&[6, 0], false),
+        ] {
+            assert_eq!(
+                canonical_der_headers(value, 0).is_ok(),
+                minimal,
+                "{value:?}"
+            );
+        }
+        assert_eq!(der[serial..serial + 3], [2, 1, 1]);
         assert_eq!(
             classify(&make(COORDINATOR, &coordinator)),
             Caller::Coordinator
