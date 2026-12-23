@@ -128,7 +128,8 @@ impl VerificationReport {
 pub fn load_ceremony_dir(dir: impl AsRef<Path>) -> Result<PublicCeremonyBundle, String> {
     let dir = dir.as_ref();
     let read_f = |name: &str| {
-        policy_fed::rev5::read_public_file(&dir.join(name)).map_err(|e| format!("read {name}: {e}"))
+        policy_fed::rev5::read_public_file(&dir.join(name), policy_fed::rev5::MAX_BODY)
+            .map_err(|e| format!("read {name}: {e}"))
     };
     let manifest: CeremonyManifest =
         serde_json::from_str(&read_f("manifest.json")?).map_err(|e| format!("manifest.json: {e}"))?;

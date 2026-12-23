@@ -1,0 +1,88 @@
+{
+  "network": "signet",
+  "user_pubkey": "03fc5e2fff5b575098ed1cceaced54879c37e1c34e9b32ac8fe47dbba044c1d255",
+  "recovery_pubkeys": [
+    "039fc64f0580c29f0d71d350d1cb845b1478af03184d14b35c14f8e1c125e17b14",
+    "02ad8a0509ed7b295d649a607650bff9791e45c8a9be0d2848f648dac2ff844003",
+    "02c54ca1b4cefe53acff165b3885cf0fdca6874d82cd99a3e0622c56d7b2cac377"
+  ],
+  "recovery_timelock": 4224679,
+  "coordinator_auth_pubkey": "03e3c22d7bc80830bc3542871db9d0fb1bd4be2078bc9153d207d8ad7a201a5b23",
+  "escape_descriptor": "wsh(sortedmulti(2,[e8b5f0dc]tpubD6NzVbkrYhZ4XJYvY7znb2ZM7E5sLwXakaaFuk978bpKv1mvo9CNy8Bbe4tuZZ7GY3pe1kYzaqm3U8yZG6r4Fo8VSWzdKHZHdapvakz6nka/*,[02e62151]tpubD6NzVbkrYhZ4WX2qCbbbsgAGXBpEUERfD7MchX3d5cRfaMkhAP9iLUpUjmd3tGypNgMAz47Zuxs2cpSere9yGCNFBwKWvwBfPyjRdQp6X2y/*,[2bd696e5]tpubD6NzVbkrYhZ4XMnY1ZSrrq16wjStWngtVQ1nbqv6nc2TmahuUts5n18tCwrJyGf8m8F6syY6ypWbAJwgbNLeS9KiN9G2YGhd1sCYtqHszd7/*))",
+  "hot_allowlist": [
+    "wpkh([1a2b3c4d]tpubD8THQQqNN2prHGuUY7SvJNtYhe4tpvS4ugBTMhnatHWJxod8MVTnPqnAX7xvFZdzKUkzxXLxVbNqgTj2TnmL8uiXi7DBnt8FNqtxzeYmeaR/*)"
+  ],
+  "policy": {
+    "max_derivation_index": 1000,
+    "hold_secs": 86400,
+    "duress_delay_secs": 43200,
+    "epsilon_secs": 60,
+    "combine_slack_secs": 3600,
+    "delivery_horizon_secs": 60,
+    "max_commitment_age_secs": 172800,
+    "policy_version": 1,
+    "escape_feerate_floor": 20,
+    "escape_coverage_pct": 95,
+    "hot_max_per_tx": 50000000,
+    "hot_max_per_window": 100000000,
+    "hot_window_secs": 172800,
+    "max_msg_bytes": 1048576,
+    "refresh_min_interval_secs": 2592000,
+    "refresh_max_feerate": 100
+  },
+  "pin_attempt_budget": {
+    "max_attempts": 5,
+    "window_secs": 3600,
+    "backoff_schedule": [0],
+    "lockout_secs": 900
+  },
+  "guardians": [
+    {
+      "signing_pubkey": "02d040af73fc1445504b93253dc7293d18f990d94d771c910f7cbd1a5fa2250d5f",
+      "channel_pubkey": "037b43d7c7757fc217465e7f800c2997d34474099d9c38e3a11946a4e2b0e0312f",
+      "endpoints": [
+        "guardian-0.example:9000"
+      ],
+      "chain_backend": "127.0.0.1:38332",
+      "listen_addr": "0.0.0.0:9000"
+    },
+    {
+      "signing_pubkey": "02498d9441d6875c3017fc36a8f3e8d6546b731b4511712177aa564be75d3f4cab",
+      "channel_pubkey": "03d17a3ed4a39f52f13ffceaef580fb4dd2900b9c9ec3866d9f6378fbf26f9b806",
+      "endpoints": [
+        "guardian-1.example:9000"
+      ],
+      "chain_backend": "127.0.0.1:38332"
+    },
+    {
+      "signing_pubkey": "02ef4336d5eb130f3771724ada64c47be39d00865a37124304f829cdd4d4f8a25d",
+      "channel_pubkey": "030b9790d49dbdcb615f06cd0c7af5128be81a4f23b3c5a952109a860bf8205fd7",
+      "endpoints": [
+        "guardian-2.example:9000"
+      ],
+      "chain_backend": "127.0.0.1:38332"
+    },
+    {
+      "signing_pubkey": "025a91a7a117c5abd5b6e316e1c6c74e694bb9e6942f26e87e0d35e74fb5721c7f",
+      "channel_pubkey": "03b082ff41e29d927b199eb9391548e2c600920a979eb3e5342dbc7f538a42200b",
+      "endpoints": [
+        "guardian-3.example:9000"
+      ],
+      "chain_backend": "127.0.0.1:38332"
+    },
+    {
+      "signing_pubkey": "03b36e06f9459383589cd7d2c04114f148734dd3e83a180249bd7097dcfa78843a",
+      "channel_pubkey": "02e634f6ba7d1ec6f48e0c23e260719379633034566cbde456857ff54fe410878b",
+      "endpoints": [
+        "guardian-4.example:9000"
+      ],
+      "chain_backend": "127.0.0.1:38332"
+    }
+  ],
+  "escape_operator": {
+    "endpoint": "escape-wallet.example:9100",
+    "recipient": 7,
+    "tls_pubkey_hex": "86c329d533c54843354039bb4806ed65d9ba29b4378b2601758e34ea61c634f9"
+  },
+  "read_auth": true
+}

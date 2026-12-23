@@ -14,7 +14,7 @@ use policy_fed::rev5::{
     routable_listen_addr,
     tls::{self, Caller},
     wire::{carrier_signature, stale_claim, Envelope, Partial, Request},
-    CheckedManifest, GuardianConfig, Manifest, OperatorLink, REVISION,
+    CheckedManifest, GuardianConfig, Manifest, OperatorLink, CONFIG_LIMIT, REVISION,
 };
 use policy_ffi::rev5::{Command, Config, Engine, Reply as Decision, Violation};
 use policy_ffi::PinVerdict;
@@ -165,14 +165,6 @@ fn network(
     ))
 }
 
-fn loopback(endpoint: &str) -> Result<SocketAddr> {
-    let address: SocketAddr = endpoint.parse().map_err(|_| "invalid loopback endpoint")?;
-    if !address.ip().to_canonical().is_loopback() || address.port() == 0 {
-        return Err("revision-five loopback mode requires loopback endpoints".into());
-    }
-    Ok(address)
-}
-
 const LOCKDOWN: &str = "user.btc-policy.lockdown.v1";
 const GENERATION: &str = "user.btc-policy.generation.v1";
 
@@ -219,10 +211,10 @@ fn open_generation(
     };
     let mut text = Zeroizing::new(String::new());
     (&mut file)
-        .take((policy_fed::rev5::MAX_BODY + 1) as u64)
+        .take(CONFIG_LIMIT as u64 + 1)
         .read_to_string(&mut text)
         .map_err(|err| fail(101, err))?;
-    if text.len() > policy_fed::rev5::MAX_BODY {
+    if text.len() > CONFIG_LIMIT {
         return Err(fail(101, "configuration exceeds its size limit"));
     }
     Ok((file, text, locked))
@@ -236,6 +228,10 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
     let config = GuardianConfig::parse(&text).map_err(|err| fail(64, err))?;
     let manifest = held.check_local(&config, true, pilot)?;
     let checked = manifest.validate(true).map_err(|err| fail(64, err))?;
+    let backend = config.backend().map_err(|err| fail(64, err))?;
+    if !backend.ip().to_canonical().is_loopback() {
+        return Err(fail(64, "the chain backend must be on loopback"));
+    }
     let link = config.operator_link().map_err(|err| fail(64, err))?;
     let operator_key = link.as_ref().and_then(|link| link.tls_key);
     let tls = (!checked.loopback || operator_key.is_some())
@@ -255,7 +251,6 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
     });
     let (network, addr) = network(&config, &manifest, &checked, held, tls)?;
     let local = config.channel.node_id;
-    loopback(&config.chain_backend.rpc_addr).map_err(|err| fail(64, err))?;
     let rpc = rpc_from_auth(&config.chain_backend.rpc_addr, &config.chain_backend.auth)
         .map_err(|err| fail(64, err))?;
     let info = rpc
@@ -283,10 +278,10 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         hot_max_window: manifest.hot_max_per_window,
         hot_window: manifest.hot_window_secs,
         hold: config.hold_secs,
-        slack: config.combine_slack_secs,
-        duress_delay: config.duress_delay_secs,
-        epsilon: config.epsilon_secs,
-        delivery_horizon: config.delivery_horizon_secs,
+        slack: config.combine_slack(),
+        duress_delay: config.duress_delay(),
+        epsilon: config.epsilon(),
+        delivery_horizon: config.delivery_horizon(),
         max_age: config.max_commitment_age_secs,
         refresh_age: manifest.refresh_min_interval_secs,
         refresh_rate: manifest.refresh_max_feerate,

@@ -6,6 +6,9 @@ use ripemd::Ripemd160;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+/// The most expressions on one path from the outermost descriptor function to a leaf (`MAN-39`).
+const MAX_DEPTH: usize = 32;
+
 pub struct Destination {
     pub scripts: BTreeSet<Vec<u8>>,
     pub keys: BTreeSet<[u8; 33]>,
@@ -217,7 +220,11 @@ fn arguments(text: &str) -> Result<(&str, Vec<&str>), String> {
 
 impl Expr {
     fn parse(text: &str, mainnet: bool, keys: &mut Vec<Key>, depth: usize) -> Result<Self, String> {
-        if depth == 0 {
+        // The canonical rendering of `vc:pk_k(K)` is `v:pk(K)`, which is two levels.
+        let wrapped = text
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vc:"));
+        if depth < 1 + usize::from(wrapped) {
             return Err("descriptor nesting exceeds the grammar limit".into());
         }
         let (name, args) = arguments(text)?;
@@ -443,7 +450,7 @@ fn parse(text: &str, mainnet: bool) -> Result<(Expr, Vec<Key>, usize, String), S
         return Err("destination checksum mismatch".into());
     }
     let mut keys = Vec::new();
-    let expr = Expr::parse(body, mainnet, &mut keys, 32)?;
+    let expr = Expr::parse(body, mainnet, &mut keys, MAX_DEPTH)?;
     if !expr.output() {
         return Err("destination descriptor is not a valid output".into());
     }
@@ -467,16 +474,77 @@ pub fn canonical_destination(text: &str, mainnet: bool) -> Result<String, String
     parse(text, mainnet).map(|(_, _, _, canonical)| canonical)
 }
 
+/// The last child index of a scan. A hardened index has no public derivation.
+fn last_index(max_index: u32) -> u32 {
+    max_index.min(0x7fff_ffff)
+}
+
+/// Where a public key of a `KeyTrail` comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The key as the descriptor states it.
+    Supplied,
+    /// The key after this many steps of the path on one branch.
+    Ancestor { branch: usize, steps: usize },
+    /// A child of the range on one branch.
+    Child { branch: usize, index: u32 },
+}
+
+/// One distinct key expression of a descriptor, with every public key the scan of it yields.
+pub struct KeyTrail {
+    pub expression: String,
+    pub origin: Option<[u8; 4]>,
+    pub branches: usize,
+    pub keys: Vec<(Place, [u8; 33])>,
+}
+
+/// List the keys that `destination` collects for comparison, by expression and place.
+pub fn key_trails(text: &str, mainnet: bool, max_index: u32) -> Result<Vec<KeyTrail>, String> {
+    let mut trails: Vec<KeyTrail> = Vec::new();
+    for key in parse(text, mainnet)?.1 {
+        if trails.iter().any(|seen| seen.expression == key.canonical) {
+            continue;
+        }
+        let branches = key.steps.iter().map(Vec::len).max().unwrap_or(1);
+        let mut keys = vec![(Place::Supplied, key.point)];
+        for (branch, root) in (0..branches).zip(std::iter::repeat(key.root)) {
+            let Some(mut parent) = root else { break };
+            for (step, options) in key.steps.iter().enumerate() {
+                let index = options[if options.len() == 1 { 0 } else { branch }];
+                parent = parent.child(index).ok_or("invalid destination child")?;
+                let steps = step + 1;
+                keys.push((Place::Ancestor { branch, steps }, parent.point));
+            }
+            if key.ranged {
+                keys.extend((0..=last_index(max_index)).filter_map(|index| {
+                    let child = parent.child(index)?;
+                    Some((Place::Child { branch, index }, child.point))
+                }));
+            }
+        }
+        trails.push(KeyTrail {
+            expression: key.canonical,
+            origin: key.origin,
+            branches,
+            keys,
+        });
+    }
+    Ok(trails)
+}
+
 pub fn destination(text: &str, mainnet: bool, max_index: u32) -> Result<Destination, String> {
     let (expr, keys, branches, canonical) = parse(text, mainnet)?;
     if canonical != text {
         return Err("destination descriptor is not canonical".into());
     }
     let origins: BTreeSet<_> = keys.iter().filter_map(|key| key.origin).collect();
-    let ranged_cosigners =
-        !keys.is_empty() && origins.len() == keys.len() && keys.iter().all(|key| key.ranged);
+    // One expression used twice names one cosigner (`MAN-26`).
+    let cosigners: BTreeSet<_> = keys.iter().map(|key| &key.canonical).collect();
+    let ranged_cosigners = !keys.is_empty()
+        && origins.len() == cosigners.len()
+        && keys.iter().all(|key| key.ranged && key.origin.is_some());
     let count = if keys.iter().any(|key| key.ranged) {
-        max_index.min(0x7fff_ffff)
+        last_index(max_index)
     } else {
         0
     };
@@ -517,4 +585,87 @@ pub fn destination(text: &str, mainnet: bool, max_index: u32) -> Result<Destinat
         origins,
         ranged_cosigners,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descriptor::base58check_encode;
+    use policy_crypto::rev5::Key as Secret;
+
+    fn xpub(seed: u8) -> String {
+        let mut bytes = vec![4, 53, 135, 207];
+        bytes.extend([0; 9]);
+        bytes.extend([seed; 32]);
+        bytes.extend(Secret::generate().unwrap().public_key());
+        base58check_encode(&bytes)
+    }
+
+    #[test]
+    fn depth_is_counted_on_the_canonical_rendering() {
+        let key = hex::encode(Secret::generate().unwrap().public_key());
+        // `wsh`, then `levels` nested `and_v`, then a leaf that is two levels deep.
+        let nested = |levels: usize, leaf: &str, last: &str| {
+            let mut body = format!("and_v({leaf},{last})");
+            for _ in 1..levels {
+                body = format!("and_v(v:pk({key}),{body})");
+            }
+            format!("wsh({body})")
+        };
+        let last = format!("pk({key})");
+        for leaf in [
+            format!("v:pk({key})"),
+            format!("v:c:pk_k({key})"),
+            format!("vc:pk_k({key})"),
+            format!("vc:pk_h({key})"),
+            format!("VC:PK_K({key})"),
+        ] {
+            let deepest = canonical_destination(&nested(29, &leaf, &last), false).unwrap();
+            assert_eq!(
+                canonical_destination(&deepest, false).as_ref(),
+                Ok(&deepest)
+            );
+            let refused = canonical_destination(&nested(30, &leaf, &last), false).unwrap_err();
+            assert!(refused.contains("nesting"), "{leaf}: {refused}");
+        }
+    }
+
+    #[test]
+    fn trails_list_exactly_the_compared_keys() {
+        let (first, second) = (
+            format!("[1234abcd/48']{}/3/<0;1>/*", xpub(1)),
+            format!("[89abcdef]{}/*", xpub(2)),
+        );
+        let text = format!("wsh(or_i(and_v(v:pk({first}),pk({second})),pk({first})))");
+        let text = canonical_destination(&text, false).unwrap();
+        let checked = destination(&text, false, 4).unwrap();
+        // The first expression appears twice and is one cosigner.
+        assert!(checked.ranged_cosigners);
+        let trails = key_trails(&text, false, 4).unwrap();
+        let expressions: Vec<_> = trails.iter().map(|trail| &trail.expression).collect();
+        assert_eq!(expressions, [&first, &second]);
+        assert_eq!((trails[0].branches, trails[1].branches), (2, 1));
+        assert_eq!(trails[0].keys.len(), 1 + 2 * (2 + 5));
+        assert_eq!(trails[1].keys.len(), 1 + 5);
+        let listed: BTreeSet<_> = trails
+            .iter()
+            .flat_map(|trail| trail.keys.iter().map(|(_, point)| *point))
+            .collect();
+        assert_eq!(listed, checked.keys);
+        let last = Place::Child {
+            branch: 1,
+            index: 4,
+        };
+        assert_eq!(trails[0].keys.last().unwrap().0, last);
+
+        // Two expressions under one fingerprint are refused, and so is a definite key.
+        for other in [
+            format!("[1234abcd]{}/*", xpub(3)),
+            hex::encode(Secret::generate().unwrap().public_key()),
+        ] {
+            let text = format!("wsh(and_v(v:pk({first}),pk({other})))");
+            let text = canonical_destination(&text, false).unwrap();
+            assert!(!destination(&text, false, 1).unwrap().ranged_cosigners);
+        }
+    }
 }

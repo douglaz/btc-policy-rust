@@ -39,7 +39,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "request" if args.len() == 3 => {
             let bundle = load_ceremony_dir(&args[1])?;
-            let text = policy_fed::rev5::read_public_file(std::path::Path::new(&args[2]))?;
+            let text = policy_fed::rev5::read_public_file(
+                std::path::Path::new(&args[2]),
+                policy_fed::rev5::MAX_BODY,
+            )?;
             let req: OfflineSignRequest = serde_json::from_str(&text)?;
             let report = validate_signing_request(&bundle, &req);
             println!("{}", serde_json::to_string_pretty(&report)?);

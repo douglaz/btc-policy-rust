@@ -51,6 +51,7 @@ The transport and transaction paths also have integration tests.
 ## Documentation
 
 - [Revision-five transport and mixed regtest](docs/revision-five-transport.md)
+- [Revision-five ceremony files](docs/revision-five-ceremony.md)
 - [Operator guide](docs/operator-guide.md)
 - [Conformance matrix](docs/conformance-matrix.md)
 - [Formal core](docs/formal-core.md)

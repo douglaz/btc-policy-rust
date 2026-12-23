@@ -12,6 +12,11 @@ binding tag. Coordinators use the distinct F74 coordinator binding tag and the
 sealed coordinator authentication key. A guardian checks the TLS handshake
 signature and gives authority only to bindings from its own sealed manifest.
 
+Each side sends exactly one certificate. A second certificate, or any byte after
+the first one, fails the handshake in both directions. The validity fields must
+be real calendar dates in their exact `UTCTime` or `GeneralizedTime` form.
+Neither is compared with a clock.
+
 A guardian dials each peer using the channel key sealed for that particular
 member. Routable connections use X25519, Ed25519, and either AES-256-GCM or
 ChaCha20-Poly1305. Every connection completes a fresh handshake. A connection to
@@ -37,6 +42,10 @@ bearer_hex = "<64 lowercase hexadecimal characters>"
 
 Present it in the `Authorization: Bearer <bearer_hex>` header. A caller
 without a certificate can use this header for reads.
+
+Only `/events` takes a query string. Any `?` on another route returns 404. A read
+ignores the body that its headers announce, and the connection closes after the
+reply.
 
 ## Request limits
 

@@ -1,7 +1,9 @@
 # Protocol v2 Conformance Matrix (`btc-policy-rust`)
 
 Traceability for the baseline guardian, operator, and verifier. For revision five,
-see the [formal core](formal-core.md) and [transport guide](revision-five-transport.md).
+see the [formal core](formal-core.md), [transport guide](revision-five-transport.md),
+and [ceremony files](revision-five-ceremony.md). Revision-five wire and ceremony rules
+are listed after the baseline table.
 
 | Requirement / Law | Lean 4 Verification (`PolicyAudit` + `leanchecker --fresh`) | Rust Implementation | Live / Unit Test & Negative Control |
 | --- | --- | --- | --- |
@@ -16,3 +18,20 @@ see the [formal core](formal-core.md) and [transport guide](revision-five-transp
 | **`NCH-21` (Constant-Size Carrier & Pinned Transport)** | `fed_carrier_wire_length_constant`, `fed_applyCarrier_poison_inert`, `fed_applyCarrier_armed_monotone` | `policy-fed::{CarrierWire,CarrierInbox,transport::PinnedChannel}` | `policy-fed::tests`, `federation_drill.rs`, `f22_silence.rs`; control `carrier-variable-length` |
 | **BIP-68 CSV Recovery & `WIR-43` Backup** | `recoverySequenceMatchesLock_sound`, `recovery_lock_rejects_disable_bit`, `recovery_lock_rejects_time_bit` | `policy-ffi::recovery_sequence_matches_lock`, `policy-operator::{verify_descriptor_backup_json,plan_recovery,finalize_recovery_spend}` | `policy-operator::tests`, `p2wsh_signing_e2e.rs`; control `recovery-csv-bypass` |
 | **`API-5` (Bounded Request Body) & `V9` (Mainnet Refusal)** | Host transport & operator boundary | `policy-node` (`MAX_BODY_BYTES = 65536`), `policy-operator::validate_non_mainnet`, `policy-btc::vault_script` | `integration.rs` (`413` test), `policy-operator::tests`, `vault_script::tests` |
+
+## Revision-five wire and ceremony rules
+
+| Requirement | Rust implementation | Test |
+| --- | --- | --- |
+| `WIR-15`, `MAN-35`, `OPR-92` canonical templates | `policy-fed::rev5::template` | `policy-operator/tests/ceremony.rs` |
+| `WIR-1`, `MAN-41` strict JSON and sealed integer range | `policy-fed::rev5::{artifact,manifest}` | `ceremony.rs`, `policy-node/tests/guardian_start.rs` |
+| `MAN-33` size limits and closed backup index | `policy-fed::rev5::artifact`, `policy-operator::rev5` | `ceremony.rs`, `artifact::tests` |
+| `MAN-32`, `MAN-40` output modes | `policy-operator::rev5` | `ceremony.rs`, under umask 000 and 0777 |
+| `MAN-10` coordinator role separation | `policy-fed::rev5::manifest` | `ceremony.rs` |
+| `WIR-14`, `MAN-8` backend address | `policy-fed::rev5::manifest`, `policy-node::rev5` | `ceremony.rs`, `guardian_start.rs` |
+| `MAN-42` escape operator key | `policy-fed::rev5::{manifest,tls}` | `ceremony.rs`, `guardian_start.rs` |
+| `MAN-28`, `MAN-29` independence record | `policy-operator::independence` | `ceremony.rs` |
+| `MAN-39` descriptor nesting | `policy-btc::destination` | `destination` tests |
+| `WIR-38`, `WIR-39`, `WIR-42` certificates | `policy-fed::rev5::tls` | `tls` tests over the published vectors |
+| `API-2`, `API-3`, `API-5` query strings and reads with a body | `policy-node::rev5::http` | `http` tests |
+| `SPN-5`, `SPN-8` witness script and finalized inputs | `policy-btc::rev5` | `rev5` tests |

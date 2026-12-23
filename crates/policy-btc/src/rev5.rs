@@ -114,7 +114,9 @@ fn total(outputs: &[TxOut]) -> u128 {
     outputs.iter().map(|out| u128::from(out.amount)).sum()
 }
 
-pub use crate::destination::{canonical_destination, destination, Destination};
+pub use crate::destination::{
+    canonical_destination, destination, key_trails, Destination, KeyTrail, Place,
+};
 
 /// One failing input or output of the check that refused a transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,11 +185,11 @@ pub struct Spend {
     missing: Vec<usize>,
     derived_outputs: Vec<usize>,
     wrong_sighash: bool,
-    foreign_script: bool,
 }
 
 impl Spend {
-    /// Decode the PSBT's structure. Policy is judged by `check`, so that a refusal keeps its cause.
+    /// Decode the PSBT's structure, refusing the fields that `SPN-8` keeps out of a node request.
+    /// Policy is judged by `check`, so that a refusal keeps its cause.
     pub fn decode(encoded: &str, vault: &VaultScript) -> Result<Self, String> {
         let bytes = STANDARD
             .decode(encoded)
@@ -205,7 +207,6 @@ impl Spend {
             missing: vec![],
             derived_outputs: psbt.derived_outputs,
             wrong_sighash: false,
-            foreign_script: false,
         };
         for (index, mut input) in psbt.inputs.into_iter().enumerate() {
             let signature = input
@@ -216,9 +217,12 @@ impl Spend {
                 || signature
                     .last()
                     .is_some_and(|byte| u32::from(*byte) != SIGHASH_ALL);
-            spend.foreign_script |= input
+            if input
                 .witness_script
-                .is_some_and(|script| script != vault.witness_script);
+                .is_some_and(|script| script != vault.witness_script)
+            {
+                return Err("PSBT input names a foreign witness script".into());
+            }
             if input.witness_utxo.is_none() {
                 spend.missing.push(index);
             }
@@ -357,7 +361,6 @@ impl Spend {
                 role == Role::Refresh && known(index).is_none()
             })
         })
-        .or_else(|| self.foreign_script.then(|| Violation::Consistency.into()))
         .or_else(|| self.strangers(rules))
         .or_else(|| {
             (10 * u128::from(self.fee) > total(&self.prevouts)).then(|| Violation::Fee.into())
@@ -816,6 +819,59 @@ mod tests {
     }
 
     #[test]
+    fn decoding_refuses_final_fields_and_a_foreign_witness_script() {
+        let user = Key::generate().unwrap();
+        let guardians = (0..3).map(|_| Key::generate().unwrap().public_key());
+        let vault = VaultScript::compile(user.public_key(), 2, guardians.collect(), 4).unwrap();
+        let input = |byte| TxInput {
+            prev_txid_le: [byte; 32],
+            prev_vout: 0,
+            script_sig: vec![],
+            sequence: 0xffff_fffd,
+            witness: vec![],
+        };
+        let coin = TxOut {
+            amount: 1_000_000,
+            script_pubkey: vault.script_pubkey.clone(),
+        };
+        let tx = BitcoinTx::new_v2(vec![input(1), input(2)], vec![coin.clone()], 0);
+        let mut psbt = PsbtV0::from_unsigned_tx(&tx);
+        for input in &mut psbt.inputs {
+            input.witness_utxo = Some(coin.clone());
+        }
+        let plain = psbt.serialize();
+        // Add one field to the second input, whose map ends before the empty output map.
+        let decode = |field: Option<(u8, &[u8])>| {
+            let mut bytes = plain.clone();
+            if let Some((kind, value)) = field {
+                let mut record = vec![1, kind];
+                crate::tx::push_compact_size(&mut record, value.len() as u64);
+                record.extend_from_slice(value);
+                let end = bytes.len() - 2;
+                bytes.splice(end..end, record);
+            }
+            Spend::decode(&STANDARD.encode(bytes), &vault)
+        };
+        let script = vault.witness_script.as_slice();
+        for accepted in [None, Some((0x05, script))] {
+            assert_eq!(decode(accepted).unwrap().prevouts.len(), 2);
+        }
+        for (kind, value) in [
+            (0x00, &[0x02][..]),
+            (0x05, &[]),
+            (0x05, &script[..script.len() - 1]),
+            (0x05, &[0x51]),
+            (0x07, &[]),
+            (0x07, &[0x51]),
+            (0x08, &[]),
+            (0x08, &[0]),
+            (0x08, &[1, 1, 0x51]),
+        ] {
+            assert!(decode(Some((kind, value))).is_err(), "{kind:#x} {value:?}");
+        }
+    }
+
+    #[test]
     fn a_refusal_keeps_its_cause_and_its_items() {
         let user = Key::generate().unwrap();
         let guardians = (0..3).map(|_| Key::generate().unwrap().public_key());
@@ -860,7 +916,6 @@ mod tests {
                 missing: vec![],
                 derived_outputs: vec![],
                 wrong_sighash: false,
-                foreign_script: false,
             };
             let known = Coin {
                 output: Some(coin.clone()),

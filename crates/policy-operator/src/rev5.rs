@@ -1,15 +1,17 @@
+use crate::independence;
 use policy_btc::rev5::{canonical_destination, vault_descriptor};
 use policy_crypto::rev5::{random, Key};
 use policy_crypto::secp256k1::sha256;
 use policy_fed::object_only;
 use policy_fed::rev5::{
-    array, endpoint, object, quote, read_ceremony, read_public_file, routable_listen_addr, trimmed,
-    unique_map, GuardianConfig, Manifest, Member, PinBudget, ARTIFACT_NAMES, OPERATOR_PLACEHOLDER,
-    READ_PLACEHOLDER, REVISION, RPC_PLACEHOLDER,
+    artifact_json, check_template, endpoint, object, quote, read_artifact, read_ceremony,
+    read_public_file, size_limit, trimmed, ChainBackend, ChannelConfig, ConfigMember,
+    EscapeOperator, GuardianConfig, Manifest, Member, PinBudget, ReadAuth, ARTIFACT_NAMES,
+    CONFIG_LIMIT, OPERATOR_PLACEHOLDER, READ_PLACEHOLDER, REVISION, RPC_PLACEHOLDER,
 };
 use serde::{Deserialize, Deserializer};
-use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -98,7 +100,6 @@ struct Backup {
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Index {
     generation: String,
-    #[serde(deserialize_with = "unique_map")]
     files: BTreeMap<String, String>,
 }
 
@@ -111,7 +112,9 @@ fn create_file(path: &Path, text: &str) -> Result<(), String> {
         .mode(0o600)
         .open(path)
         .map_err(|err| err.to_string())?;
-    file.write_all(text.as_bytes())
+    // The umask may have taken bits from the mode above.
+    file.set_permissions(Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(text.as_bytes()))
         .and_then(|()| file.sync_all())
         .map_err(|err| err.to_string())
 }
@@ -127,7 +130,7 @@ pub fn key_new(path: &Path) -> Result<(), String> {
 
 impl Spec {
     fn read(text: &str) -> Result<Self, String> {
-        let mut spec: Self = serde_json::from_str(text).map_err(|err| err.to_string())?;
+        let mut spec: Self = artifact_json(text)?;
         spec.guardians
             .sort_by(|first, second| first.signing_pubkey.cmp(&second.signing_pubkey));
         let canonical = |text: &str| canonical_destination(text, spec.network == "bitcoin");
@@ -137,8 +140,9 @@ impl Spec {
             .iter()
             .map(|text| canonical(text))
             .collect::<Result<_, _>>()?;
-        spec.hot_allowlist
-            .retain(|text| text != &spec.escape_descriptor);
+        if spec.hot_allowlist.contains(&spec.escape_descriptor) {
+            return Err("the Hot allowlist repeats the escape descriptor".into());
+        }
         spec.hot_allowlist.sort();
         spec.hot_allowlist.dedup();
         Ok(spec)
@@ -201,148 +205,90 @@ impl Spec {
         Ok(manifest)
     }
 
-    fn template(&self, manifest: &Manifest, index: usize) -> Result<String, String> {
+    /// The configuration template of one node.
+    fn config(&self, manifest: &Manifest, index: usize) -> Result<GuardianConfig, String> {
         let guardian = &self.guardians[index];
-        let (loopback, port) = guardian
+        let policy = &self.policy;
+        let (_, listen_port) = guardian
             .endpoints
             .first()
             .and_then(|entry| endpoint(entry))
             .ok_or("guardian has no valid first endpoint")?;
-        if loopback && (self.read_auth || guardian.listen_addr.is_some()) {
-            return Err("listen_addr and read_auth need routable endpoints".into());
-        }
-        if guardian
-            .listen_addr
-            .as_deref()
-            .is_some_and(|addr| routable_listen_addr(addr, port).is_none())
-        {
-            return Err(
-                "listen_addr must name a permitted bind address with the listen port".into(),
-            );
-        }
-        let mut config = String::from("# btc-policy-node configuration template. It holds no secret.\n# Replace each REPLACE-ON-THE-GUARDIAN value on the guardian.\n");
-        let mut line = |key: &str, value: String| {
-            config.push_str(key);
-            config.push_str(" = ");
-            config.push_str(&value);
-            config.push('\n');
-        };
         let mut allowlist = manifest.hot_allowlist.clone();
         allowlist.push(manifest.escape_descriptor.clone());
-        for (key, value) in [
-            ("protocol_version", REVISION.to_string()),
-            ("network", quote(&manifest.network)),
-            ("policy_version", manifest.policy_version.to_string()),
-            ("descriptor", quote(&manifest.vault_descriptor)),
-            ("escape_descriptor", quote(&manifest.escape_descriptor)),
-            ("allowlist", array(&allowlist)),
-            (
-                "coordinator_auth_pubkey",
-                quote(&manifest.coordinator_auth_pubkey),
-            ),
-            (
-                "max_derivation_index",
-                manifest.max_derivation_index.to_string(),
-            ),
-            ("hot_max_per_tx", manifest.hot_max_per_tx.to_string()),
-            (
-                "hot_max_per_window",
-                manifest.hot_max_per_window.to_string(),
-            ),
-            ("hot_window_secs", manifest.hot_window_secs.to_string()),
-            (
-                "refresh_min_interval_secs",
-                manifest.refresh_min_interval_secs.to_string(),
-            ),
-            (
-                "refresh_max_feerate",
-                manifest.refresh_max_feerate.to_string(),
-            ),
-            (
-                "escape_coverage_pct",
-                manifest.escape_coverage_pct.to_string(),
-            ),
-            (
-                "escape_feerate_floor",
-                manifest.escape_feerate_floor.to_string(),
-            ),
-            ("hold_secs", self.policy.hold_secs.to_string()),
-            (
-                "max_commitment_age_secs",
-                self.policy.max_commitment_age_secs.to_string(),
-            ),
-        ] {
-            line(key, value);
-        }
-        for (key, value) in [
-            ("combine_slack_secs", self.policy.combine_slack_secs),
-            ("duress_delay_secs", self.policy.duress_delay_secs),
-            ("epsilon_secs", self.policy.epsilon_secs),
-            ("delivery_horizon_secs", self.policy.delivery_horizon_secs),
-        ] {
-            if let Some(number) = value {
-                line(key, number.to_string());
-            }
-        }
-        line("listen_port", port.to_string());
-        if let Some(address) = &guardian.listen_addr {
-            line("listen_addr", quote(address));
-        }
-        let budget = &self.pin_attempt_budget;
-        config.push_str(&format!(
-            "\n[pin_attempt_budget]\nmax_attempts = {}\nwindow_secs = {}\nbackoff_schedule = {}\nlockout_secs = {}\n",
-            budget.max_attempts, budget.window_secs, array(&budget.backoff_schedule), budget.lockout_secs
-        ));
-        config.push_str(&format!(
-            "\n[chain_backend]\nrpc_addr = {}\nauth = {}\n",
-            quote(&guardian.chain_backend),
-            quote(RPC_PLACEHOLDER)
-        ));
-        if self.read_auth {
-            config.push_str(&format!(
-                "\n[read_auth]\nbearer_hex = {}\n",
-                quote(READ_PLACEHOLDER)
-            ));
-        }
-        if let Some(operator) = &self.escape_operator {
-            config.push_str(&format!(
-                "\n[escape_operator]\nrecipient = {}\nendpoint = {}\ncredential_hex = {}\n",
-                operator.recipient,
-                quote(&operator.endpoint),
-                quote(OPERATOR_PLACEHOLDER)
-            ));
-            if let Some(key) = &operator.tls_pubkey_hex {
-                config.push_str(&format!("tls_pubkey_hex = {}\n", quote(key)));
-            }
-        }
-        config.push_str(&format!(
-            "\n[channel]\nnode_id = {index}\nexpected_manifest_hash = {}\nmax_msg_bytes = {}\n",
-            quote(&manifest.manifest_hash),
-            manifest.max_msg_bytes
-        ));
-        for member in &manifest.nodes {
-            config.push_str(&format!(
-                "\n[[channel.nodes]]\nnode_id = {}\nsigning_pubkey = {}\nchannel_pubkey = {}\nchannel_endorsement = {}\nendpoints = {}\n",
-                member.node_id, quote(&member.signing_pubkey), quote(&member.channel_pubkey),
-                quote(&member.channel_endorsement), array(&member.transport_endpoints)
-            ));
-        }
-        GuardianConfig::parse(&config)?;
-        Ok(config)
+        Ok(GuardianConfig {
+            protocol_version: manifest.protocol_version,
+            network: manifest.network.clone(),
+            policy_version: manifest.policy_version,
+            descriptor: manifest.vault_descriptor.clone(),
+            escape_descriptor: manifest.escape_descriptor.clone(),
+            allowlist,
+            coordinator_auth_pubkey: manifest.coordinator_auth_pubkey.clone(),
+            max_derivation_index: manifest.max_derivation_index,
+            hot_max_per_tx: manifest.hot_max_per_tx,
+            hot_max_per_window: manifest.hot_max_per_window,
+            hot_window_secs: manifest.hot_window_secs,
+            refresh_min_interval_secs: manifest.refresh_min_interval_secs,
+            refresh_max_feerate: manifest.refresh_max_feerate,
+            escape_coverage_pct: manifest.escape_coverage_pct,
+            escape_feerate_floor: manifest.escape_feerate_floor,
+            hold_secs: policy.hold_secs,
+            max_commitment_age_secs: policy.max_commitment_age_secs,
+            combine_slack_secs: policy.combine_slack_secs,
+            duress_delay_secs: policy.duress_delay_secs,
+            epsilon_secs: policy.epsilon_secs,
+            delivery_horizon_secs: policy.delivery_horizon_secs,
+            listen_port,
+            listen_addr: guardian.listen_addr.clone(),
+            pin_attempt_budget: self.pin_attempt_budget.clone(),
+            chain_backend: ChainBackend {
+                rpc_addr: guardian.chain_backend.clone(),
+                auth: RPC_PLACEHOLDER.into(),
+            },
+            read_auth: self.read_auth.then(|| ReadAuth {
+                bearer_hex: READ_PLACEHOLDER.into(),
+            }),
+            escape_operator: self
+                .escape_operator
+                .as_ref()
+                .map(|operator| EscapeOperator {
+                    recipient: operator.recipient,
+                    endpoint: operator.endpoint.clone(),
+                    credential_hex: OPERATOR_PLACEHOLDER.into(),
+                    tls_pubkey_hex: operator.tls_pubkey_hex.clone(),
+                }),
+            channel: ChannelConfig {
+                node_id: index as u16,
+                expected_manifest_hash: manifest.manifest_hash.clone(),
+                max_msg_bytes: manifest.max_msg_bytes,
+                nodes: manifest
+                    .nodes
+                    .iter()
+                    .map(|member| ConfigMember {
+                        node_id: member.node_id,
+                        signing_pubkey: member.signing_pubkey.clone(),
+                        channel_pubkey: member.channel_pubkey.clone(),
+                        channel_endorsement: member.channel_endorsement.clone(),
+                        endpoints: member.transport_endpoints.clone(),
+                    })
+                    .collect(),
+            },
+        })
     }
 
+    /// Render and check every template (`MAN-35`).
     fn templates(
         &self,
         manifest: &Manifest,
-        unsigned: bool,
+        extension: &str,
     ) -> Result<Vec<(String, String)>, String> {
-        let extension = if unsigned { "unsigned.toml" } else { "toml" };
         (0..self.guardians.len())
             .map(|index| {
-                Ok((
-                    format!("node-{index}.{extension}"),
-                    self.template(manifest, index)?,
-                ))
+                let name = format!("node-{index}.{extension}");
+                let text = self.config(manifest, index)?.render();
+                check_template(&text, manifest, index as u16)
+                    .map_err(|err| format!("{name}: {err}"))?;
+                Ok((name, text))
             })
             .collect()
     }
@@ -356,10 +302,18 @@ fn public_namespace(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Create a folder with these files, owner-only whatever the umask (`MAN-32`). Nothing is created
+/// when a file is over its size limit (`MAN-33`).
 fn publish(directory: &Path, files: Vec<(String, String)>) -> Result<fs::File, String> {
+    for (name, text) in &files {
+        if size_limit(name).is_some_and(|limit| text.len() > limit) {
+            return Err(format!("{name} would exceed its size limit"));
+        }
+    }
     DirBuilder::new()
         .mode(0o700)
         .create(directory)
+        .and_then(|()| fs::set_permissions(directory, Permissions::from_mode(0o700)))
         .map_err(|err| err.to_string())?;
     for (name, text) in files {
         create_file(&directory.join(name), &text)?;
@@ -375,12 +329,16 @@ pub fn assemble(path: &Path, out: &Path) -> Result<(), String> {
             .filter(|value| !value.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
     )?;
-    let text = read_public_file(path)?;
+    let text = read_public_file(path, CONFIG_LIMIT)?;
     let spec = Spec::read(&text)?;
     let manifest = spec.manifest(vec![String::new(); spec.guardians.len()])?;
+    // This check names the two roles that collide. The shared validator then refuses the same
+    // collisions in every phase.
+    let independence = independence::report(&manifest)?;
     manifest.validate(false)?;
     let mut files = manifest.artifacts();
-    files.extend(spec.templates(&manifest, true)?);
+    files.push(("independence.txt".into(), independence));
+    files.extend(spec.templates(&manifest, "unsigned.toml")?);
     files.push(("ceremony.json".into(), text));
     publish(out, files)?;
     println!(
@@ -395,17 +353,17 @@ pub fn assemble(path: &Path, out: &Path) -> Result<(), String> {
 
 pub fn seal(assembly: &Path) -> Result<(), String> {
     public_namespace(assembly)?;
-    let spec = Spec::read(&read_public_file(&assembly.join("ceremony.json"))?)?;
+    let spec = Spec::read(&read_artifact(assembly, "ceremony.json")?)?;
     let endorsements = (0..spec.guardians.len())
         .map(|index| {
-            read_public_file(&assembly.join(format!("endorsement-{index}.txt")))
+            read_artifact(assembly, &format!("endorsement-{index}.txt"))
                 .map(|text| trimmed(&text).to_owned())
         })
         .collect::<Result<_, _>>()?;
     let manifest = spec.manifest(endorsements)?;
     manifest.validate(true)?;
     let mut files = manifest.artifacts();
-    files.extend(spec.templates(&manifest, false)?);
+    files.extend(spec.templates(&manifest, "toml")?);
     let backup = object(
         &[
             ("vault_descriptor", quote(&manifest.vault_descriptor)),
@@ -447,56 +405,60 @@ pub fn seal(assembly: &Path) -> Result<(), String> {
 }
 
 pub fn check_backup(directory: &Path) -> Result<Manifest, String> {
-    let index: Index =
-        serde_json::from_str(&read_public_file(&directory.join("backup-index.json"))?)
-            .map_err(|err| err.to_string())?;
-    let manifest = read_ceremony(directory)?;
-    if index.generation != manifest.manifest_hash {
-        return Err("backup index generation differs from the sealed manifest".into());
+    let index: Index = artifact_json(&read_artifact(directory, "backup-index.json")?)
+        .map_err(|err| format!("backup-index.json: {err}"))?;
+    // The federation size fixes the file names, and the index is judged before the set is loaded.
+    let templates = index
+        .files
+        .keys()
+        .filter(|name| name.starts_with("node-"))
+        .count();
+    let required: BTreeSet<_> = ARTIFACT_NAMES
+        .into_iter()
+        .chain(["descriptor-backup.json"])
+        .map(str::to_owned)
+        .chain((0..templates.max(1)).map(|id| format!("node-{id}.toml")))
+        .collect();
+    if let Some(name) = required
+        .iter()
+        .find(|name| !index.files.contains_key(*name))
+    {
+        return Err(format!("backup index is missing {name}"));
     }
-    for name in ARTIFACT_NAMES.into_iter().chain(["descriptor-backup.json"]) {
-        if !index.files.contains_key(name) {
-            return Err(format!("backup index is missing {name}"));
-        }
+    if let Some(name) = index.files.keys().find(|name| !required.contains(*name)) {
+        return Err(format!("backup index names an unknown file: {name:?}"));
     }
     for (name, expected) in &index.files {
-        if name.starts_with('.') || name.contains('/') || name == "backup-index.json" {
-            return Err("invalid backup index name".into());
-        }
-        let text = read_public_file(&directory.join(name))?;
+        let text = read_artifact(directory, name)?;
         if hex::encode(sha256(text.as_bytes())) != *expected {
             return Err(format!("backup file hash mismatch: {name}"));
         }
     }
     for entry in fs::read_dir(directory).map_err(|err| err.to_string())? {
-        let entry = entry.map_err(|err| err.to_string())?;
-        let name = entry.file_name();
-        let name = name.to_str().ok_or("invalid backup file name")?;
-        if !entry.file_type().map_err(|err| err.to_string())?.is_file()
-            || (name != "backup-index.json" && !index.files.contains_key(name))
-        {
-            return Err("unexpected backup directory entry".into());
+        let name = entry.map_err(|err| err.to_string())?.file_name();
+        let known = name
+            .to_str()
+            .is_some_and(|name| name == "backup-index.json" || index.files.contains_key(name));
+        if !known {
+            return Err(format!("unexpected backup directory entry: {name:?}"));
         }
     }
-    let backup: Backup = serde_json::from_str(&read_public_file(
-        &directory.join("descriptor-backup.json"),
-    )?)
-    .map_err(|err| err.to_string())?;
+    let manifest = read_ceremony(directory)?;
+    if templates != usize::from(manifest.n) {
+        return Err("backup index does not name one template per node".into());
+    }
+    if index.generation != manifest.manifest_hash {
+        return Err("backup index generation differs from the sealed manifest".into());
+    }
+    let backup: Backup = artifact_json(&read_artifact(directory, "descriptor-backup.json")?)
+        .map_err(|err| format!("descriptor-backup.json: {err}"))?;
     if backup.vault_descriptor != manifest.vault_descriptor || backup.network != manifest.network {
         return Err("descriptor backup differs from the sealed vault descriptor or network".into());
     }
-    for id in 0..manifest.n {
+    for id in 0..u16::from(manifest.n) {
         let name = format!("node-{id}.toml");
-        if !index.files.contains_key(&name) {
-            return Err(format!("backup index is missing {name}"));
-        }
-        let cfg = GuardianConfig::parse(&read_public_file(&directory.join(name))?)?;
-        if cfg.channel.node_id != u16::from(id)
-            || cfg.manifest()?.json() != manifest.json()
-            || !cfg.is_public_template()
-        {
-            return Err("backup template differs from the seal or holds credentials".into());
-        }
+        check_template(&read_artifact(directory, &name)?, &manifest, id)
+            .map_err(|err| format!("{name}: {err}"))?;
     }
     Ok(manifest)
 }
@@ -614,7 +576,7 @@ mod tests {
         ] {
             assert_eq!(
                 read(name, change, backup),
-                "artifact must be a regular file"
+                format!("{name}: artifact must be a regular file")
             );
         }
 
@@ -646,6 +608,31 @@ mod tests {
         fs::write(spec, listed.to_string()).unwrap();
         let refused = assemble(spec, &sealed.with_file_name("other")).unwrap_err();
         assert!(refused.contains("expected an object"));
+    }
+
+    #[test]
+    fn a_file_over_its_limit_stops_the_whole_set() {
+        let root = Scratch::create();
+        for (name, limit) in [
+            ("manifest.json", 131_072),
+            ("node-0.unsigned.toml", 262_144),
+            ("node-0.toml", 262_144),
+            ("ceremony.json", 262_144),
+            ("descriptor.txt", 16_384),
+            ("wallet-id.txt", 256),
+        ] {
+            let folder = root.0.join(name);
+            let set = |size: usize| {
+                vec![
+                    ("other".to_owned(), String::new()),
+                    (name.to_owned(), "x".repeat(size)),
+                ]
+            };
+            let refused = publish(&folder, set(limit + 1)).unwrap_err();
+            assert_eq!(refused, format!("{name} would exceed its size limit"));
+            assert!(!folder.exists());
+            publish(&folder, set(limit)).unwrap();
+        }
     }
 
     #[test]

@@ -1,0 +1,66 @@
+# Revision-five ceremony files
+
+The coordinator assembles public values, each guardian endorses its own template,
+and the coordinator seals the set. No secret enters the ceremony folder.
+
+```sh
+btc-policy-operator-rs ceremony assemble --spec ceremony.json --out ASSEMBLY
+btc-policy-node-rs --v2 --endorse DIR ASSEMBLY/node-0.unsigned.toml   # each guardian's host
+btc-policy-operator-rs ceremony seal --assembly ASSEMBLY
+btc-policy-operator-rs backup-verify-v2 ASSEMBLY/sealed
+```
+
+Store each guardian's reply as `ASSEMBLY/endorsement-<id>.txt` before sealing.
+
+## What each step writes
+
+| File | Assembly | Sealed set | Size limit in bytes |
+| --- | --- | --- | --- |
+| `manifest.json` | yes | yes | 131072 |
+| `descriptor.txt` | yes | yes | 16384 |
+| `wallet-id.txt`, `manifest-hash.txt`, `coordinator-auth.pubkey` | yes | yes | 256 |
+| `ceremony.json` | yes | no | 262144 |
+| `independence.txt` | yes | no | none, never read back |
+| `node-<id>.unsigned.toml` | yes | no | 262144 |
+| `endorsement-<id>.txt` | from the guardian | no | 256 |
+| `node-<id>.toml` | no | yes | 262144 |
+| `descriptor-backup.json`, `backup-index.json` | no | yes | 16384 |
+
+Limits include the limit itself. Readers apply them before parsing, and a step that
+would exceed one writes nothing. Folders are created with mode 0700 and files with
+0600, whatever the umask. Readers accept a public file with any mode.
+
+## What a step refuses
+
+- **JSON:** duplicate names at any depth, fractions, exponents, integers outside
+  ±(2^53 − 1), unknown members and text that is not UTF-8. A guardian applies the
+  integer bound to the sealed values in its TOML too.
+- **Roles:** a coordinator key equal to the user key, a recovery key, a node key or
+  a channel key.
+- **Addresses:** a `chain_backend` other than a canonical IPv4 or bracketed
+  RFC 5952 IPv6 literal with a port from 1 to 65535. Host names and zone
+  identifiers are refused. A guardian also requires its backend on loopback.
+- **Escape operator:** `tls_pubkey_hex` must be 64 lowercase hexadecimal characters
+  that encode an Ed25519 public key. It is required on a routable endpoint and
+  refused on a loopback one.
+- **Timing:** every relation the guardian checks at start is checked at `assemble`
+  and `seal`.
+- **Descriptors:** nesting deeper than 32 levels.
+- **Templates:** `assemble`, `seal` and `backup-verify-v2` render the canonical
+  text again and compare bytes. A carriage return, comment, byte order mark,
+  different number spelling, value from another ceremony or filled credential is
+  refused.
+- **Backup index:** any member other than `generation` and `files`, any missing file
+  and any other file name.
+
+## Independence record
+
+`assemble` compares the keys of every escape-wallet cosigner with the vault keys, the
+coordinator key and the Hot keys. It covers the supplied extended key and every child
+from 0 to `max_derivation_index` on each branch. It also compares each cosigner's master
+fingerprint with those of the Hot keys and of the other cosigners. Any match is
+refused. `independence.txt` records the keys compared, the range and each verdict.
+
+The record cannot prove that two keys come from different seeds or that they live
+on separate devices. Keep the assembly folder if you want to keep the record: the
+sealed set does not carry it.

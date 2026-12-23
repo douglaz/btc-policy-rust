@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+curve25519-dalek.workspace = true
 der = "0.7"
 toml.workspace = true
 policy-btc = { path = "../policy-btc" }

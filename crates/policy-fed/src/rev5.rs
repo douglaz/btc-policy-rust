@@ -1,11 +1,14 @@
+mod artifact;
 mod manifest;
 mod object;
 pub mod operator;
+mod template;
 pub mod tls;
 pub mod wire;
 
+pub use artifact::*;
 pub use manifest::*;
-pub use object::unique_map;
+pub use template::check_template;
 
 pub const REVISION: u32 = 5;
 pub const MAX_BODY: usize = 1_048_576;

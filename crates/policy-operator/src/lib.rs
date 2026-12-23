@@ -7,6 +7,7 @@
 //! dust thresholds are delegated directly to verified Lean `PolicyCore` + `BtcCodec` via `policy-ffi`.
 
 pub mod ceremony_ops;
+mod independence;
 pub mod test_sign;
 pub mod watch;
 pub mod workflow;

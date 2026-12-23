@@ -137,7 +137,11 @@ fn read_request(
     let [method, target, "HTTP/1.1" | "HTTP/1.0"] = fields.as_slice() else {
         return Err(bad());
     };
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    // Only `/events` takes a query. On any other route a `?` belongs to an unknown path (`API-2`).
+    let (path, query) = match target.split_once('?') {
+        Some(("/events", query)) => ("/events", query),
+        _ => (*target, ""),
+    };
     let write = matches!(path, "/sign" | "/channel");
     if admission.is_some_and(|access| match path {
         "/sign" => access.caller != Caller::Coordinator,
@@ -204,11 +208,9 @@ fn read_request(
         if !write && access.caller != Caller::Coordinator && !credential {
             return Err(Some(Reply::empty(401)));
         }
-        if !write {
-            return Ok((route, 0));
-        }
     }
-    Ok((route, length.unwrap_or(0)))
+    // A read ignores any content its headers announce, and the connection closes after the reply.
+    Ok((route, length.filter(|_| write).unwrap_or(0)))
 }
 
 fn exchange<R: Read>(
@@ -413,6 +415,13 @@ mod tests {
             ("GET /sign HTTP/1.1\r\n\r\n".to_owned(), 405, ""),
             ("POST /pending HTTP/1.1\r\n\r\n".into(), 405, ""),
             ("GET /absent HTTP/1.1\r\n\r\n".into(), 404, ""),
+            ("GET /healthz?x=1 HTTP/1.1\r\n\r\n".into(), 404, ""),
+            ("GET /healthz? HTTP/1.1\r\n\r\n".into(), 404, ""),
+            ("GET /pending?since=1 HTTP/1.1\r\n\r\n".into(), 404, ""),
+            ("GET /events/?since=1 HTTP/1.1\r\n\r\n".into(), 404, ""),
+            (request("/sign?x=1", 9), 404, ""),
+            (request("/sign?", 9), 404, ""),
+            (request("/channel?", 9), 404, ""),
             (
                 "nonsense\r\n".into(),
                 400,
@@ -451,6 +460,50 @@ mod tests {
             r#"{"error":"request body could not be read"}"#
         );
         assert_eq!(answer(request("/sign", 0).as_bytes()).0, 200);
+    }
+
+    #[test]
+    fn a_read_ignores_its_announced_body_and_closes_the_connection() {
+        let served = r#"{"status":"ACCEPTED"}"#;
+        for path in [
+            "/healthz",
+            "/pending",
+            "/events",
+            "/events?",
+            "/events?since=3",
+        ] {
+            for length in ["0", "1", "1048577", "99999999999999999999999"] {
+                let head = format!("GET {path} HTTP/1.1\r\nContent-Length: {length}\r\n\r\n");
+                // The body never arrives, so a handler that waited for it would answer 408.
+                assert_eq!(answer(Stalled(head.as_bytes())), (200, served.into()));
+            }
+        }
+        for field in [
+            "Content-Length: 1\r\nContent-Length: 1",
+            "Content-Length: +1",
+            "Content-Length:",
+        ] {
+            let head = format!("GET /healthz HTTP/1.1\r\n{field}\r\n\r\n");
+            assert_eq!(answer(Stalled(head.as_bytes())).0, 400, "{field}");
+        }
+
+        // On a socket: one reply, then the end of the stream, whether or not body bytes came. The
+        // bytes here spell a second request, which must get no answer.
+        for body in ["", "GET /healthz HTTP/1.1\r\n\r\n"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let head = "GET /healthz HTTP/1.1\r\nContent-Length: 2097152\r\n\r\n";
+            client
+                .write_all((head.to_owned() + body).as_bytes())
+                .unwrap();
+            let started = Instant::now();
+            serve_plain(listener.accept().unwrap().0, &Stub).unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            assert!(started.elapsed() < NET_TIMEOUT);
+            assert_eq!(reply.matches("HTTP/1.1 200 OK").count(), 1);
+            assert!(reply.contains("Connection: close\r\n") && reply.ends_with(served));
+        }
     }
 
     #[test]
@@ -494,6 +547,22 @@ mod tests {
         assert!(matches!(
             read(b"GET /channel HTTP/1.1\r\n", Caller::Coordinator),
             Err(None)
+        ));
+        // With a query the path is unknown to every caller.
+        for caller in [Caller::Unbound, Caller::Coordinator] {
+            assert!(matches!(
+                read(b"POST /sign?x=1 HTTP/1.1\r\n", caller),
+                Err(Some(Reply { status: 404, .. }))
+            ));
+        }
+        let announced = b"GET /pending HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n";
+        assert!(matches!(
+            read(announced, Caller::Coordinator),
+            Ok((Route::Pending, 0))
+        ));
+        assert!(matches!(
+            read(announced, Caller::Unbound),
+            Err(Some(Reply { status: 401, .. }))
         ));
         let write = b"POST /sign HTTP/1.1\r\nAuthorization: Bearer credential\r\n\r\n";
         assert!(matches!(read(write, Caller::Coordinator), Err(None)));

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use curve25519_dalek::edwards::CompressedEdwardsY;
 use der::{asn1::AnyRef, Decode, Reader, SliceReader, Tagged};
 use policy_crypto::rev5::{random, tagged_hash, verify_compact, Key};
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
@@ -84,6 +85,9 @@ fn parse(der: &[u8]) -> Option<X509Certificate<'_>> {
         return None;
     };
     canonical_extension_defaults(tbs.data).ok()?;
+    if !real_validity(tbs.data).ok()? {
+        return None;
+    }
     if outer.class() != Class::Universal
         || tbs.class() != Class::Universal
         || outer.tag() != Tag::Sequence
@@ -128,6 +132,71 @@ fn canonical_extension_defaults(tbs: &[u8]) -> der::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether both validity fields name a real time in their one admitted form (`WIR-39` step 1). The
+/// certificate parser alone also takes offsets, fractions and a year 0.
+fn real_validity(tbs: &[u8]) -> der::Result<bool> {
+    let mut fields = SliceReader::new(tbs)?;
+    let version = der::Tag::ContextSpecific {
+        constructed: true,
+        number: der::TagNumber::N0,
+    };
+    // The serial number, the signature algorithm and the issuer come first, after any version.
+    let before = if fields.peek_tag()? == version { 4 } else { 3 };
+    for _ in 0..before {
+        fields.tlv_bytes()?;
+    }
+    fields.sequence(|validity| {
+        let mut real = true;
+        for _ in 0..2 {
+            let time = AnyRef::decode(validity)?;
+            real &= real_time(time.tag(), time.value());
+        }
+        Ok(real)
+    })
+}
+
+fn real_time(tag: der::Tag, value: &[u8]) -> bool {
+    let width = match tag {
+        der::Tag::UtcTime => 2,
+        der::Tag::GeneralizedTime => 4,
+        _ => return false,
+    };
+    let Some(digits) = value.strip_suffix(b"Z") else {
+        return false;
+    };
+    if digits.len() != width + 10 || !digits.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let number = |digits: &[u8]| {
+        digits
+            .iter()
+            .fold(0, |sum, digit| sum * 10 + u32::from(digit - b'0'))
+    };
+    let (year, rest) = digits.split_at(width);
+    let year = match number(year) {
+        year if width == 4 => year,
+        year if year < 50 => 2000 + year,
+        year => 1900 + year,
+    };
+    let part = |index: usize| number(&rest[2 * index..2 * index + 2]);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match part(0) {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + u32::from(leap),
+        _ => return false,
+    };
+    year > 0 && (1..=days).contains(&part(1)) && part(2) < 24 && part(3) < 60 && part(4) < 60
+}
+
+/// Whether 32 bytes are an Ed25519 public key: the canonical encoding of a curve point. A point of
+/// small order is no key either, since anyone can sign for it.
+pub fn is_public_key(bytes: &[u8; 32]) -> bool {
+    CompressedEdwardsY(*bytes)
+        .decompress()
+        .is_some_and(|point| !point.is_small_order() && point.compress().0 == *bytes)
 }
 
 fn ed25519(cert: &X509Certificate<'_>) -> Option<[u8; 32]> {
@@ -355,11 +424,12 @@ impl ClientCertVerifier for OptionalClient {
     fn verify_client_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
+        rest: &[CertificateDer<'_>],
         _: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
         // The handshake proves possession; the request layer classifies the certificate.
-        parse(end_entity)
+        only(end_entity, rest)
+            .and_then(parse)
             .and_then(|cert| ed25519(&cert))
             .map(|_| ClientCertVerified::assertion())
             .ok_or_else(bad_encoding)
@@ -378,12 +448,14 @@ impl ServerCertVerifier for PinnedPeer {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
+        rest: &[CertificateDer<'_>],
         _: &ServerName<'_>,
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        let (public, proof) = binding(end_entity).ok_or_else(bad_encoding)?;
+        let (public, proof) = only(end_entity, rest)
+            .and_then(binding)
+            .ok_or_else(bad_encoding)?;
         if verify_compact(
             &self.channel,
             &digest(CHANNEL, &self.manifest, &public),
@@ -406,12 +478,13 @@ impl ServerCertVerifier for PinnedOperator {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
+        rest: &[CertificateDer<'_>],
         _: &ServerName<'_>,
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        let public = parse(end_entity)
+        let public = only(end_entity, rest)
+            .and_then(parse)
             .and_then(|cert| ed25519(&cert))
             .ok_or_else(bad_encoding)?;
         if public == self.0 {
@@ -422,6 +495,12 @@ impl ServerCertVerifier for PinnedOperator {
     }
 
     handshake_signatures!();
+}
+
+/// The leaf of a certificate list that holds nothing else (`WIR-38`). The TLS library itself refuses
+/// bytes after the leaf that do not decode as an entry.
+fn only<'a>(leaf: &'a CertificateDer<'_>, rest: &[CertificateDer<'_>]) -> Option<&'a [u8]> {
+    rest.is_empty().then_some(leaf.as_ref())
 }
 
 fn bad_encoding() -> Error {
@@ -547,5 +626,208 @@ mod tests {
         }
         assert_eq!(classify(&der[..323]), Caller::Unbound);
         assert_eq!(classify(&[der.as_slice(), &[0]].concat()), Caller::Unbound);
+    }
+
+    #[test]
+    fn published_certificates_get_their_published_class() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../testdata/tls_binding.json")).unwrap();
+        fn bytes<const N: usize>(value: &serde_json::Value) -> [u8; N] {
+            hex::decode(value.as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        }
+        let manifest = bytes(&vectors["manifest_hash"]);
+        let members: Vec<_> = vectors["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(bytes)
+            .collect();
+        let coordinator = bytes(&vectors["coordinator"]);
+        let cases = vectors["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 17);
+        for case in cases {
+            let der = hex::decode(case["certificate"].as_str().unwrap()).unwrap();
+            let leaf = CertificateDer::from(der.as_slice());
+            let class = match OptionalClient.verify_client_cert(&leaf, &[], UnixTime::now()) {
+                Err(_) => "refused".to_owned(),
+                Ok(_) => match super::classify(&der, &manifest, &members, &coordinator) {
+                    Caller::Member(id) => format!("member-{id}"),
+                    Caller::Coordinator => "coordinator".into(),
+                    Caller::Unbound => "unbound".into(),
+                },
+            };
+            assert_eq!(class, case["class"], "{}", case["name"]);
+            // A dialler takes the certificate only when it is bound to the member it dialled.
+            for (id, channel) in members.iter().enumerate() {
+                let peer = PinnedPeer {
+                    manifest,
+                    channel: *channel,
+                };
+                let name = ServerName::try_from("127.0.0.1").unwrap();
+                let accepted = peer
+                    .verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
+                    .is_ok();
+                assert_eq!(accepted, class == format!("member-{id}"));
+            }
+        }
+    }
+
+    #[test]
+    fn validity_fields_name_real_times_in_one_form() {
+        use der::Tag::{GeneralizedTime, UtcTime};
+        for (tag, text, real) in [
+            (UtcTime, "700101000000Z", true),
+            (UtcTime, "491231235959Z", true),
+            (UtcTime, "000229000000Z", true),
+            (UtcTime, "960229000000Z", true),
+            (UtcTime, "970229000000Z", false),
+            (UtcTime, "700431000000Z", false),
+            (UtcTime, "700100000000Z", false),
+            (UtcTime, "700001000000Z", false),
+            (UtcTime, "701301000000Z", false),
+            (UtcTime, "700101240000Z", false),
+            (UtcTime, "700101006000Z", false),
+            (UtcTime, "700101000060Z", false),
+            (UtcTime, "7001010000Z", false),
+            (UtcTime, "700101000000", false),
+            (UtcTime, "700101000000+0000", false),
+            (UtcTime, "19700101000000Z", false),
+            (UtcTime, "70010100000 Z", false),
+            (GeneralizedTime, "00010101000000Z", true),
+            (GeneralizedTime, "19700101000000Z", true),
+            (GeneralizedTime, "20491231235959Z", true),
+            (GeneralizedTime, "20000229000000Z", true),
+            (GeneralizedTime, "99991231235959Z", true),
+            (GeneralizedTime, "00000101000000Z", false),
+            (GeneralizedTime, "19000229000000Z", false),
+            (GeneralizedTime, "19700101000000.5Z", false),
+            (GeneralizedTime, "19700101000000+0000", false),
+            (GeneralizedTime, "700101000000Z", false),
+            (der::Tag::Utf8String, "19700101000000Z", false),
+        ] {
+            assert_eq!(real_time(tag, text.as_bytes()), real, "{tag} {text}");
+        }
+
+        // The whole certificate, with the generalized field replaced by a text of its own length.
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let der = certificate(&key, &[0; 64]);
+        let at = der.windows(8).position(|part| part == b"99991231").unwrap();
+        for (year, real) in [("0001", true), ("2049", true), ("0000", false)] {
+            let mut changed = der.clone();
+            changed[at..at + 4].copy_from_slice(year.as_bytes());
+            assert_eq!(parse(&changed).is_some(), real, "{year}");
+        }
+    }
+
+    #[test]
+    fn a_public_key_is_a_canonical_point_of_large_order() {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        assert!(is_public_key(&public));
+        let sealed: [u8; 32] =
+            hex::decode("86c329d533c54843354039bb4806ed65d9ba29b4378b2601758e34ea61c634f9")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        assert!(is_public_key(&sealed));
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        // The y coordinate 2 is on no point of the curve.
+        let mut absent = [0; 32];
+        absent[0] = 2;
+        // 2^255 - 19 + 3 is a second spelling of the y coordinate 3.
+        let mut spelled = [0xff; 32];
+        spelled[0] = 0xf0;
+        spelled[31] = 0x7f;
+        for bytes in [[0; 32], identity, absent, spelled, [0xff; 32]] {
+            assert!(!is_public_key(&bytes), "{bytes:x?}");
+        }
+    }
+
+    /// Run one handshake in memory. Each side presents the list of certificates it is given.
+    fn handshake(client: &[Vec<u8>], server: &[Vec<u8>], pinned: Arc<ClientConfig>) -> bool {
+        #[derive(Debug)]
+        struct Presents(Option<Arc<CertifiedKey>>);
+        impl rustls::client::ResolvesClientCert for Presents {
+            fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+                self.0.clone()
+            }
+            fn has_certs(&self) -> bool {
+                self.0.is_some()
+            }
+        }
+        impl rustls::server::ResolvesServerCert for Presents {
+            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+                self.0.clone()
+            }
+        }
+        let presents = |list: &[Vec<u8>]| {
+            let mut pkcs8 =
+                b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec();
+            pkcs8.extend([7; 32]);
+            let key = PrivatePkcs8KeyDer::from(pkcs8.as_slice());
+            let key = provider::sign::any_eddsa_type(&key).unwrap();
+            let list: Vec<_> = list.iter().map(|der| der.clone().into()).collect();
+            let some = !list.is_empty();
+            Arc::new(Presents(
+                some.then(|| Arc::new(CertifiedKey::new(list, key))),
+            ))
+        };
+        let sealed = Key::generate().unwrap();
+        let transport = Transport::new([5; 32], &sealed, &[], None).unwrap();
+        let mut listener = (*transport.server).clone();
+        listener.cert_resolver = presents(server);
+        let mut dialler = (*pinned).clone();
+        dialler.client_auth_cert_resolver = presents(client);
+
+        let name = ServerName::try_from("127.0.0.1").unwrap();
+        let mut dialler = rustls::ClientConnection::new(Arc::new(dialler), name).unwrap();
+        let mut listener = rustls::ServerConnection::new(Arc::new(listener)).unwrap();
+        while dialler.is_handshaking() || listener.is_handshaking() {
+            let mut wire = Vec::new();
+            dialler.write_tls(&mut wire).unwrap();
+            listener.read_tls(&mut wire.as_slice()).unwrap();
+            if listener.process_new_packets().is_err() {
+                return false;
+            }
+            let mut wire = Vec::new();
+            listener.write_tls(&mut wire).unwrap();
+            dialler.read_tls(&mut wire.as_slice()).unwrap();
+            if dialler.process_new_packets().is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn a_certificate_list_holds_the_leaf_alone_in_both_directions() {
+        let manifest = [5; 32];
+        let tls_key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let public = tls_key.public_key().as_ref().try_into().unwrap();
+        let member = Key::generate().unwrap();
+        let proof = member
+            .sign_compact(&digest(CHANNEL, &manifest, public))
+            .unwrap();
+        let leaf = certificate(&tls_key, &proof);
+        // One pin on the member's sealed key, and one on the operator's TLS key.
+        let transport =
+            Transport::new(manifest, &member, &[member.public_key()], Some(*public)).unwrap();
+        for pinned in [
+            transport.peers[0].clone(),
+            transport.operator.clone().unwrap(),
+        ] {
+            let alone = [leaf.clone()];
+            assert!(handshake(&alone, &alone, pinned.clone()));
+            assert!(handshake(&[], &alone, pinned.clone()));
+            for second in [leaf.clone(), b"junk".to_vec(), leaf[..100].to_vec()] {
+                let list = [leaf.clone(), second];
+                assert!(!handshake(&list, &alone, pinned.clone()));
+                assert!(!handshake(&alone, &list, pinned.clone()));
+            }
+        }
     }
 }

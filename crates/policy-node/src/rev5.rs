@@ -3,7 +3,7 @@ mod runtime;
 pub(crate) mod transport;
 
 use policy_crypto::rev5::{Key, Pins};
-use policy_fed::rev5::{read_public_file, GuardianConfig, MAX_BODY};
+use policy_fed::rev5::{read_public_file, GuardianConfig, CONFIG_LIMIT, MAX_BODY};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::net::Shutdown;
@@ -57,6 +57,9 @@ impl Held {
     }
 
     fn endorse(&self, template: &str, pilot: bool) -> Result<String> {
+        if template.len() > CONFIG_LIMIT {
+            return Err(fail(10, "the endorsement template exceeds its size limit"));
+        }
         let cfg = GuardianConfig::parse(template).map_err(|err| (10, err))?;
         if !cfg.is_public_template() {
             return Err(fail(144, "the endorsement template holds a credential: it must be the public unsigned template"));
@@ -106,7 +109,7 @@ fn client(folder: &Path, path: &Path, start: bool, pilot: bool) -> Result<String
         );
     } else {
         request.extend_from_slice(
-            read_public_file(path)
+            read_public_file(path, CONFIG_LIMIT)
                 .map_err(|err| fail(141, err))?
                 .as_bytes(),
         );

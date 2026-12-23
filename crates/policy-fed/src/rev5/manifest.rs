@@ -1,4 +1,7 @@
-use super::{frame, MAX_BODY, REVISION};
+use super::artifact::{
+    artifact_json, read_artifact, read_public_file, trimmed, MANIFEST_LIMIT, MAX_INTEGER,
+};
+use super::{frame, tls, REVISION};
 use crate::object_only;
 use policy_btc::rev5::{destination, hex_bytes, pubkey, Destination, Vault};
 use policy_crypto::rev5::{tagged_hash, verify};
@@ -88,10 +91,8 @@ fn endpoints(output: &mut Vec<u8>, endpoints: &[String]) {
 }
 
 pub fn endpoint(text: &str) -> Option<(bool, u16)> {
-    if let Ok(socket) = text.parse::<SocketAddr>() {
-        if socket.port() == 0 || text.contains('%') || socket.to_string() != text {
-            return None;
-        }
+    if text.parse::<SocketAddr>().is_ok() {
+        let socket = socket_address(text)?;
         if socket.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) {
             return Some((true, socket.port()));
         }
@@ -129,14 +130,17 @@ pub fn endpoint(text: &str) -> Option<(bool, u16)> {
     Some((false, port_number))
 }
 
+/// An IP literal and a nonzero port, in the one text `WIR-14` admits.
+pub fn socket_address(text: &str) -> Option<SocketAddr> {
+    text.parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| addr.port() != 0 && !text.contains('%') && addr.to_string() == text)
+}
+
 pub fn routable_listen_addr(text: &str, port: u16) -> Option<SocketAddr> {
-    let addr: SocketAddr = text.parse().ok()?;
-    (port != 0
-        && addr.port() == port
-        && !text.contains('%')
-        && addr.to_string() == text
-        && (addr.ip().is_unspecified() || endpoint(text) == Some((false, port))))
-    .then_some(addr)
+    let addr = socket_address(text)?;
+    (addr.port() == port && (addr.ip().is_unspecified() || endpoint(text) == Some((false, port))))
+        .then_some(addr)
 }
 
 pub fn quote(value: &str) -> String {
@@ -214,6 +218,21 @@ impl Manifest {
     }
 
     pub fn validate(&self, endorsed: bool) -> Result<CheckedManifest, String> {
+        // The narrower fields cannot reach the bound. A guardian's TOML has no other check on it.
+        if [
+            self.max_msg_bytes as u64,
+            self.hot_max_per_tx,
+            self.hot_max_per_window,
+            self.hot_window_secs,
+            self.escape_feerate_floor,
+            self.refresh_min_interval_secs,
+            self.refresh_max_feerate,
+        ]
+        .iter()
+        .any(|number| *number > MAX_INTEGER)
+        {
+            return Err("sealed integer is above 2^53 - 1".into());
+        }
         let vault = Vault::parse(&self.vault_descriptor)?;
         let wallet = sha256(self.vault_descriptor.as_bytes());
         if self.protocol_version != REVISION
@@ -408,50 +427,17 @@ pub fn canonical_der(text: &str) -> Result<Vec<u8>, String> {
     hex::decode(text).map_err(|_| "invalid signature encoding".into())
 }
 
-pub fn read_public_file(path: &Path) -> Result<String, String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let regular = |metadata: std::io::Result<std::fs::Metadata>| match metadata {
-        Ok(metadata) if metadata.is_file() => Ok(()),
-        Ok(_) => Err("artifact must be a regular file".to_owned()),
-        Err(err) => Err(err.to_string()),
-    };
-    // Opening a FIFO waits for a writer and opening a device can act on it, so look first. The
-    // flags and the second look cover a path that is replaced in between.
-    regular(path.symlink_metadata())?;
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.bits() as i32)
-        .open(path)
-        .map_err(|err| err.to_string())?;
-    regular(file.metadata())?;
-    let mut text = String::new();
-    file.take((MAX_BODY + 1) as u64)
-        .read_to_string(&mut text)
-        .map_err(|err| err.to_string())?;
-    if text.len() > MAX_BODY {
-        return Err("artifact exceeds size limit".into());
-    }
-    Ok(text)
-}
-
-/// The text of an authority file, without the ASCII whitespace around it.
-pub fn trimmed(text: &str) -> &str {
-    text.trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
-}
-
 pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
-    let manifest: Manifest =
-        serde_json::from_str(trimmed(&read_public_file(path)?)).map_err(|err| err.to_string())?;
+    let manifest: Manifest = artifact_json(trimmed(&read_public_file(path, MANIFEST_LIMIT)?))?;
     manifest.validate(true)?;
     Ok(manifest)
 }
 
 pub fn read_ceremony(directory: &Path) -> Result<Manifest, String> {
-    let manifest = read_manifest(&directory.join("manifest.json"))?;
+    let manifest = read_manifest(&directory.join("manifest.json"))
+        .map_err(|err| format!("manifest.json: {err}"))?;
     for (name, value) in manifest.artifacts().into_iter().skip(1) {
-        let sibling = read_public_file(&directory.join(&name))?;
+        let sibling = read_artifact(directory, &name)?;
         if trimmed(&sibling) != trimmed(&value) {
             return Err(format!("{name} does not match the sealed manifest"));
         }
@@ -484,14 +470,10 @@ pub struct GuardianConfig {
     pub escape_feerate_floor: u64,
     pub hold_secs: u64,
     pub max_commitment_age_secs: u64,
-    #[serde(default = "default_slack")]
-    pub combine_slack_secs: u64,
-    #[serde(default)]
-    pub duress_delay_secs: u64,
-    #[serde(default = "default_horizon")]
-    pub epsilon_secs: u64,
-    #[serde(default = "default_horizon")]
-    pub delivery_horizon_secs: u64,
+    pub combine_slack_secs: Option<u64>,
+    pub duress_delay_secs: Option<u64>,
+    pub epsilon_secs: Option<u64>,
+    pub delivery_horizon_secs: Option<u64>,
     pub listen_port: u16,
     pub listen_addr: Option<String>,
     #[serde(default)]
@@ -500,13 +482,6 @@ pub struct GuardianConfig {
     pub read_auth: Option<ReadAuth>,
     pub escape_operator: Option<EscapeOperator>,
     pub channel: ChannelConfig,
-}
-
-fn default_slack() -> u64 {
-    180
-}
-fn default_horizon() -> u64 {
-    60
 }
 
 #[derive(Deserialize)]
@@ -552,7 +527,7 @@ pub struct EscapeOperator {
     pub tls_pubkey_hex: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(remote = "Self", default, deny_unknown_fields)]
 pub struct PinBudget {
     pub max_attempts: usize,
@@ -610,29 +585,57 @@ pub struct OperatorLink {
 }
 
 impl GuardianConfig {
-    /// Check the `[escape_operator]` table before the node starts. Templates hold a placeholder
-    /// instead of the credential, so `parse` leaves this to the guardian.
-    pub fn operator_link(&self) -> Result<Option<OperatorLink>, &'static str> {
-        let Some(table) = &self.escape_operator else {
-            return Ok(None);
-        };
+    pub fn combine_slack(&self) -> u64 {
+        self.combine_slack_secs.unwrap_or(180)
+    }
+
+    pub fn duress_delay(&self) -> u64 {
+        self.duress_delay_secs.unwrap_or(0)
+    }
+
+    pub fn epsilon(&self) -> u64 {
+        self.epsilon_secs.unwrap_or(60)
+    }
+
+    pub fn delivery_horizon(&self) -> u64 {
+        self.delivery_horizon_secs.unwrap_or(60)
+    }
+
+    /// Check the public part of an `[escape_operator]` table and return its pinned TLS key. The
+    /// ceremony checks this much of a template, whose credential is still a placeholder.
+    pub(super) fn operator_key(
+        &self,
+        table: &EscapeOperator,
+    ) -> Result<Option<[u8; 32]>, &'static str> {
         let (loopback, _) =
             endpoint(&table.endpoint).ok_or("escape_operator endpoint is not a pinned form")?;
-        let credential = hex_bytes(&table.credential_hex)
-            .map(Zeroizing::new)
-            .map_err(|_| "escape_operator credential_hex must be 64 lowercase hex characters")?;
-        let tls_key = table
+        let key = table
             .tls_pubkey_hex
             .as_deref()
             .map(hex_bytes)
             .transpose()
             .map_err(|_| "escape_operator tls_pubkey_hex must be 64 lowercase hex characters")?;
-        if tls_key.is_some() == loopback {
+        if key.is_some() == loopback {
             return Err("escape_operator needs tls_pubkey_hex exactly on a routable endpoint");
         }
-        if self.delivery_horizon_secs >= self.combine_slack_secs {
+        if key.is_some_and(|key| !tls::is_public_key(&key)) {
+            return Err("escape_operator tls_pubkey_hex is not an Ed25519 public key");
+        }
+        if self.delivery_horizon() >= self.combine_slack() {
             return Err("escape_operator needs delivery_horizon_secs below combine_slack_secs");
         }
+        Ok(key)
+    }
+
+    /// Check the whole `[escape_operator]` table before the node starts.
+    pub fn operator_link(&self) -> Result<Option<OperatorLink>, &'static str> {
+        let Some(table) = &self.escape_operator else {
+            return Ok(None);
+        };
+        let tls_key = self.operator_key(table)?;
+        let credential = hex_bytes(&table.credential_hex)
+            .map(Zeroizing::new)
+            .map_err(|_| "escape_operator credential_hex must be 64 lowercase hex characters")?;
         if self.read_auth.as_ref().is_some_and(|auth| {
             bool::from(
                 auth.bearer_hex
@@ -650,34 +653,56 @@ impl GuardianConfig {
         }))
     }
 
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let cfg: Self = toml::from_str(text).map_err(|_| "invalid guardian TOML")?;
-        if !cfg.pin_attempt_budget.valid()
-            || !cfg.allowlist.contains(&cfg.escape_descriptor)
-            || cfg.hold_secs >= cfg.max_commitment_age_secs
-            || cfg.max_commitment_age_secs > cfg.hot_window_secs
-            || cfg.combine_slack_secs < 20
-            || cfg.epsilon_secs > cfg.max_commitment_age_secs
-            || cfg.duress_delay_secs > cfg.max_commitment_age_secs
-            || cfg.delivery_horizon_secs == 0
-            || cfg.delivery_horizon_secs >= cfg.max_commitment_age_secs
-            || cfg.hold_secs.saturating_add(cfg.combine_slack_secs) > cfg.max_commitment_age_secs
-        {
-            return Err("invalid guardian timing, PIN budget or allowlist".into());
-        }
-        Ok(cfg)
+    /// The chain backend's address, which must be written in its one form.
+    pub fn backend(&self) -> Result<SocketAddr, &'static str> {
+        socket_address(&self.chain_backend.rpc_addr)
+            .ok_or("chain backend address must be a canonical IP literal and port")
     }
 
-    pub fn is_public_template(&self) -> bool {
-        self.chain_backend.auth == RPC_PLACEHOLDER
-            && self
-                .read_auth
-                .as_ref()
-                .is_none_or(|entry| entry.bearer_hex == READ_PLACEHOLDER)
-            && self
-                .escape_operator
-                .as_ref()
-                .is_none_or(|entry| entry.credential_hex == OPERATOR_PLACEHOLDER)
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let cfg: Self = toml::from_str(text).map_err(|_| "invalid guardian TOML")?;
+        let age = cfg.max_commitment_age_secs;
+        let slack = cfg.combine_slack();
+        for (holds, rule) in [
+            (
+                cfg.pin_attempt_budget.valid(),
+                "pin_attempt_budget is out of range",
+            ),
+            (
+                cfg.allowlist.contains(&cfg.escape_descriptor),
+                "allowlist lacks the escape descriptor",
+            ),
+            (
+                cfg.hold_secs < age,
+                "hold_secs must be below max_commitment_age_secs",
+            ),
+            (
+                age <= cfg.hot_window_secs,
+                "max_commitment_age_secs must not exceed hot_window_secs",
+            ),
+            (slack >= 20, "combine_slack_secs must be at least 20"),
+            (
+                cfg.hold_secs.saturating_add(slack) <= age,
+                "hold_secs and combine_slack_secs together must not exceed max_commitment_age_secs",
+            ),
+            (
+                cfg.epsilon() <= age,
+                "epsilon_secs must not exceed max_commitment_age_secs",
+            ),
+            (
+                cfg.duress_delay() <= age,
+                "duress_delay_secs must not exceed max_commitment_age_secs",
+            ),
+            (
+                (1..age).contains(&cfg.delivery_horizon()),
+                "delivery_horizon_secs must be at least 1 and below max_commitment_age_secs",
+            ),
+        ] {
+            if !holds {
+                return Err(rule.into());
+            }
+        }
+        Ok(cfg)
     }
 
     pub fn manifest(&self) -> Result<Manifest, String> {
@@ -731,6 +756,34 @@ impl GuardianConfig {
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
+
+    #[test]
+    fn a_socket_address_has_one_text() {
+        for text in [
+            "0.0.0.0:1",
+            "127.0.0.1:65535",
+            "[::1]:18443",
+            "[2001:db8::1]:8332",
+        ] {
+            assert_eq!(socket_address(text).unwrap().to_string(), text);
+        }
+        for text in [
+            "",
+            "localhost:1",
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:01",
+            "127.0.0.1:65536",
+            "127.0.0.1:1 ",
+            "[::1]:0",
+            "[0::1]:1",
+            "[2001:DB8::1]:1",
+            "[fe80::1%2]:1",
+            "[::ffff:7f00:1]:1",
+        ] {
+            assert_eq!(socket_address(text), None, "{text:?}");
+        }
+    }
 
     #[test]
     fn f74_endpoint_forms_are_canonical() {
