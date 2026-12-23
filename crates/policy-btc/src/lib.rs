@@ -52,7 +52,19 @@ pub struct BlockchainInfo {
     pub blocks: u64,
     pub bestblockhash: String,
     /// The BIP-325 block challenge. Bitcoin Core reports it on signet only.
+    #[serde(
+        default,
+        deserialize_with = "read_signet_challenge",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub signet_challenge: Option<String>,
+}
+
+// A missing field is allowed on other chains. A present field must be a string.
+fn read_signet_challenge<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 /// The BIP-325 challenge of the public default signet. A custom signet has another one and
@@ -570,6 +582,10 @@ mod tests {
         assert!(info("regtest", None).follows("regtest"));
         assert!(info("main", None).follows("bitcoin"));
         assert!(!info("main", None).follows("regtest"));
+        let malformed = json!({
+            "chain": "regtest", "blocks": 1, "bestblockhash": "00", "signet_challenge": null,
+        });
+        assert!(serde_json::from_value::<BlockchainInfo>(malformed).is_err());
     }
 
     #[test]

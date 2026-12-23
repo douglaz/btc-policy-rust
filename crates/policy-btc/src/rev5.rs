@@ -812,7 +812,8 @@ mod tests {
     #[test]
     fn a_scan_and_a_block_outgrow_the_bounds_of_other_calls() {
         use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        use std::net::{Ipv4Addr, TcpListener};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap().to_string();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
