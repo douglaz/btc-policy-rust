@@ -76,7 +76,7 @@ pub struct Command {
     pub vault_amount: u64,
     #[serde(default)]
     pub refresh: bool,
-    /// Exact role, PSBT bytes and commitment context, which name an earlier acceptance.
+    /// Local identifier for an exact match of the PSBT bytes and commitment context.
     #[serde(default)]
     pub key: String,
     #[serde(default)]
@@ -345,5 +345,39 @@ mod tests {
         engine.step(&staged, true).unwrap();
         engine.step(&from_peer(&staged), true).unwrap();
         assert!(engine.step(&tick(1200), true).unwrap().locked_down);
+    }
+
+    #[test]
+    fn a_staged_refusal_can_select_an_already_open_escape_by_its_id() {
+        let engine = engine();
+        let receipt = |command: &Command| Command {
+            kind: "receipt".into(),
+            peer: Some(1),
+            ..command.clone()
+        };
+        let open = spend("original");
+        assert_eq!(engine.step(&open, true).unwrap().code, "accepted");
+        engine.step(&receipt(&open), true).unwrap();
+
+        let refused = Command {
+            escape: open.escape.clone(),
+            escape_coins: open.escape_coins,
+            pin: 2,
+            ..spend("alternate")
+        };
+        assert_eq!(engine.step(&refused, true).unwrap().code, "identity");
+        engine.step(&receipt(&refused), true).unwrap();
+        let release = Command {
+            kind: "release".into(),
+            id: refused.escape,
+            now: 1015,
+            present: true,
+            escape_amount: 95,
+            vault_amount: 100,
+            fee: 100,
+            size: 100,
+            ..Command::default()
+        };
+        assert_eq!(engine.step(&release, false).unwrap().code, "release");
     }
 }

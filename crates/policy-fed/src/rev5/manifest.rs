@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub const ARTIFACT_NAMES: [&str; 5] = [
@@ -632,11 +633,13 @@ impl GuardianConfig {
         if self.delivery_horizon_secs >= self.combine_slack_secs {
             return Err("escape_operator needs delivery_horizon_secs below combine_slack_secs");
         }
-        if self
-            .read_auth
-            .as_ref()
-            .is_some_and(|auth| auth.bearer_hex == table.credential_hex)
-        {
+        if self.read_auth.as_ref().is_some_and(|auth| {
+            bool::from(
+                auth.bearer_hex
+                    .as_bytes()
+                    .ct_eq(table.credential_hex.as_bytes()),
+            )
+        }) {
             return Err("read credential repeats the escape operator credential");
         }
         Ok(Some(OperatorLink {

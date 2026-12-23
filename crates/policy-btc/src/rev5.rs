@@ -417,6 +417,14 @@ impl Spend {
     }
 
     pub fn upper_vsize(&self, vault: &VaultScript) -> u64 {
+        self.witness_vsize(vault, 73)
+    }
+
+    pub fn lower_vsize(&self, vault: &VaultScript) -> u64 {
+        self.witness_vsize(vault, 9)
+    }
+
+    fn witness_vsize(&self, vault: &VaultScript, guardian_sig_size: usize) -> u64 {
         fn prefixed(size: usize) -> usize {
             size + if size < 253 {
                 1
@@ -428,7 +436,7 @@ impl Spend {
         }
         let fixed = prefixed(usize::from(vault.threshold) + 4) - (usize::from(vault.threshold) + 4)
             + 1
-            + usize::from(vault.threshold) * prefixed(73)
+            + usize::from(vault.threshold) * prefixed(guardian_sig_size)
             + 2
             + prefixed(vault.witness_script.len());
         let witness: usize = self
@@ -471,9 +479,25 @@ impl Spend {
     }
 
     /// Release needs every input confirmed, unspent and equal to its signed claim.
-    pub fn verify_prevouts(&self, rpc: &BitcoinRpcClient) -> Result<(), String> {
+    pub fn verify_prevouts(
+        &self,
+        rpc: &BitcoinRpcClient,
+        include_mempool: bool,
+    ) -> Result<(), String> {
         for (input, expected) in self.tx.inputs.iter().zip(&self.prevouts) {
-            if confirmed_output(rpc, input)?.as_ref() != Some(expected) {
+            let value = rpc
+                .call(
+                    "gettxout",
+                    json!([display_prev(input), input.prev_vout, include_mempool]),
+                )
+                .map_err(|err| err.to_string())?;
+            let confirmations = value["confirmations"].as_u64().unwrap_or(0);
+            let maturity = if value["coinbase"].as_bool() == Some(true) {
+                100
+            } else {
+                1
+            };
+            if confirmations < maturity || &backend_output(&value)? != expected {
                 return Err("vault input is unconfirmed, unknown or mismatched".into());
             }
         }
@@ -522,18 +546,34 @@ pub enum Acceptance {
     Refused,
 }
 
+/// The backend's standalone fee requirement, rounded up to sat/vB.
+pub fn standalone_rate(rpc: &BitcoinRpcClient) -> Result<u64, String> {
+    let info = rpc
+        .call("getmempoolinfo", json!([]))
+        .map_err(|err| err.to_string())?;
+    let floor = |field| sats(&info[field]).ok_or("backend did not report a fee floor");
+    Ok(floor("mempoolminfee")?
+        .max(floor("minrelaytxfee")?)
+        .div_ceil(1000))
+}
+
 /// What the backend's mempool would do with a finalized transaction.
-pub fn acceptance(rpc: &BitcoinRpcClient, raw: &str) -> Result<Acceptance, String> {
+pub fn acceptance(rpc: &BitcoinRpcClient, txid: &str, raw: &str) -> Result<Acceptance, String> {
     let verdict = rpc
         .call("testmempoolaccept", json!([[raw]]))
         .map_err(|err| err.to_string())?;
+    let Some([row]) = verdict.as_array().map(Vec::as_slice) else {
+        return Err("backend returned an unexpected acceptance result".into());
+    };
+    if row["txid"].as_str() != Some(txid) {
+        return Err("backend acceptance result names a different transaction".into());
+    }
     Ok(
-        match (
-            verdict[0]["allowed"].as_bool(),
-            verdict[0]["reject-reason"].as_str(),
-        ) {
+        match (row["allowed"].as_bool(), row["reject-reason"].as_str()) {
             (Some(true), _) => Acceptance::Accepted,
-            (_, Some("min relay fee not met" | "mempool min fee not met")) => Acceptance::BelowFee,
+            (Some(false), Some("min relay fee not met" | "mempool min fee not met")) => {
+                Acceptance::BelowFee
+            }
             _ => Acceptance::Refused,
         },
     )

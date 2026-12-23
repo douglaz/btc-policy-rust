@@ -168,7 +168,8 @@ theorem revision5_repeat_is_verbatim (s : State) (input : Command) (first : Acce
 theorem revision5_acceptance_retained (s : State) (input : Command) (duress : Bool) (delay : Nat)
     (keyed : input.key.isEmpty = false) :
     (s.remember input .accepted duress delay).1.retained input = true := by
-  simp [State.remember, State.retained, keyed]
+  cases known : s.acceptances.any (·.key == input.key) <;>
+    simp [State.remember, State.retained, keyed, known]
 
 /-- An export stays strictly after the concealment horizon and inside the Escape window. -/
 theorem revision5_export_window (s : State) (input : Command)

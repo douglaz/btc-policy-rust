@@ -43,6 +43,16 @@ impl Permits {
     pub fn try_take(self: &Arc<Self>) -> Option<Permit> {
         self.take(Instant::now())
     }
+
+    pub fn wait(self: &Arc<Self>) -> Permit {
+        let free = self.free.lock().expect("permit count");
+        let mut free = self
+            .freed
+            .wait_while(free, |free| *free == 0)
+            .expect("permit count");
+        *free -= 1;
+        Permit(Arc::clone(self))
+    }
 }
 
 impl Drop for Permit {
@@ -167,6 +177,10 @@ impl DeadlineSocket {
         self.deadline = Instant::now() + timeout;
     }
 
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+
     pub fn cork(&self, enabled: bool) -> io::Result<()> {
         rustix::net::sockopt::set_tcp_cork(&self.stream, enabled)?;
         Ok(())
@@ -242,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_silent_peer_times_out_at_the_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let wait = Duration::from_millis(100);
         let started = Instant::now();

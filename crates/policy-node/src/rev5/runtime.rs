@@ -4,7 +4,7 @@ use super::{fail, Held, Result as StartResult};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use policy_btc::rev5::{
     acceptance, active_block, display_prev, hex_bytes, refresh_coins, rpc_from_auth, spend_coins,
-    vault_snapshot, Acceptance, Anchor, Item, Role, Rules, Spend,
+    standalone_rate, vault_snapshot, Acceptance, Anchor, Item, Role, Rules, Spend,
 };
 use policy_btc::{tx::BitcoinTx, BitcoinRpcClient};
 use policy_crypto::rev5::{random, tagged_hash, verify, Key};
@@ -28,8 +28,8 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -39,8 +39,6 @@ type Result<T> = std::result::Result<T, String>;
 const RETRY: Duration = Duration::from_millis(300);
 /// How long a peer's copy may wait for its ruling. The peer allows its whole exchange 5 seconds.
 const RECEIPT: Duration = Duration::from_secs(4);
-/// How long a `/sign` request may wait for the PIN work of others.
-const SIGN_WORK: Duration = Duration::from_secs(30);
 
 pub(super) struct Ready {
     listener: TcpListener,
@@ -52,11 +50,19 @@ pub(super) struct Ready {
     local: u16,
     state: State,
     salt: [u8; 32],
+    sign_timeout: Duration,
 }
 
 struct Operator {
     link: OperatorLink,
     tls: Option<Arc<ClientConfig>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct EscapeView {
+    tip: String,
+    mempool_sequence: u64,
+    standalone_rate: u64,
 }
 
 enum Network {
@@ -264,6 +270,14 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         return Err(fail(120, "backend check failed: wrong network"));
     }
     let listener = transport::bind(addr).map_err(|err| fail(121, err))?;
+    let backoff = config
+        .pin_attempt_budget
+        .backoff_schedule
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let sign_timeout = Duration::from_secs(10u64.saturating_add(backoff));
     let limits = Config {
         hot_max_tx: manifest.hot_max_per_tx,
         hot_max_window: manifest.hot_max_per_window,
@@ -321,10 +335,12 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         wal,
         generation,
         locked,
-        poisoned: false,
+        poisoned: Arc::new(AtomicBool::new(false)),
         outbound: BTreeMap::new(),
         peer_health: vec![PeerHealth::default(); manifest.nodes.len()],
         candidates: BTreeMap::new(),
+        acceptance_keys: BTreeMap::new(),
+        next_acceptance_key: 1,
         sends: VecDeque::new(),
         unfinished: BTreeSet::new(),
         serial: 0,
@@ -345,6 +361,7 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         local,
         state,
         salt,
+        sign_timeout,
     })
 }
 
@@ -358,6 +375,13 @@ struct Candidate {
     settled: bool,
     /// No further export before this time, once the escape operator has the parent.
     export_after: u64,
+}
+
+struct AcceptanceKey {
+    id: u64,
+    expires: u64,
+    primary: String,
+    escape: Option<String>,
 }
 
 impl Candidate {
@@ -398,10 +422,12 @@ struct State {
     wal: EncryptedWal,
     generation: File,
     locked: bool,
-    poisoned: bool,
+    poisoned: Arc<AtomicBool>,
     outbound: BTreeMap<u16, TcpStream>,
     peer_health: Vec<PeerHealth>,
     candidates: BTreeMap<String, Candidate>,
+    acceptance_keys: BTreeMap<[u8; 32], Vec<AcceptanceKey>>,
+    next_acceptance_key: u64,
     sends: VecDeque<Send>,
     /// Coordinator nonces being ruled on, or ruled on but not yet on their way to any peer.
     unfinished: BTreeSet<String>,
@@ -427,7 +453,7 @@ impl State {
     }
 
     fn poison(&mut self, command: &Command) {
-        self.poisoned = true;
+        self.poisoned.store(true, Ordering::Release);
         self.sends.clear();
         for socket in std::mem::take(&mut self.outbound).into_values() {
             let _ = socket.shutdown(Shutdown::Both);
@@ -483,6 +509,7 @@ impl State {
 
 struct Runtime {
     sign_permits: Arc<Permits>,
+    sign_timeout: Duration,
     channel_permits: Arc<Permits>,
     pending_permits: Arc<Permits>,
     /// The memory-hard PIN and Carrier work of every surface.
@@ -492,6 +519,7 @@ struct Runtime {
     checked: CheckedManifest,
     network: Network,
     operator: Option<Operator>,
+    poisoned: Arc<AtomicBool>,
     local: u16,
     held: Held,
     state: Mutex<State>,
@@ -508,7 +536,19 @@ fn wall() -> u64 {
         .as_secs()
 }
 
+/// An inclusive Unix-second cutoff also bounds the monotonic socket deadline.
+fn send_deadline(until: u64) -> Option<Instant> {
+    let start = Instant::now();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let remaining = Duration::from_secs(until.checked_add(1)?).checked_sub(now)?;
+    Some(start + remaining.min(NET_TIMEOUT))
+}
+
 impl Runtime {
+    fn poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("guardian policy state")
     }
@@ -553,14 +593,30 @@ impl Runtime {
         self.changed.notify_all();
     }
 
-    fn sign(&self, bytes: &[u8]) -> Result<Reply> {
-        let Ok(req) = Request::parse(bytes) else {
+    fn sign(self: &Arc<Self>, bytes: Zeroizing<Vec<u8>>) -> Result<Reply> {
+        let req = Request::parse(&bytes);
+        drop(bytes);
+        let Ok(req) = req else {
             return Ok(Reply::error(400, "invalid signing request"));
         };
-        let Some(_permit) = self.sign_permits.try_take() else {
+        let Some(permit) = self.sign_permits.try_take() else {
             return Ok(Reply::error(429, "sign capacity exhausted"));
         };
-        self.request(&req, None, false)
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let runtime = Arc::clone(self);
+        thread::Builder::new()
+            .spawn(move || {
+                let _permit = permit;
+                let _ = sender.send(runtime.request(&req, None, false));
+            })
+            .map_err(|err| err.to_string())?;
+        match receiver.recv_timeout(self.sign_timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(Reply::error(408, "sign task timeout")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("sign task failed unexpectedly".into())
+            }
+        }
     }
 
     fn stamp(&self, command: &mut Command) {
@@ -579,7 +635,7 @@ impl Runtime {
     /// Run one admitted request to its reply. A peer's copy is acknowledged only once this node
     /// has ruled on its Carrier and started to relay it, and has counted the peer as a holder.
     fn request(&self, req: &Request, peer: Option<u16>, stale: bool) -> Result<Reply> {
-        let deadline = Instant::now() + if peer.is_some() { RECEIPT } else { SIGN_WORK };
+        let deadline = Instant::now() + RECEIPT;
         let response = |reason| {
             if stale {
                 Reply::rejected("STALE_TIMESTAMP")
@@ -647,7 +703,7 @@ impl Runtime {
         let Some((decision, faults)) = ruled? else {
             return Ok(busy());
         };
-        let mut pause = Duration::from_secs(decision.delay.min(5));
+        let mut pause = Duration::from_secs(decision.delay);
         if peer.is_some() {
             pause = pause.min(deadline.saturating_duration_since(Instant::now()));
         }
@@ -734,7 +790,9 @@ impl Runtime {
                 return Ok(Some(Reply::limited(1)));
             };
             receipt.carrier = hex::encode(self.held.pins.carrier(digest, &self.salt)?);
-            decision = self.state().apply(&receipt, true)?;
+            let mut state = self.state();
+            self.stamp(&mut receipt);
+            decision = state.apply(&receipt, true)?;
         }
         Ok(match decision.code.as_str() {
             "retry" => Some(Reply::limited(30)),
@@ -759,8 +817,12 @@ impl Runtime {
         if !matches!(gate, "oversize" | "horizon") {
             command.subordinated = gate == "subordinated";
             if !command.refresh {
-                let Some(_permit) = self.pin_work.take(deadline) else {
-                    return Ok(None);
+                let _permit = match command.peer {
+                    Some(_) => match self.pin_work.take(deadline) {
+                        Some(permit) => permit,
+                        None => return Ok(None),
+                    },
+                    None => self.pin_work.wait(),
                 };
                 command.carrier = hex::encode(self.held.pins.carrier(digest, &self.salt)?);
                 command.pin = match self.held.pins.classify(req.pin().as_bytes())? {
@@ -772,9 +834,62 @@ impl Runtime {
             package = self.examine(req, command);
             command.malformed = package.is_none();
         }
+        if !command.present
+            || command.early.is_some()
+            || command.late.is_some()
+            || command.escape_violation.is_some()
+        {
+            // Refused Carriers can name the pair, but do not own candidate inputs.
+            command.coins.clear();
+            command.escape_coins.clear();
+        }
         self.stamp(command);
         let mut state = self.state();
+        let new_key = package.as_ref().map(|package| {
+            let mut index = vec![u8::from(command.refresh)];
+            index.extend(req.expiry().to_le_bytes());
+            index.extend(req.policy_version().to_le_bytes());
+            index.extend(package.primary.psbt_hash);
+            if let Some(escape) = &package.escape {
+                index.extend(escape.psbt_hash);
+            }
+            let index = tagged_hash("btc-policy/vault-node/acceptance/v0", &index);
+            let exact = state
+                .acceptance_keys
+                .get(&index)
+                .into_iter()
+                .flatten()
+                .find(|key| {
+                    // Decoding has already required canonical base64, so text equality is exact.
+                    key.expires == req.expiry()
+                        && key.primary == req.primary()
+                        && key.escape.as_deref() == req.escape()
+                });
+            let token = exact.map_or(state.next_acceptance_key, |key| key.id);
+            command.key = token.to_string();
+            (index, token, exact.is_none())
+        });
+        let reserve = new_key.is_some_and(|(_, _, vacant)| vacant);
+        let next_key = state
+            .next_acceptance_key
+            .checked_add(u64::from(reserve))
+            .ok_or("acceptance key space exhausted")?;
         let decision = state.apply(command, true)?;
+        if matches!(decision.code.as_str(), "accepted" | "repeated") {
+            if let Some((index, id, true)) = new_key {
+                state
+                    .acceptance_keys
+                    .entry(index)
+                    .or_default()
+                    .push(AcceptanceKey {
+                        id,
+                        expires: req.expiry(),
+                        primary: req.primary().into(),
+                        escape: req.escape().map(str::to_owned),
+                    });
+                state.next_acceptance_key = next_key;
+            }
+        }
         let faults = package
             .as_ref()
             .and_then(|package| package.faults(&decision.code));
@@ -828,10 +943,6 @@ impl Runtime {
         command.coins = outpoints(primary);
         command.fee = primary.fee;
         command.size = primary.upper_vsize(vault);
-        let mut key = vec![u8::from(command.refresh)];
-        key.extend(req.expiry().to_le_bytes());
-        key.extend(req.policy_version().to_le_bytes());
-        key.extend(primary.psbt_hash);
         if let Some(escape) = &escape {
             command.escape = commitment(escape);
             command.escape_coins = outpoints(escape);
@@ -840,9 +951,7 @@ impl Runtime {
                 .prevouts
                 .iter()
                 .fold(0, |sum, out| sum.saturating_add(out.amount));
-            key.extend(escape.psbt_hash);
         }
-        command.key = hex::encode(tagged_hash("btc-policy/vault-node/acceptance/v0", &key));
         if command.subordinated {
             return Some(package);
         }
@@ -913,6 +1022,9 @@ impl Runtime {
     }
 
     fn channel(&self, body: &[u8], member: Option<u16>) -> Result<Reply> {
+        if self.poisoned() {
+            return Ok(Reply::error(500, "channel task failed unexpectedly"));
+        }
         let envelope = match Envelope::parse(body) {
             Ok(envelope) => envelope,
             Err(reason) => return Ok(Reply::rejected(reason)),
@@ -953,7 +1065,13 @@ impl Runtime {
         command.peer = Some(sender);
         command.nonce = envelope.nonce.clone();
         command.timestamp = envelope.timestamp;
-        let decision = self.state().apply(&command, true)?;
+        let decision = {
+            let mut state = self.state();
+            if self.poisoned() {
+                return Ok(Reply::error(500, "channel task failed unexpectedly"));
+            }
+            state.apply(&command, true)?
+        };
         let stale = match decision.code.as_str() {
             "stale" => {
                 self.record_stale(sender, envelope.timestamp, command.now);
@@ -1061,6 +1179,9 @@ impl Runtime {
 
     fn observe(&self, route: Route) -> Result<Reply> {
         let mut state = self.state();
+        if route == Route::Pending && self.poisoned() {
+            return Ok(Reply::error(500, "pending query failed unexpectedly"));
+        }
         let command = self.command("tick");
         let decision = state.apply(&command, true)?;
         Ok(match route {
@@ -1201,12 +1322,15 @@ fn refusal(reason: &str, faults: Option<Value>) -> Reply {
     Reply::json(200, json!({"refusal": body}))
 }
 
-impl http::Service for Runtime {
+impl http::Service for Arc<Runtime> {
     fn channel_bound(&self) -> usize {
         self.manifest.max_msg_bytes.min(policy_fed::rev5::MAX_BODY)
     }
 
     fn admit(&self, route: Route) -> std::result::Result<Option<Permit>, Reply> {
+        if route == Route::Channel && self.poisoned() {
+            return Err(Reply::error(500, "channel task failed unexpectedly"));
+        }
         let (permits, busy) = match route {
             Route::Channel => (&self.channel_permits, Reply::limited(1)),
             Route::Pending => (
@@ -1219,10 +1343,10 @@ impl http::Service for Runtime {
         permits.try_take().map(Some).ok_or(busy)
     }
 
-    fn handle(&self, member: Option<u16>, route: Route, body: &[u8]) -> Reply {
+    fn handle(&self, member: Option<u16>, route: Route, body: Zeroizing<Vec<u8>>) -> Reply {
         let response = match route {
             Route::Sign => self.sign(body),
-            Route::Channel => self.channel(body, member),
+            Route::Channel => self.channel(&body, member),
             Route::Health | Route::Pending | Route::Events(_) => self.observe(route),
         };
         response.unwrap_or_else(|_| Reply::empty(500))
@@ -1270,7 +1394,7 @@ impl Runtime {
                 .collect::<Vec<_>>()
         };
         for (id, kind, relays, body, deadline) in work {
-            if wall() > deadline || self.state().poisoned {
+            if wall() > deadline || self.poisoned() {
                 break;
             }
             let Ok(nonce) = random::<16>() else {
@@ -1291,7 +1415,7 @@ impl Runtime {
             let Ok(encoded) = envelope.sign(&self.held.channel) else {
                 break;
             };
-            let answer = self.deliver(peer, &encoded, &|| {
+            let answer = self.deliver(peer, &encoded, deadline, &|| {
                 self.finish(&mut self.state(), &relays);
             });
             let result = answer
@@ -1313,7 +1437,7 @@ impl Runtime {
                 _ => None,
             };
             let mut state = self.state();
-            if state.poisoned {
+            if self.poisoned() {
                 break;
             }
             if matches!(self.network, Network::Routable { .. }) {
@@ -1350,23 +1474,28 @@ impl Runtime {
             });
     }
 
-    fn deliver(&self, peer: u16, body: &[u8], started: &dyn Fn()) -> Option<(u16, Value)> {
+    fn deliver(
+        &self,
+        peer: u16,
+        body: &[u8],
+        until: u64,
+        started: &dyn Fn(),
+    ) -> Option<(u16, Value)> {
         let index = usize::from(peer);
+        let deadline = send_deadline(until)?;
         let Network::Routable { tls, .. } = &self.network else {
             let Network::Loopback(peers) = &self.network else {
                 unreachable!()
             };
             return peers[index]
                 .iter()
-                .find_map(|addr| http::post_plain(*addr, body, started));
+                .find_map(|addr| http::post_plain(*addr, deadline, body, started));
         };
-        let deadline = Instant::now() + NET_TIMEOUT;
         for endpoint in &self.manifest.nodes[index].transport_endpoints {
-            if self.state().poisoned || transport::remaining(deadline).is_err() {
+            if self.poisoned() || transport::remaining(deadline).is_err() {
                 break;
             }
-            let Ok(addresses) = transport::resolve(endpoint, deadline, || self.state().poisoned)
-            else {
+            let Ok(addresses) = transport::resolve(endpoint, deadline, || self.poisoned()) else {
                 continue;
             };
             for addr in addresses {
@@ -1374,7 +1503,7 @@ impl Runtime {
                     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None).ok()?;
                     {
                         let mut state = self.state();
-                        if state.poisoned || transport::remaining(deadline).is_err() {
+                        if self.poisoned() || transport::remaining(deadline).is_err() {
                             return None;
                         }
                         // Register before connect sends its first packet.
@@ -1382,8 +1511,7 @@ impl Runtime {
                         transport::start_connect(&socket, addr).ok()?;
                     }
                     let mut stream =
-                        transport::finish_connect(socket, deadline, || self.state().poisoned)
-                            .ok()?;
+                        transport::finish_connect(socket, deadline, || self.poisoned()).ok()?;
                     let mut conn =
                         ClientConnection::new(tls.peers[index].clone(), addr.ip().into()).ok()?;
                     conn.complete_io(&mut stream).ok()?;
@@ -1394,7 +1522,7 @@ impl Runtime {
                 })();
                 let mut state = self.state();
                 state.outbound.remove(&peer);
-                if state.poisoned {
+                if self.poisoned() {
                     return None;
                 }
                 if answer.is_some() {
@@ -1475,14 +1603,31 @@ impl Runtime {
         Ok(())
     }
 
+    fn escape_view(&self) -> Result<EscapeView> {
+        let call = |method, params| self.rpc.call(method, params).map_err(|err| err.to_string());
+        let tip = call("getbestblockhash", json!([]))?;
+        let pool = call("getrawmempool", json!([false, true]))?;
+        Ok(EscapeView {
+            tip: tip.as_str().ok_or("backend tip missing")?.into(),
+            mempool_sequence: pool["mempool_sequence"]
+                .as_u64()
+                .ok_or("backend mempool sequence missing")?,
+            standalone_rate: standalone_rate(&self.rpc)?,
+        })
+    }
+
     fn release_pass(&self) -> Result<()> {
         let (locked, work) = {
             let mut state = self.state();
             let now = wall();
             let decision = state.apply(&self.command("tick"), true)?;
-            if state.poisoned {
+            if self.poisoned() {
                 return Ok(());
             }
+            state.acceptance_keys.retain(|_, keys| {
+                keys.retain(|key| now <= key.expires);
+                !keys.is_empty()
+            });
             state
                 .candidates
                 .retain(|_, candidate| candidate.expires.saturating_add(3600) >= now);
@@ -1508,22 +1653,33 @@ impl Runtime {
                 self.settle(&mut self.state(), &id)?;
                 continue;
             }
-            if spend.verify_prevouts(&self.rpc).is_err() {
+            let escape_view = if locked {
+                Some(self.escape_view()?)
+            } else {
+                None
+            };
+            if spend.verify_prevouts(&self.rpc, locked).is_err() {
                 continue;
             }
             let mut command = self.command("release");
             command.id = id.clone();
             command.present = true;
-            let escape_anchor = if locked {
-                let tip = self
-                    .rpc
-                    .call("getbestblockhash", json!([]))
-                    .map_err(|err| err.to_string())?;
+            let escape_anchor = if let Some(view) = &escape_view {
+                let vault = &self.checked.vault.script;
+                let fee = u128::from(spend.fee);
+                let rate = u128::from(view.standalone_rate);
+                if (rate * u128::from(spend.lower_vsize(vault))
+                    ..rate * u128::from(spend.upper_vsize(vault)))
+                    .contains(&fee)
+                    || self.escape_view()? != *view
+                {
+                    continue;
+                }
                 let state = self.state();
                 let Some(anchor) = state
                     .anchor
                     .as_ref()
-                    .filter(|anchor| tip.as_str() == Some(&anchor.hash))
+                    .filter(|anchor| view.tip == anchor.hash)
                 else {
                     continue;
                 };
@@ -1542,9 +1698,17 @@ impl Runtime {
                 continue;
             };
             let raw = hex::encode(tx.serialize_wire());
-            match acceptance(&self.rpc, &raw).unwrap_or(Acceptance::Refused) {
+            let txid = tx.txid_display_hex();
+            let accepted = acceptance(&self.rpc, &txid, &raw).unwrap_or(Acceptance::Refused);
+            if let Some(view) = &escape_view {
+                if self.escape_view()? != *view {
+                    continue;
+                }
+            }
+            match accepted {
                 Acceptance::Accepted => {
-                    let Some(mut state) = self.fence(&command, escape_anchor.as_ref(), false)?
+                    let Some((mut state, _)) =
+                        self.fence(&command, escape_anchor.as_ref(), false)?
                     else {
                         continue;
                     };
@@ -1552,11 +1716,13 @@ impl Runtime {
                         self.settle(&mut state, &id)?;
                     }
                 }
-                Acceptance::BelowFee if locked => {
-                    command.kind = "export".into();
-                    self.export(&id, &spend, &tx, raw, &command, escape_anchor.as_ref())?;
+                Acceptance::BelowFee => {
+                    if let (Some(view), Some(anchor)) = (&escape_view, &escape_anchor) {
+                        command.kind = "export".into();
+                        self.export(&id, &tx, raw, &command, anchor, view)?;
+                    }
                 }
-                Acceptance::BelowFee | Acceptance::Refused => {}
+                Acceptance::Refused => {}
             }
         }
         Ok(())
@@ -1569,7 +1735,7 @@ impl Runtime {
         command: &Command,
         escape_anchor: Option<&Anchor>,
         write: bool,
-    ) -> Result<Option<MutexGuard<'_, State>>> {
+    ) -> Result<Option<(MutexGuard<'_, State>, u64)>> {
         if let Some(anchor) = escape_anchor {
             let tip = self
                 .rpc
@@ -1589,7 +1755,8 @@ impl Runtime {
         let mut current = command.clone();
         self.stamp(&mut current);
         let decision = state.apply(&current, write)?;
-        Ok((!state.poisoned && decision.code == command.kind).then_some(state))
+        Ok((!self.poisoned() && decision.code == command.kind)
+            .then_some((state, decision.release_until)))
     }
 
     /// Hand a below-relay-fee Escape to the provisioned escape operator (`DUR-38`). An export is
@@ -1597,11 +1764,11 @@ impl Runtime {
     fn export(
         &self,
         id: &str,
-        spend: &Spend,
         tx: &BitcoinTx,
         raw: String,
         command: &Command,
-        escape_anchor: Option<&Anchor>,
+        anchor: &Anchor,
+        view: &EscapeView,
     ) -> Result<()> {
         let Some(operator) = &self.operator else {
             return Ok(());
@@ -1612,14 +1779,14 @@ impl Runtime {
                 .get(id)
                 .is_none_or(|candidate| wall() < candidate.export_after)
         };
-        match self.fence(command, escape_anchor, false)? {
-            Some(state) if !waits(&state) => {}
+        match self.fence(command, Some(anchor), false)? {
+            Some((state, _)) if !waits(&state) => {}
             _ => return Ok(()),
         }
         let (stripped, total) = (tx.serialize_legacy().len(), raw.len() / 2);
         let parent = Parent {
             vsize: (3 * stripped + total).div_ceil(4) as u64,
-            fee: spend.fee,
+            fee: command.fee,
             outputs: tx
                 .outputs
                 .iter()
@@ -1629,6 +1796,13 @@ impl Runtime {
                 .collect(),
             hex: raw,
         };
+        if parent.outputs.is_empty()
+            || u128::from(parent.fee) >= u128::from(view.standalone_rate) * u128::from(parent.vsize)
+            || u128::from(parent.fee)
+                < u128::from(self.manifest.escape_feerate_floor) * u128::from(parent.vsize)
+        {
+            return Ok(());
+        }
         let txid = tx.txid_display_hex();
         let endpoint = &operator.link.endpoint;
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1645,14 +1819,26 @@ impl Runtime {
             return Ok(());
         };
         let send = || {
-            // The parent may leave only while policy still says so, on this proven connection.
-            matches!(self.fence(command, escape_anchor, true), Ok(Some(_)))
+            // Recheck the exact parent after the handshake and the operator proof.
+            if acceptance(&self.rpc, &txid, &parent.hex).ok()? != Acceptance::BelowFee
+                || self.escape_view().ok()? != *view
+            {
+                return None;
+            }
+            let (state, until) = self.fence(command, Some(anchor), true).ok()??;
+            Some((state, send_deadline(until)?))
         };
-        let renew = Duration::from_secs(5);
         let delivery = match &operator.tls {
-            None => converse(&mut socket, session, endpoint, &parent, send, |socket| {
-                socket.renew_for(renew);
-            }),
+            None => converse(
+                &mut socket,
+                session,
+                endpoint,
+                &parent,
+                send,
+                |socket, until| {
+                    socket.set_deadline(until);
+                },
+            ),
             Some(config) => {
                 let mut conn = ClientConnection::new(config.clone(), addr.ip().into())
                     .map_err(|err| err.to_string())?;
@@ -1660,9 +1846,16 @@ impl Runtime {
                     return Ok(());
                 }
                 let mut stream = StreamOwned::new(conn, socket);
-                converse(&mut stream, session, endpoint, &parent, send, |stream| {
-                    stream.sock.renew_for(renew);
-                })
+                converse(
+                    &mut stream,
+                    session,
+                    endpoint,
+                    &parent,
+                    send,
+                    |stream, until| {
+                        stream.sock.set_deadline(until);
+                    },
+                )
             }
         };
         let Some(delivery) = delivery else {
@@ -1707,8 +1900,10 @@ impl Runtime {
             return Ok(None);
         };
         let initiate = !candidate.released;
-        let decision = state.apply(command, initiate)?;
-        if state.poisoned || decision.code != "release" {
+        let mut current = command.clone();
+        self.stamp(&mut current);
+        let decision = state.apply(&current, initiate)?;
+        if self.poisoned() || decision.code != "release" {
             return Ok(None);
         }
         let candidate = state
@@ -1781,30 +1976,30 @@ impl Runtime {
     }
 }
 
-/// Prove both ends on one connection, then send the parent on it. Nothing is returned when no
-/// byte of the parent was sent.
-fn converse<S: Read + Write>(
+/// Prove both ends on one connection, then attempt the parent write on that connection.
+fn converse<S: Read + Write, Guard>(
     stream: &mut S,
     mut session: Session<'_>,
     endpoint: &str,
     parent: &Parent,
-    send: impl FnOnce() -> bool,
-    renew: impl FnOnce(&mut S),
+    authorize: impl FnOnce() -> Option<(Guard, Instant)>,
+    renew: impl FnOnce(&mut S, Instant),
 ) -> Option<Delivery> {
     let ask = session.request();
     let (status, reply) = http::post(stream, endpoint, "/session", true, &ask, &|| {})?;
-    if !session.open(status, &reply) || !send() {
+    if !session.open(status, &reply) {
         return None;
     }
-    renew(stream);
     let body = session.export(parent);
+    let (guard, until) = authorize()?;
+    renew(stream, until);
     Some(session.delivery(http::post(
         stream,
         endpoint,
         "/export",
         false,
         &body,
-        &|| {},
+        || drop(guard),
     )))
 }
 
@@ -1819,9 +2014,11 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
         local,
         state,
         salt,
+        sign_timeout,
     } = ready;
     let runtime = Arc::new(Runtime {
         sign_permits: Permits::new(2),
+        sign_timeout,
         channel_permits: Permits::new(64),
         pending_permits: Permits::new(1),
         pin_work: Permits::new(1),
@@ -1830,6 +2027,7 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
         checked,
         network,
         operator,
+        poisoned: Arc::clone(&state.poisoned),
         local,
         held,
         state: Mutex::new(state),
@@ -1886,7 +2084,7 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
         thread::spawn(move || {
             match &runtime.network {
                 Network::Loopback(_) => {
-                    let _ = http::serve_plain(stream, &*runtime);
+                    let _ = http::serve_plain(stream, &runtime);
                 }
                 Network::Routable {
                     tls,
@@ -1916,7 +2114,7 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
                                         .unwrap_or(Caller::Unbound),
                                     bearer: bearer.as_ref().map(|value| value.as_str()),
                                 },
-                                &*runtime,
+                                &runtime,
                             );
                         }
                     }
@@ -1949,7 +2147,7 @@ mod tests {
 
     /// Hand one parent to a stub escape operator, which returns every request it was sent.
     fn exchange(role: &'static str, send: bool) -> (Option<Delivery>, Vec<(String, Value)>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let mut reader = BufReader::new(listener.accept().unwrap().0);
@@ -2002,8 +2200,8 @@ mod tests {
             session,
             &link.endpoint,
             &parent,
-            || send,
-            |_| {},
+            || send.then(|| ((), Instant::now() + NET_TIMEOUT)),
+            |_, _| {},
         );
         drop(socket);
         (delivery, server.join().unwrap())

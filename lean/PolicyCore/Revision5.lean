@@ -238,10 +238,11 @@ def State.noteHolder (s : State) (c : Candidate) (peer : Nat) : State :=
       else s.cutoff
     let candidates := s.candidates.map fun row =>
       if row.nonce == c.nonce then { row with holders, opened, duress := if opened then duress else row.duress }
-      else if opened && row.admitted && !row.refresh && row.id == c.id && row.escape == c.escape then
-        -- Only an accepted Carrier opens the pair. Any decision may select its Escape.
+      else if opened && row.admitted && !row.refresh && !c.escape.isEmpty && row.escape == c.escape then
+        -- Selection is by Escape id. Only an accepted Carrier of this pair opens it.
         { row with
-          opened := row.opened || c.accepts, duress
+          opened := row.opened || (c.accepts && row.id == c.id)
+          duress := row.duress || duress
           decidedSeen := max row.decidedSeen c.firstSeen }
       else row
     { s with
@@ -324,7 +325,8 @@ def State.remember (s : State) (input : Command) (gate : Gate) (duress : Bool :=
     let next := { s with
       consumed
       candidates := c :: s.candidates
-      acceptances := if c.accepts then { answer with key := input.key } :: s.acceptances else s.acceptances
+      acceptances := if c.accepts && !s.acceptances.any (·.key == input.key)
+        then { answer with key := input.key } :: s.acceptances else s.acceptances
       charges := s.charged input gate
       cutoff := cutoff
       locked := s.locked || cutoff.any (· ≤ s.wall) }
@@ -498,7 +500,7 @@ def step (prior : State) (input : Command) : State × Reply :=
     let next := { s with locked := true }
     (next, next.observe "lockdown")
   | "poison" =>
-    let next := { s with poisoned := true }
+    let next := { s with poisoned := true, locked := true }
     (next, next.observe "lockdown")
   | "tick" => (s, s.observe "ok")
   | _ => (prior, prior.observe "malformed")

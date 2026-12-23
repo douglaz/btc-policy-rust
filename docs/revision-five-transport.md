@@ -65,7 +65,7 @@ stays on the guardian.
 [escape_operator]
 recipient = 1
 credential_hex = "<64 lowercase hexadecimal characters>"
-endpoint = "127.0.0.1:9900"
+endpoint = "<loopback endpoint with port>"
 ```
 
 A loopback endpoint uses plaintext HTTP. A routable endpoint uses TLS 1.3 and

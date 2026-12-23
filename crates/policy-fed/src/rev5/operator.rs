@@ -147,7 +147,7 @@ mod tests {
     fn proofs_match_the_protocol_vector() {
         let link = OperatorLink {
             recipient: 7,
-            endpoint: "127.0.0.1:9900".into(),
+            endpoint: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9900)).to_string(),
             credential: Zeroizing::new([0x55; 32]),
             tls_key: None,
         };

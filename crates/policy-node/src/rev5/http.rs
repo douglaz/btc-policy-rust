@@ -88,7 +88,7 @@ pub trait Service {
     fn channel_bound(&self) -> usize;
     /// Take the route's own permit before any body byte is read.
     fn admit(&self, route: Route) -> Result<Option<Permit>, Reply>;
-    fn handle(&self, member: Option<u16>, route: Route, body: &[u8]) -> Reply;
+    fn handle(&self, member: Option<u16>, route: Route, body: Zeroizing<Vec<u8>>) -> Reply;
 }
 
 /// Read one CRLF line within the header budget. A malformed line is `InvalidData`.
@@ -240,7 +240,7 @@ fn exchange<R: Read>(
         _ => None,
     });
     Some(match reader.read_exact(&mut bytes) {
-        Ok(()) => service.handle(member, route, &bytes),
+        Ok(()) => service.handle(member, route, bytes),
         Err(error) if error.kind() == io::ErrorKind::TimedOut => {
             if channel {
                 Reply::limited(1)
@@ -300,9 +300,17 @@ pub fn serve_tls<'a>(
 
 /// Send one envelope over loopback. A peer may hold its answer while it relays the Carrier, so
 /// the reply gets the full deadline and only the connection attempt is short.
-pub fn post_plain(endpoint: SocketAddr, body: &[u8], started: &dyn Fn()) -> Option<(u16, Value)> {
-    let stream = TcpStream::connect_timeout(&endpoint, Duration::from_millis(800)).ok()?;
-    let mut stream = DeadlineSocket::new(stream, Instant::now() + NET_TIMEOUT).ok()?;
+pub fn post_plain(
+    endpoint: SocketAddr,
+    deadline: Instant,
+    body: &[u8],
+    started: &dyn Fn(),
+) -> Option<(u16, Value)> {
+    let connect = super::transport::remaining(deadline)
+        .ok()?
+        .min(Duration::from_millis(800));
+    let stream = TcpStream::connect_timeout(&endpoint, connect).ok()?;
+    let mut stream = DeadlineSocket::new(stream, deadline).ok()?;
     let (status, body) = post(
         &mut stream,
         &endpoint.to_string(),
@@ -321,15 +329,15 @@ pub fn post(
     path: &str,
     keep_alive: bool,
     body: &[u8],
-    started: &dyn Fn(),
+    started: impl FnOnce(),
 ) -> Option<(u16, Vec<u8>)> {
     const REPLY_LIMIT: usize = 4096;
     let connection = if keep_alive { "keep-alive" } else { "close" };
     let header = format!("POST {path} HTTP/1.1\r\nHost: {endpoint}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: {connection}\r\n\r\n", body.len());
     stream.write_all(header.as_bytes()).ok()?;
-    started();
     stream.write_all(body).ok()?;
     stream.flush().ok()?;
+    started();
     let mut reader = BufReader::new(stream);
     let mut remaining = HEADER_LIMIT;
     let status = line(&mut reader, &mut remaining)
@@ -373,7 +381,7 @@ mod tests {
             Ok(None)
         }
 
-        fn handle(&self, _: Option<u16>, _: Route, _: &[u8]) -> Reply {
+        fn handle(&self, _: Option<u16>, _: Route, _: Zeroizing<Vec<u8>>) -> Reply {
             Reply::accepted()
         }
     }
