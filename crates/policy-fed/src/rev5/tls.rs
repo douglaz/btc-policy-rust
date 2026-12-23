@@ -81,9 +81,12 @@ fn parse(der: &[u8]) -> Option<X509Certificate<'_>> {
     };
     let (tail, tbs) = Any::from_der(outer.data).ok()?;
     let (tail, _) = Any::from_der(tail).ok()?;
-    let ([], _) = BitString::from_der(tail).ok()? else {
+    let ([], signature) = BitString::from_der(tail).ok()? else {
         return None;
     };
+    if signature.unused_bits != 0 {
+        return None;
+    }
     canonical_extension_defaults(tbs.data).ok()?;
     if !real_validity(tbs.data).ok()? {
         return None;
@@ -223,6 +226,11 @@ fn canonical_der_headers(bytes: &[u8], depth: usize) -> der::Result<()> {
         // The generic decoder checks only headers. These types have one encoding per value.
         let minimal = match field.tag() {
             der::Tag::Boolean => matches!(value, [0] | [0xff]),
+            der::Tag::BitString => match value {
+                [0] => true,
+                [unused @ 0..=7, .., last] => *unused == 0 || (last & ((1u8 << unused) - 1)) == 0,
+                _ => false,
+            },
             der::Tag::Integer => match value {
                 [] => false,
                 [first, second, ..] => !matches!((first, second), (0, 0..=0x7f) | (0xff, 0x80..)),
@@ -801,6 +809,28 @@ mod tests {
             }
         }
         true
+    }
+
+    #[test]
+    fn rejects_outer_signature_with_unused_bits() {
+        let manifest = [5; 32];
+        let tls_key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let public = tls_key.public_key().as_ref().try_into().unwrap();
+        let member = Key::generate().unwrap();
+        let proof = member
+            .sign_compact(&digest(CHANNEL, &manifest, public))
+            .unwrap();
+        let mut leaf = certificate(&tls_key, &proof);
+        assert!(parse(&leaf).is_some());
+        // The outer signature BIT STRING header is 03 41 00 right before the 64-byte signature.
+        let unused_index = leaf.len() - 65;
+        assert_eq!(&leaf[unused_index - 2..=unused_index], b"\x03\x41\x00");
+        let last = leaf.len() - 1;
+        leaf[unused_index] = 1;
+        leaf[last] &= 0xfe;
+        assert!(parse(&leaf).is_none());
+        leaf[last] |= 1;
+        assert!(parse(&leaf).is_none());
     }
 
     #[test]
