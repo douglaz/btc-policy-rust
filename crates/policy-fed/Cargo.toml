@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+der = "0.7"
 toml.workspace = true
 policy-btc = { path = "../policy-btc" }
 policy-crypto = { path = "../policy-crypto" }

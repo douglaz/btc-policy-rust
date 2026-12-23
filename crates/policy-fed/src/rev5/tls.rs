@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use der::{asn1::AnyRef, Decode, Reader, SliceReader, Tagged};
 use policy_crypto::rev5::{random, tagged_hash, verify_compact, Key};
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -106,10 +107,23 @@ fn ed25519(cert: &X509Certificate<'_>) -> Option<[u8; 32]> {
     spki.subject_public_key.data.as_ref().try_into().ok()
 }
 
+fn canonical_der_headers(bytes: &[u8]) -> der::Result<()> {
+    let mut reader = SliceReader::new(bytes)?;
+    while !reader.is_finished() {
+        let field = AnyRef::decode(&mut reader)?;
+        if field.tag().is_constructed() {
+            canonical_der_headers(field.value())?;
+        }
+    }
+    Ok(())
+}
+
 fn binding(der: &[u8]) -> Option<([u8; 32], [u8; 64])> {
     if der.len() != CERTIFICATE_LEN {
         return None;
     }
+    // Check the DER framing even in fields that carry no authority.
+    canonical_der_headers(der).ok()?;
     let cert = parse(der)?;
     let [ext] = cert.extensions() else {
         return None;
@@ -355,6 +369,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(classify(&der), Caller::Member(1));
+        let mut malformed = der.clone();
+        malformed[0] = 0x10; // A certificate sequence must be constructed.
+        assert_eq!(classify(&malformed), Caller::Unbound);
         assert_eq!(
             classify(&make(COORDINATOR, &coordinator)),
             Caller::Coordinator
