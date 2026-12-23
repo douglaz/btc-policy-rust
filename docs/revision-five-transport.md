@@ -64,6 +64,19 @@ on the request and started to relay it. Until then it answers 429, and the peer
 retries. A request refused by policy is not relayed. An over-cap spend and
 refusals that depend on one guardian's own state, such as its clock, are.
 
+## Chain backend
+
+A start exits 120 with `backend check failed` unless the guardian's own Bitcoin
+Core answers and reports the chain the manifest seals. On `signet` it must also
+report the BIP-325 challenge of the public default signet, in either letter case.
+A missing challenge or a custom signet is refused. The guardian then waits for a
+corrected start.
+
+Start Bitcoin Core with `txindex=1` and let it finish syncing first: a start does
+not check either. The guardian reads the vault's coins with one `scantxoutset`,
+which may take up to ten minutes on a public chain. `/healthz` reports
+`vault_wallet_serving` as true once it has them.
+
 ## Escape operator
 
 A guardian can hand an Escape that pays less than the current relay fee to an

@@ -19,7 +19,7 @@ use std::path::Path;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// Upper bound on any single Bitcoin Core JSON-RPC response body (8 MiB).
+/// Default bound on a Bitcoin Core JSON-RPC response body (8 MiB). `call_within` takes another.
 pub const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
 
@@ -51,6 +51,27 @@ pub struct BlockchainInfo {
     pub chain: String,
     pub blocks: u64,
     pub bestblockhash: String,
+    /// The BIP-325 block challenge. Bitcoin Core reports it on signet only.
+    pub signet_challenge: Option<String>,
+}
+
+/// The BIP-325 challenge of the public default signet. A custom signet has another one and
+/// still reports `chain: "signet"`.
+pub const PUBLIC_SIGNET_CHALLENGE: &str = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae";
+
+impl BlockchainInfo {
+    /// Whether this backend follows the network a manifest seals: the named chain, with the
+    /// public challenge on signet and no challenge on any other network.
+    pub fn follows(&self, network: &str) -> bool {
+        let chain = if network == "bitcoin" { "main" } else { network };
+        self.chain == chain
+            && match &self.signet_challenge {
+                Some(challenge) => {
+                    network == "signet" && challenge.eq_ignore_ascii_case(PUBLIC_SIGNET_CHALLENGE)
+                }
+                None => network != "signet",
+            }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +142,17 @@ impl BitcoinRpcClient {
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, BtcError> {
+        self.call_within(method, params, self.timeout, MAX_RPC_RESPONSE_BYTES)
+    }
+
+    /// `call` with its own socket timeout and response bound.
+    pub fn call_within(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        limit: usize,
+    ) -> Result<Value, BtcError> {
         let payload = serde_json::to_string(&json!({
             "jsonrpc": "1.0",
             "id": "btc-policy-rust",
@@ -131,8 +163,8 @@ impl BitcoinRpcClient {
 
         let mut stream = TcpStream::connect(&self.host_port)
             .map_err(|e| BtcError::Network(format!("connect {}: {e}", self.host_port)))?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
 
         let req = Zeroizing::new(format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -186,9 +218,9 @@ impl BitcoinRpcClient {
             return Err(BtcError::Protocol("ambiguous RPC response framing".into()));
         }
         let body_bytes = if chunked {
-            read_chunked_bounded(&mut reader, MAX_RPC_RESPONSE_BYTES)?
+            read_chunked_bounded(&mut reader, limit)?
         } else if let Some(len) = content_length {
-            if len > MAX_RPC_RESPONSE_BYTES {
+            if len > limit {
                 return Err(BtcError::Protocol("RPC response exceeds bound".into()));
             }
             let mut buf = vec![0u8; len];
@@ -199,10 +231,10 @@ impl BitcoinRpcClient {
         } else {
             let mut buf = Vec::new();
             reader
-                .take((MAX_RPC_RESPONSE_BYTES + 1) as u64)
+                .take((limit + 1) as u64)
                 .read_to_end(&mut buf)
                 .map_err(|e| BtcError::Network(e.to_string()))?;
-            if buf.len() > MAX_RPC_RESPONSE_BYTES {
+            if buf.len() > limit {
                 return Err(BtcError::Protocol("RPC response exceeds bound".into()));
             }
             buf
@@ -508,6 +540,36 @@ mod tests {
                 now: 1020,
             })
         );
+    }
+
+    #[test]
+    fn a_signet_backend_must_name_the_public_challenge() {
+        let info = |chain: &str, challenge: Option<&str>| {
+            let mut reply = json!({"chain": chain, "blocks": 1, "bestblockhash": "00"});
+            if let Some(challenge) = challenge {
+                reply["signet_challenge"] = json!(challenge);
+            }
+            serde_json::from_value::<BlockchainInfo>(reply).unwrap()
+        };
+        let upper = PUBLIC_SIGNET_CHALLENGE.to_ascii_uppercase();
+        for challenge in [PUBLIC_SIGNET_CHALLENGE, &upper] {
+            assert!(info("signet", Some(challenge)).follows("signet"));
+            for (chain, network) in [
+                ("regtest", "signet"),
+                ("signet", "regtest"),
+                ("regtest", "regtest"),
+                ("main", "bitcoin"),
+            ] {
+                assert!(!info(chain, Some(challenge)).follows(network), "{chain}");
+            }
+        }
+        let custom = PUBLIC_SIGNET_CHALLENGE.replace("52ae", "51ae");
+        for challenge in [None, Some(""), Some("51"), Some(custom.as_str())] {
+            assert!(!info("signet", challenge).follows("signet"), "{challenge:?}");
+        }
+        assert!(info("regtest", None).follows("regtest"));
+        assert!(info("main", None).follows("bitcoin"));
+        assert!(!info("main", None).follows("regtest"));
     }
 
     #[test]

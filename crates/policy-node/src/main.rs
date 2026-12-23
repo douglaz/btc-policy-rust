@@ -135,15 +135,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cfg.duress_delay_secs = args[i + 1].parse()?;
                 i += 2;
             }
+            "--version" | "-V" => {
+                println!("btc-policy-node-rs {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage:\n  \
-                     btc-policy-node-rs --v2 --enroll DIR\n  \
-                     btc-policy-node-rs --v2 --endorse DIR FILE\n  \
-                     btc-policy-node-rs --v2 --start DIR FILE\n  \
+                    "{}\n\nLocal policy demonstration:\n  \
                      btc-policy-node-rs --enroll --node-id N [--seed-file FILE] [--out offer.json]\n  \
                      btc-policy-node-rs --endorse --node-id N [--seed-file FILE] --bundle endorsement.json [--out echo.json]\n  \
-                     btc-policy-node-rs [--bind ADDR] [--wal PATH] [--seed-file FILE] [--hook BIN] [--rpc-host HOST:PORT --rpc-cookie FILE] [--peers h1:p1,h2:p2] [--tick-secs N] [--network regtest|signet|testnet4] [--node-id N]"
+                     btc-policy-node-rs [--bind ADDR] [--wal PATH] [--seed-file FILE] [--hook BIN] [--rpc-host HOST:PORT --rpc-cookie FILE] [--peers h1:p1,h2:p2] [--tick-secs N] [--network regtest|signet|testnet4] [--node-id N]",
+                    policy_node::rev5::USAGE
                 );
                 return Ok(());
             }

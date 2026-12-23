@@ -1,15 +1,17 @@
 //! What a revision-five guardian refuses in its start configuration, on real processes.
 
+use policy_btc::PUBLIC_SIGNET_CHALLENGE;
 use policy_crypto::rev5::{random, Key};
 use policy_operator::rev5::{assemble, seal};
 use serde_json::{json, Value};
 use std::fs::{self, Permissions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread::sleep;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_btc-policy-node-rs");
@@ -41,7 +43,7 @@ impl Guardian {
         fs::create_dir(&folder).unwrap();
         fs::set_permissions(&folder, Permissions::from_mode(0o700)).unwrap();
         let mut process = Command::new(BIN)
-            .args(["--v2", "--enroll"])
+            .args(["--v2", "--ceremony"])
             .arg(&folder)
             .args(["--allow-weak-kdf", "--allow-durable-config"])
             .stdin(Stdio::piped())
@@ -91,6 +93,62 @@ impl Guardian {
     }
 }
 
+/// A backend whose every reply is the chain identity `info` holds at the time.
+fn backend_at(port: u16, info: Arc<Mutex<Value>>) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = size.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let _ = reader.read_exact(&mut vec![0; length]);
+            let body = json!({"result": *info.lock().unwrap(), "error": null}).to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+}
+
+#[test]
+fn a_new_guardian_takes_the_folder_of_one_that_ended() {
+    let folder = format!("guardian-again-{}", hex::encode(random::<8>().unwrap()));
+    let root = Root(std::env::temp_dir().join(folder));
+    let first = Guardian::enroll(root.0.clone());
+    let ended = first.bundle.clone();
+    drop(first);
+    fs::remove_file(root.0.join("ceremony.sock")).unwrap();
+    let mut second = Command::new(BIN)
+        .args(["--v2", "--enroll"])
+        .arg(&root.0)
+        .args(["--allow-weak-kdf", "--allow-durable-config"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = second.stdin.take().unwrap();
+    input.write_all(b"1111\n2222\n").unwrap();
+    let printed: Vec<_> = BufReader::new(second.stdout.take().unwrap())
+        .lines()
+        .take(4)
+        .map(Result::unwrap)
+        .collect();
+    second.kill().unwrap();
+    second.wait().unwrap();
+    let printed: Value = serde_json::from_str(&printed.concat()).unwrap();
+    let written = fs::read_to_string(root.0.join("bundle.json")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), printed);
+    assert_ne!(printed, ended);
+}
+
 #[test]
 fn a_guardian_refuses_a_noncanonical_start_configuration() {
     let folder = format!("guardian-start-{}", hex::encode(random::<8>().unwrap()));
@@ -130,7 +188,7 @@ fn a_guardian_refuses_a_noncanonical_start_configuration() {
     ))
     .unwrap();
     spec["guardians"] = json!(members);
-    spec["network"] = json!("regtest");
+    assert_eq!(spec["network"], "signet");
     spec["user_pubkey"] = json!(key());
     spec["recovery_pubkeys"] = json!([key(), key(), key()]);
     spec["coordinator_auth_pubkey"] = json!(key());
@@ -212,4 +270,33 @@ fn a_guardian_refuses_a_noncanonical_start_configuration() {
     for text in [filled.clone(), padded(262_144)] {
         assert_eq!(guardian.start(&text), (120, "backend check failed".into()));
     }
+
+    // A signet backend must also name the public challenge, in either case.
+    let info = Arc::new(Mutex::new(Value::Null));
+    backend_at(port, Arc::clone(&info));
+    let public = PUBLIC_SIGNET_CHALLENGE.to_ascii_uppercase();
+    let start = |chain: &str, challenge: Option<&str>| {
+        let mut identity = json!({"chain": chain, "blocks": 1, "bestblockhash": "00"});
+        if let Some(challenge) = challenge {
+            identity["signet_challenge"] = json!(challenge);
+        }
+        *info.lock().unwrap() = identity;
+        guardian.start(&filled)
+    };
+    for (chain, challenge) in [
+        ("signet", None),
+        ("signet", Some("51")),
+        ("regtest", None),
+        ("regtest", Some(public.as_str())),
+    ] {
+        assert_eq!(
+            start(chain, challenge),
+            (120, "backend check failed: wrong network".into()),
+            "{chain} {challenge:?}"
+        );
+    }
+    assert_eq!(
+        start("signet", Some(&public)),
+        (0, "serving point reached".into())
+    );
 }

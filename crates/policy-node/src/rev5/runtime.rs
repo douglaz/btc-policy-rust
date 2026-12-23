@@ -257,12 +257,7 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
     let info = rpc
         .get_blockchain_info()
         .map_err(|_| fail(120, "backend check failed"))?;
-    let chain = if manifest.network == "bitcoin" {
-        "main"
-    } else {
-        &manifest.network
-    };
-    if info.chain != chain {
+    if !info.follows(&manifest.network) {
         return Err(fail(120, "backend check failed: wrong network"));
     }
     let listener = transport::bind(addr).map_err(|err| fail(121, err))?;

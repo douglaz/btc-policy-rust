@@ -54,8 +54,7 @@ class Core(journey.Core):
 
 def guardian_command(index, _folder, command):
     if index in RUST_SPAWN:
-        return [RUST / "btc-policy-node-rs", "--v2",
-                *("--enroll" if arg == "--ceremony" else arg for arg in command[1:])]
+        return [RUST / "btc-policy-node-rs", "--v2", *command[1:]]
     return command
 
 

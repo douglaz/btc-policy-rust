@@ -191,6 +191,22 @@ fn volatile(magic: u64) -> bool {
     matches!(magic, TMPFS | RAMFS)
 }
 
+/// Move the public bundle over `bundle.json`, so a reader never sees half of one and a new
+/// guardian can take the folder of one that ended.
+fn publish(folder: &Path, bundle: &str) -> io::Result<()> {
+    let staged = folder.join(format!(".bundle.{}.json", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)?;
+    writeln!(file, "{bundle}")
+        .and_then(|()| fs::rename(&staged, folder.join("bundle.json")))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&staged);
+        })
+}
+
 fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
         .map_err(|_| fail(103, "process hardening failed"))?;
@@ -232,13 +248,7 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
         hex::encode(held.signing.public_key()),
         hex::encode(held.channel.public_key())
     );
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(folder.join("bundle.json"))
-        .map_err(|err| fail(128, err))?;
-    writeln!(file, "{bundle}").map_err(|err| fail(128, err))?;
+    publish(folder, &bundle).map_err(|err| fail(128, err))?;
     println!("{bundle}");
     io::stdout().flush().map_err(|err| fail(128, err))?;
     for stream in listener.incoming() {
@@ -272,10 +282,18 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     Err(fail(141, "ceremony listener closed"))
 }
 
+/// `--ceremony` is the pure-Lean guardian's name for `--enroll`.
+pub const USAGE: &str = "\
+Usage: btc-policy-node-rs --v2 --help
+       btc-policy-node-rs --v2 --ceremony|--enroll DIR [--allow-weak-kdf] [--allow-durable-config]
+       btc-policy-node-rs --v2 --endorse DIR FILE [--pilot-mainnet]
+       btc-policy-node-rs --v2 --start DIR FILE [--pilot-mainnet]";
+
 pub fn main(args: &[String]) -> u8 {
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     let action = match words.as_slice() {
-        ["--enroll", folder, flags @ ..]
+        ["--help"] => Ok(USAGE.into()),
+        ["--ceremony" | "--enroll", folder, flags @ ..]
             if flags
                 .iter()
                 .all(|flag| matches!(*flag, "--allow-weak-kdf" | "--allow-durable-config")) =>
@@ -297,10 +315,7 @@ pub fn main(args: &[String]) -> u8 {
                 !flags.is_empty(),
             )
         }
-        _ => Err(fail(
-            2,
-            "usage: --v2 --enroll DIR | --v2 --endorse DIR FILE | --v2 --start DIR FILE",
-        )),
+        _ => Err(fail(2, USAGE)),
     };
     match action {
         Ok(message) => {

@@ -2,13 +2,21 @@ use crate::descriptor::append_descriptor_checksum;
 use crate::psbt::PsbtV0;
 use crate::tx::{BitcoinTx, TxInput, SIGHASH_ALL};
 use crate::vault_script::VaultScript;
-use crate::{BitcoinRpcClient, BtcError};
+use crate::{BitcoinRpcClient, BtcError, MAX_RPC_RESPONSE_BYTES};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use policy_crypto::rev5::{point, tagged_hash, verify};
 use policy_ffi::{rev5::Violation, TxOut};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::time::Duration;
+
+/// Bitcoin Core answers `scantxoutset` only after reading the whole UTXO set, which takes
+/// minutes on a public chain.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(600);
+/// A full public block with its previous outputs is far larger and slower than any other reply.
+const BLOCK_TIMEOUT: Duration = Duration::from_secs(60);
+const BLOCK_LIMIT: usize = 32 * 1024 * 1024;
 
 pub fn hex_bytes<const N: usize>(value: &str) -> Result<[u8; N], String> {
     let mut bytes = [0; N];
@@ -624,7 +632,7 @@ pub fn rpc_from_auth(endpoint: &str, auth: &str) -> Result<BitcoinRpcClient, Str
         .ok_or("invalid RPC authentication")?;
     Ok(
         BitcoinRpcClient::with_credentials(endpoint, user, password, None)
-            .with_timeout(std::time::Duration::from_secs(3)),
+            .with_timeout(Duration::from_secs(3)),
     )
 }
 
@@ -656,7 +664,12 @@ pub fn vault_snapshot(
 ) -> Result<(Anchor, std::collections::BTreeMap<String, u64>), String> {
     let descriptor = format!("raw({})", hex::encode(script));
     let value = rpc
-        .call("scantxoutset", json!(["start", [descriptor]]))
+        .call_within(
+            "scantxoutset",
+            json!(["start", [descriptor]]),
+            SCAN_TIMEOUT,
+            MAX_RPC_RESPONSE_BYTES,
+        )
         .map_err(|err| err.to_string())?;
     if value["success"] != true {
         return Err("vault snapshot did not finish".into());
@@ -689,7 +702,7 @@ pub fn active_block(
         .ok_or("watch height overflow")?;
     let hash = rpc.get_block_hash(height).map_err(|err| err.to_string())?;
     let value = rpc
-        .call("getblock", json!([hash, 3]))
+        .call_within("getblock", json!([hash, 3]), BLOCK_TIMEOUT, BLOCK_LIMIT)
         .map_err(|err| err.to_string())?;
     if value["previousblockhash"].as_str() != Some(&previous.hash)
         || value["confirmations"].as_i64().unwrap_or(0) < 1
@@ -795,6 +808,54 @@ pub fn refresh_coins(rpc: &BitcoinRpcClient, inputs: &[TxInput]) -> Result<Vec<C
 mod tests {
     use super::*;
     use policy_crypto::rev5::Key;
+
+    #[test]
+    fn a_scan_and_a_block_outgrow_the_bounds_of_other_calls() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "scantxoutset" => {
+                        std::thread::sleep(Duration::from_millis(500));
+                        json!({"success": true, "height": 7, "bestblock": "07", "unspents": []})
+                    }
+                    "getblock" => json!({
+                        "previousblockhash": "07", "confirmations": 1, "tx": [],
+                        "padding": "0".repeat(MAX_RPC_RESPONSE_BYTES),
+                    }),
+                    _ => json!("08"),
+                };
+                let body = json!({"result": result, "error": null}).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let rpc = BitcoinRpcClient::with_credentials(address, "u", "p", None)
+            .with_timeout(Duration::from_millis(100));
+        let (anchor, coins) = vault_snapshot(&rpc, &[0x51]).unwrap();
+        assert_eq!((anchor.height, coins.len()), (7, 0));
+        let block = active_block(&rpc, &anchor, &[0x51]).unwrap();
+        assert_eq!((block.anchor.height, block.anchor.hash.as_str()), (8, "08"));
+        assert!(rpc.call("getblock", json!([])).is_err());
+        // Last: the server is still asleep when this call gives up.
+        assert!(rpc.call("scantxoutset", json!([])).is_err());
+    }
 
     const HOT: [u8; 22] = [0x11; 22];
     const ESCAPE: [u8; 22] = [0x22; 22];
