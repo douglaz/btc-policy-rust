@@ -20,6 +20,9 @@ policy-wal = { path = "../policy-wal" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
+rustls.workspace = true
+socket2 = "0.6"
+subtle.workspace = true
 
 [dev-dependencies]
 policy-operator = { path = "../policy-operator" }

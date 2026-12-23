@@ -30,4 +30,6 @@ getrandom = "0.2"
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 ripemd = "0.1"
 toml = "0.8"
-rustix = { version = "1", features = ["termios", "fs", "process"] }
+rustix = { version = "1", features = ["termios", "fs", "process", "event", "net"] }
+ring = "0.17"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }

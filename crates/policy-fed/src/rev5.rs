@@ -1,4 +1,5 @@
 mod manifest;
+pub mod tls;
 pub mod wire;
 
 pub use manifest::*;

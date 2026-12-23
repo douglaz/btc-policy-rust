@@ -58,6 +58,7 @@ pub struct CheckedManifest {
     pub wallet: [u8; 32],
     pub hash: [u8; 32],
     pub coordinator: [u8; 33],
+    pub loopback: bool,
     pub signing_keys: Vec<[u8; 33]>,
     pub channel_keys: Vec<[u8; 33]>,
     pub escape: BTreeSet<Vec<u8>>,
@@ -73,7 +74,7 @@ fn endpoints(output: &mut Vec<u8>, endpoints: &[String]) {
 
 pub fn endpoint(text: &str) -> Option<(bool, u16)> {
     if let Ok(socket) = text.parse::<SocketAddr>() {
-        if socket.port() == 0 || socket.to_string() != text {
+        if socket.port() == 0 || text.contains('%') || socket.to_string() != text {
             return None;
         }
         if socket.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) {
@@ -111,6 +112,16 @@ pub fn endpoint(text: &str) -> Option<(bool, u16)> {
         return None;
     }
     Some((false, port_number))
+}
+
+pub fn routable_listen_addr(text: &str, port: u16) -> Option<SocketAddr> {
+    let addr: SocketAddr = text.parse().ok()?;
+    (port != 0
+        && addr.port() == port
+        && !text.contains('%')
+        && addr.to_string() == text
+        && (addr.ip().is_unspecified() || endpoint(text) == Some((false, port))))
+    .then_some(addr)
 }
 
 pub fn quote(value: &str) -> String {
@@ -241,7 +252,8 @@ impl Manifest {
             }
             channel_keys.push(channel);
             for address in &member.transport_endpoints {
-                let (is_loopback, _) = endpoint(address).ok_or("invalid member endpoint")?;
+                let invalid = || format!("node-endpoint:{index}");
+                let (is_loopback, _) = endpoint(address).ok_or_else(invalid)?;
                 let canonical = address
                     .parse::<SocketAddr>()
                     .map(|socket| {
@@ -253,7 +265,7 @@ impl Manifest {
                     .is_some_and(|prior| prior != is_loopback)
                     || !all_endpoints.insert(canonical)
                 {
-                    return Err("mixed endpoint forms or duplicate endpoint".into());
+                    return Err(invalid());
                 }
             }
             if endorsed {
@@ -288,6 +300,7 @@ impl Manifest {
             wallet,
             hash,
             coordinator,
+            loopback: form.ok_or("missing member endpoints")?,
             signing_keys,
             channel_keys,
             escape: escape.scripts,
@@ -484,6 +497,13 @@ pub struct ReadAuth {
     pub bearer_hex: String,
 }
 
+impl Drop for ReadAuth {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.bearer_hex.zeroize();
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EscapeOperator {
@@ -617,5 +637,43 @@ impl GuardianConfig {
                 })
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn f74_endpoint_forms_are_canonical() {
+        for (address, expected) in [
+            ("127.0.0.1:1", Some((true, 1))),
+            ("192.0.2.1:443", Some((false, 443))),
+            ("[2001:db8::1]:443", Some((false, 443))),
+            ("[2001::1:0:0:1:1]:443", Some((false, 443))),
+            ("[::ffff:192.0.2.1]:443", Some((false, 443))),
+            ("guardian-1.example:65535", Some((false, 65535))),
+            ("127.0.0.2:443", None),
+            ("0.0.0.0:443", None),
+            ("192.00.2.1:443", None),
+            ("[2001:DB8::1]:443", None),
+            ("[2001:0:0:1::1:1]:443", None),
+            ("[::ffff:c000:201]:443", None),
+            ("[::ffff:127.0.0.1]:443", None),
+            ("[::ffff:0.0.0.0]:443", None),
+            ("[::1]:443", None),
+            ("[::]:443", None),
+            ("[fe80::1%2]:443", None),
+            ("guardian.localhost:443", None),
+            ("Guardian.example:443", None),
+            ("guardian.example.:443", None),
+            ("guardian.42:443", None),
+            ("0x7f.0.0.0x1:443", None),
+            ("guardian.example:0", None),
+            ("guardian.example:0443", None),
+            ("guardian.example:65536", None),
+        ] {
+            assert_eq!(endpoint(address), expected, "{address}");
+        }
     }
 }

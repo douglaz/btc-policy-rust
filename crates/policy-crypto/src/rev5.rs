@@ -66,14 +66,22 @@ impl Key {
             .expect("compressed point")
     }
 
+    pub fn matches_public_key(secret: &[u8; 32], public: &[u8; 33]) -> bool {
+        SigningKey::from_slice(secret)
+            .is_ok_and(|key| bool::from(Self(key).public_key().ct_eq(public)))
+    }
+
     pub fn sign(&self, digest: &[u8; 32]) -> Result<Vec<u8>, String> {
+        Ok(self.sign_low_s(digest)?.to_der().as_bytes().to_vec())
+    }
+
+    pub fn sign_compact(&self, digest: &[u8; 32]) -> Result<[u8; 64], String> {
+        Ok(self.sign_low_s(digest)?.to_bytes().into())
+    }
+
+    fn sign_low_s(&self, digest: &[u8; 32]) -> Result<Signature, String> {
         let sig: Signature = self.0.sign_prehash(digest).map_err(|err| err.to_string())?;
-        Ok(sig
-            .normalize_s()
-            .unwrap_or(sig)
-            .to_der()
-            .as_bytes()
-            .to_vec())
+        Ok(sig.normalize_s().unwrap_or(sig))
     }
 }
 
@@ -82,10 +90,18 @@ pub fn point(bytes: &[u8]) -> bool {
 }
 
 pub fn verify(key: &[u8], digest: &[u8; 32], der: &[u8]) -> bool {
-    let (Ok(key), Ok(sig)) = (VerifyingKey::from_sec1_bytes(key), Signature::from_der(der)) else {
+    Signature::from_der(der).is_ok_and(|sig| verify_low_s(key, digest, &sig))
+}
+
+pub fn verify_compact(key: &[u8], digest: &[u8; 32], compact: &[u8; 64]) -> bool {
+    Signature::from_slice(compact).is_ok_and(|sig| verify_low_s(key, digest, &sig))
+}
+
+fn verify_low_s(key: &[u8], digest: &[u8; 32], sig: &Signature) -> bool {
+    let Ok(key) = VerifyingKey::from_sec1_bytes(key) else {
         return false;
     };
-    sig.normalize_s().is_none() && key.verify_prehash(digest, &sig).is_ok()
+    sig.normalize_s().is_none() && key.verify_prehash(digest, sig).is_ok()
 }
 
 pub fn public_child(
@@ -186,6 +202,10 @@ impl Pins {
             [1, _] => PinVerdict::Normal,
             _ => PinVerdict::Invalid,
         })
+    }
+
+    pub fn matches_verifier(&self, bytes: &[u8; 32]) -> bool {
+        bool::from(self.slots[0].verifier.ct_eq(bytes) | self.slots[1].verifier.ct_eq(bytes))
     }
 
     pub fn carrier(&self, digest: &[u8; 32], salt: &[u8; 32]) -> Result<[u8; 32], String> {

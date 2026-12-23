@@ -22,26 +22,42 @@ export LEAN_ABORT_ON_PANIC=1
 export TMPDIR="${TMPDIR:-/tmp}"
 mkdir -p "$TMPDIR"
 
-echo "=== [1/6] Lean build (PolicyCore, PolicyProofs, PolicyFfi, PolicyAudit) ==="
+echo "=== [1/7] Lean build (PolicyCore, PolicyProofs, PolicyFfi, PolicyAudit) ==="
 (cd "$ROOT/lean" && lake build)
 
-echo "=== [2/6] Lean static FFI archives ==="
+echo "=== [2/7] Lean static FFI archives ==="
 (cd "$ROOT/lean" && lake build BtcCodec:static PolicyCore:static PolicyFfi:static)
 
-echo "=== [3/6] Lean axiom & theorem audit ==="
+echo "=== [3/7] Lean axiom & theorem audit ==="
 (cd "$ROOT/lean" && lake exe policy-audit)
 
-echo "=== [4/6] Independent kernel replay (leanchecker --fresh) ==="
+echo "=== [4/7] Independent kernel replay (leanchecker --fresh) ==="
 (
   cd "$ROOT/lean"
   lake env leanchecker --fresh PolicyProofs
   lake env leanchecker --fresh PolicyFfi
 )
 
-echo "=== [5/6] Rust workspace tests (FFI, Argon2id crypto, live twin-node HTTP) ==="
+echo "=== [5/7] Rust workspace tests (FFI, Argon2id crypto, live twin-node HTTP) ==="
 (cd "$ROOT" && cargo test --workspace --locked)
 
-echo "=== [6/6] Planted negative controls ==="
+echo "=== [6/7] Rust executable dynamic linkage ==="
+(
+  cd "$ROOT"
+  cargo build --workspace --bins --locked
+  target=$(cargo metadata --locked --no-deps --format-version 1 |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+  for name in btc-policy-node-rs btc-policy-operator-rs btc-policy-verify-rs; do
+    linkage=$(LC_ALL=C ldd "$target/debug/$name")
+    if [[ "$linkage" =~ (^|[[:space:]/])lib(ssl|crypto|secp256k1|argon2)\.so([[:space:].]|$) ]]; then
+      echo "Forbidden dynamic library in $name" >&2
+      exit 1
+    fi
+    echo "Dynamic linkage PASS: $name"
+  done
+)
+
+echo "=== [7/7] Planted negative controls ==="
 python3 "$ROOT/tools/check-controls.py"
 
 echo "ALL GATES PASSED."

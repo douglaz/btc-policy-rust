@@ -1,30 +1,36 @@
 use super::http::{self, Reply, Route};
+use super::transport::{self, TLS_TIMEOUT};
 use super::{fail, Held, Result as StartResult};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use policy_btc::rev5::{
-    active_block, confirmation_age, display_prev, rpc_from_auth, vault_snapshot, Anchor, Spend,
+    active_block, confirmation_age, display_prev, hex_bytes, rpc_from_auth, vault_snapshot, Anchor,
+    Spend,
 };
 use policy_btc::BitcoinRpcClient;
-use policy_crypto::rev5::{random, verify};
+use policy_crypto::rev5::{random, verify, Key};
 use policy_fed::rev5::{
-    canonical_der,
+    canonical_der, endpoint, routable_listen_addr,
+    tls::{self, Caller},
     wire::{carrier_signature, stale_claim, Envelope, Partial, Request},
     CheckedManifest, GuardianConfig, Manifest, REVISION,
 };
 use policy_ffi::rev5::{Command, Config, Engine, Reply as Decision};
 use policy_ffi::PinVerdict;
 use policy_wal::{EncryptedWal, WalEntry, WalKey};
+use rustls::{ClientConnection, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
+use socket2::{Domain, Socket, Type};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, String>;
@@ -35,10 +41,111 @@ pub(super) struct Ready {
     rpc: BitcoinRpcClient,
     manifest: Manifest,
     checked: CheckedManifest,
-    peers: Vec<Vec<SocketAddr>>,
+    network: Network,
     local: u16,
     state: State,
     salt: [u8; 32],
+}
+
+enum Network {
+    Loopback(Vec<Vec<SocketAddr>>),
+    Routable {
+        tls: tls::Transport,
+        arrivals: BTreeSet<SocketAddr>,
+        bearer: Option<Zeroizing<String>>,
+    },
+}
+
+fn network(
+    config: &GuardianConfig,
+    manifest: &Manifest,
+    checked: &CheckedManifest,
+    held: &Held,
+) -> StartResult<(Network, SocketAddr)> {
+    let own = &manifest.nodes[usize::from(config.channel.node_id)].transport_endpoints;
+    if endpoint(&own[0]).map(|(_, port)| port) != Some(config.listen_port) {
+        return Err(fail(
+            115,
+            "listen port differs from the first pinned endpoint",
+        ));
+    }
+    if checked.loopback {
+        if config.read_auth.is_some() || config.listen_addr.is_some() {
+            return Err(fail(
+                128,
+                "listen_addr and read_auth need routable endpoints",
+            ));
+        }
+        let peers = manifest
+            .nodes
+            .iter()
+            .map(|node| {
+                node.transport_endpoints
+                    .iter()
+                    .map(|addr| addr.parse().expect("checked loopback endpoint"))
+                    .collect()
+            })
+            .collect();
+        return Ok((
+            Network::Loopback(peers),
+            (Ipv4Addr::LOCALHOST, config.listen_port).into(),
+        ));
+    }
+
+    let mut arrivals = BTreeSet::new();
+    let mut first = None;
+    for pinned in own {
+        let addresses = transport::resolve(pinned, Instant::now() + TLS_TIMEOUT, || false)
+            .map_err(|err| fail(130, err))?;
+        let address = addresses
+            .first()
+            .copied()
+            .ok_or_else(|| fail(130, "pinned endpoint has no address"))?;
+        first.get_or_insert(address);
+        arrivals.extend(addresses.into_iter().map(transport::canonical));
+    }
+    let bind = match config.listen_addr.as_deref() {
+        Some(text) => routable_listen_addr(text, config.listen_port).ok_or_else(|| {
+            fail(
+                125,
+                "listen_addr must name a permitted bind address with the listen port",
+            )
+        })?,
+        None => first.expect("checked local endpoints"),
+    };
+    let bearer = config
+        .read_auth
+        .as_ref()
+        .map(|auth| {
+            let value =
+                Zeroizing::new(hex_bytes::<32>(&auth.bearer_hex).map_err(|err| fail(126, err))?);
+            let is_pin = held
+                .pins
+                .classify(auth.bearer_hex.as_bytes())
+                .map_err(|err| fail(127, err))?;
+            if bool::from(value.as_slice().ct_eq(&checked.coordinator[1..]))
+                || Key::matches_public_key(&value, &checked.coordinator)
+                || held.pins.matches_verifier(&value)
+                || is_pin != PinVerdict::Invalid
+            {
+                return Err(fail(
+                    127,
+                    "read credential shares another authentication role",
+                ));
+            }
+            Ok(Zeroizing::new(format!("Bearer {}", auth.bearer_hex)))
+        })
+        .transpose()?;
+    let tls = tls::Transport::new(checked.hash, &held.channel, &checked.channel_keys)
+        .map_err(|err| fail(128, err))?;
+    Ok((
+        Network::Routable {
+            tls,
+            arrivals,
+            bearer,
+        },
+        bind,
+    ))
 }
 
 fn loopback(endpoint: &str) -> Result<SocketAddr> {
@@ -112,32 +219,11 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
     let config = GuardianConfig::parse(&text).map_err(|err| fail(64, err))?;
     let manifest = held.check_local(&config, true, pilot)?;
     let checked = manifest.validate(true).map_err(|err| fail(64, err))?;
-    if config.read_auth.is_some() || config.escape_operator.is_some() {
-        return Err(fail(64, "unsupported loopback configuration table"));
+    if config.escape_operator.is_some() {
+        return Err(fail(64, "unsupported escape operator configuration"));
     }
-    let peers = manifest
-        .nodes
-        .iter()
-        .map(|node| {
-            node.transport_endpoints
-                .iter()
-                .map(|addr| loopback(addr))
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect::<Result<Vec<_>>>()
-        .map_err(|err| fail(64, err))?;
-    let ip = config
-        .listen_addr
-        .as_deref()
-        .map(str::parse::<Ipv4Addr>)
-        .transpose()
-        .map_err(|_| fail(64, "invalid loopback bind address"))?
-        .unwrap_or(Ipv4Addr::LOCALHOST);
-    let addr = SocketAddr::from((ip, config.listen_port));
+    let (network, addr) = network(&config, &manifest, &checked, held)?;
     let local = config.channel.node_id;
-    if !ip.is_loopback() || !peers[usize::from(local)].contains(&addr) {
-        return Err(fail(64, "listener is not pinned by the guardian manifest"));
-    }
     loopback(&config.chain_backend.rpc_addr).map_err(|err| fail(64, err))?;
     let rpc = rpc_from_auth(&config.chain_backend.rpc_addr, &config.chain_backend.auth)
         .map_err(|err| fail(64, err))?;
@@ -152,7 +238,7 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
     if info.chain != chain {
         return Err(fail(120, "backend check failed: wrong network"));
     }
-    let listener = TcpListener::bind(addr).map_err(|err| fail(121, err))?;
+    let listener = transport::bind(addr).map_err(|err| fail(121, err))?;
     let limits = Config {
         hot_max_tx: manifest.hot_max_per_tx,
         hot_max_window: manifest.hot_max_per_window,
@@ -211,6 +297,8 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         generation,
         locked,
         poisoned: false,
+        outbound: BTreeMap::new(),
+        peer_health: vec![PeerHealth::default(); manifest.nodes.len()],
         candidates: BTreeMap::new(),
         sends: VecDeque::new(),
         serial: 0,
@@ -225,7 +313,7 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         rpc,
         manifest,
         checked,
-        peers,
+        network,
         local,
         state,
         salt,
@@ -265,12 +353,20 @@ struct Send {
     until: u64,
 }
 
+#[derive(Clone, Default)]
+struct PeerHealth {
+    unanswered: bool,
+    failing_since: Option<u64>,
+}
+
 struct State {
     engine: Engine,
     wal: EncryptedWal,
     generation: File,
     locked: bool,
     poisoned: bool,
+    outbound: BTreeMap<u16, TcpStream>,
+    peer_health: Vec<PeerHealth>,
     candidates: BTreeMap<String, Candidate>,
     sends: VecDeque<Send>,
     serial: u64,
@@ -282,6 +378,21 @@ struct State {
 }
 
 impl State {
+    fn poison(&mut self, command: &Command) {
+        self.poisoned = true;
+        self.sends.clear();
+        for socket in std::mem::take(&mut self.outbound).into_values() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        let _ = self.engine.step(
+            &Command {
+                kind: "poison".into(),
+                ..command.clone()
+            },
+            true,
+        );
+    }
+
     fn apply(&mut self, command: &Command, write: bool) -> Result<Decision> {
         let decide =
             |engine: &Engine, commit| engine.step(command, commit).map_err(|err| err.to_string());
@@ -298,15 +409,7 @@ impl State {
             if let Err(err) = self.wal.append(&WalEntry::Revision5 {
                 command: command.clone(),
             }) {
-                self.poisoned = true;
-                self.sends.clear();
-                let _ = self.engine.step(
-                    &Command {
-                        kind: "poison".into(),
-                        ..command.clone()
-                    },
-                    true,
-                );
+                self.poison(command);
                 return Err(err.to_string());
             }
         }
@@ -316,15 +419,7 @@ impl State {
                 .map_err(|err| err.to_string())
                 .and_then(|()| self.generation.sync_all().map_err(|err| err.to_string()));
             if let Err(reason) = latch {
-                self.poisoned = true;
-                self.sends.clear();
-                let _ = self.engine.step(
-                    &Command {
-                        kind: "poison".into(),
-                        ..command.clone()
-                    },
-                    true,
-                );
+                self.poison(command);
                 return Err(reason);
             }
         }
@@ -338,7 +433,7 @@ struct Runtime {
     rpc: BitcoinRpcClient,
     manifest: Manifest,
     checked: CheckedManifest,
-    peers: Vec<Vec<SocketAddr>>,
+    network: Network,
     local: u16,
     held: Held,
     state: Mutex<State>,
@@ -605,7 +700,7 @@ impl Runtime {
             .sum()
     }
 
-    fn channel(&self, body: &[u8]) -> Result<Reply> {
+    fn channel(&self, body: &[u8], member: Option<u16>) -> Result<Reply> {
         let envelope = match Envelope::parse(body) {
             Ok(envelope) => envelope,
             Err(reason) => return Ok(Reply::rejected(reason)),
@@ -635,6 +730,9 @@ impl Runtime {
         else {
             return reject("UNKNOWN_SENDER");
         };
+        if member.is_some_and(|member| member != sender) {
+            return reject("UNKNOWN_SENDER");
+        }
         let der = envelope.signature().unwrap_or_default();
         if !verify(key, &envelope.digest()?, &der) {
             return reject("BAD_CHANNEL_SIG");
@@ -749,10 +847,10 @@ impl Runtime {
             .insert(sender, (current, count.saturating_add(1), index));
     }
 
-    fn handle(&self, route: Route, bytes: &[u8]) -> Reply {
+    fn handle(&self, member: Option<u16>, route: Route, bytes: &[u8]) -> Reply {
         let response = match route {
             Route::Sign => self.sign(bytes),
-            Route::Channel => self.channel(bytes),
+            Route::Channel => self.channel(bytes, member),
             Route::Health | Route::Pending | Route::Events(_) => self.observe(route),
         };
         response.unwrap_or_else(|_| Reply::empty(500))
@@ -763,14 +861,30 @@ impl Runtime {
         let command = self.command("tick");
         let decision = state.apply(&command, true)?;
         Ok(match route {
-            Route::Health => Reply::json(
-                200,
-                json!({
+            Route::Health => {
+                let mut health = json!({
                     "serving": true, "locked_down": decision.locked_down,
                     "last_deadline_tick": command.now / 10 * 10, "generation_claimed": true,
                     "vault_wallet_serving": state.anchor.is_some(),
-                }),
-            ),
+                });
+                if matches!(self.network, Network::Routable { .. }) {
+                    health["peers"] = Value::Array(
+                        state
+                            .peer_health
+                            .iter()
+                            .enumerate()
+                            .filter(|(member, _)| *member != usize::from(self.local))
+                            .map(|(member, health)| {
+                                json!({
+                                    "member": member, "ok": health.failing_since.is_none(),
+                                    "failing_since": health.failing_since,
+                                })
+                            })
+                            .collect(),
+                    );
+                }
+                Reply::json(200, health)
+            }
             Route::Pending => {
                 let mut pending = decision.pending;
                 pending.sort();
@@ -873,7 +987,19 @@ impl Runtime {
         let work = {
             let mut state = self.state();
             let now = wall();
-            state.sends.retain(|job| now <= job.until);
+            let State {
+                sends, peer_health, ..
+            } = &mut *state;
+            sends.retain(|job| {
+                if now <= job.until {
+                    return true;
+                }
+                let health = &mut peer_health[usize::from(job.peer)];
+                if health.unanswered {
+                    health.failing_since.get_or_insert(now);
+                }
+                false
+            });
             state
                 .sends
                 .iter()
@@ -904,19 +1030,89 @@ impl Runtime {
             let Ok(encoded) = envelope.sign(&self.held.channel) else {
                 break;
             };
-            let answer = self.peers[usize::from(peer)]
-                .iter()
-                .find_map(|addr| http::post(*addr, &encoded));
-            match answer
+            let answer = self.deliver(peer, &encoded);
+            let result = answer
                 .as_ref()
-                .map(|(status, body)| (*status, body["status"].as_str()))
-            {
-                Some((200, Some("ACCEPTED")) | (400, Some("REJECTED"))) => {
-                    self.state().sends.retain(|job| job.id != id);
+                .map(|(status, body)| (*status, body["status"].as_str()));
+            let delivered = matches!(
+                result,
+                Some((200, Some("ACCEPTED")) | (400, Some("REJECTED")))
+            );
+            let mut state = self.state();
+            if state.poisoned {
+                break;
+            }
+            if matches!(self.network, Network::Routable { .. }) {
+                let health = &mut state.peer_health[usize::from(peer)];
+                if delivered
+                    || matches!(
+                        result,
+                        Some((409, Some("UNKNOWN_CANDIDATE")) | (429, Some("RATE_LIMITED")))
+                    )
+                {
+                    *health = PeerHealth::default();
+                } else {
+                    health.unanswered = true;
                 }
-                _ => break,
+            }
+            if delivered {
+                state.sends.retain(|job| job.id != id);
+            } else {
+                break;
             }
         }
+    }
+
+    fn deliver(&self, peer: u16, body: &[u8]) -> Option<(u16, Value)> {
+        let index = usize::from(peer);
+        let Network::Routable { tls, .. } = &self.network else {
+            let Network::Loopback(peers) = &self.network else {
+                unreachable!()
+            };
+            return peers[index]
+                .iter()
+                .find_map(|addr| http::post_plain(*addr, body));
+        };
+        let deadline = Instant::now() + TLS_TIMEOUT;
+        for endpoint in &self.manifest.nodes[index].transport_endpoints {
+            if self.state().poisoned || transport::remaining(deadline).is_err() {
+                break;
+            }
+            let Ok(addresses) = transport::resolve(endpoint, deadline, || self.state().poisoned)
+            else {
+                continue;
+            };
+            for addr in addresses {
+                let answer = (|| {
+                    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None).ok()?;
+                    {
+                        let mut state = self.state();
+                        if state.poisoned || transport::remaining(deadline).is_err() {
+                            return None;
+                        }
+                        // Register before connect sends its first packet.
+                        state.outbound.insert(peer, socket.try_clone().ok()?.into());
+                        transport::start_connect(&socket, addr).ok()?;
+                    }
+                    let mut stream =
+                        transport::finish_connect(socket, deadline, || self.state().poisoned)
+                            .ok()?;
+                    let mut conn =
+                        ClientConnection::new(tls.peers[index].clone(), addr.ip().into()).ok()?;
+                    conn.complete_io(&mut stream).ok()?;
+                    http::post(StreamOwned::new(conn, stream), endpoint, body)
+                })();
+                let mut state = self.state();
+                state.outbound.remove(&peer);
+                if state.poisoned {
+                    return None;
+                }
+                if answer.is_some() {
+                    return answer;
+                }
+            }
+        }
+        None
     }
 
     fn watch_pass(&self) -> Result<()> {
@@ -1149,7 +1345,7 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
         rpc,
         manifest,
         checked,
-        peers,
+        network,
         local,
         state,
         salt,
@@ -1158,7 +1354,7 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
         rpc,
         manifest,
         checked,
-        peers,
+        network,
         local,
         held,
         state: Mutex::new(state),
@@ -1209,7 +1405,50 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
         let active = Arc::clone(&active);
         let runtime = Arc::clone(&runtime);
         thread::spawn(move || {
-            http::exchange(stream, |route, body| runtime.handle(route, body));
+            match &runtime.network {
+                Network::Loopback(_) => {
+                    http::serve_plain(stream, |route, body| runtime.handle(None, route, body))
+                }
+                Network::Routable {
+                    tls,
+                    arrivals,
+                    bearer,
+                } => {
+                    if stream
+                        .local_addr()
+                        .is_ok_and(|addr| arrivals.contains(&transport::canonical(addr)))
+                    {
+                        if let Ok(connection) = ServerConnection::new(tls.server.clone()) {
+                            let _ = http::serve_tls(
+                                stream,
+                                connection,
+                                |conn| http::Admission {
+                                    caller: conn
+                                        .peer_certificates()
+                                        .and_then(|chain| chain.first())
+                                        .map(|cert| {
+                                            tls::classify(
+                                                cert,
+                                                &runtime.checked.hash,
+                                                &runtime.checked.channel_keys,
+                                                &runtime.checked.coordinator,
+                                            )
+                                        })
+                                        .unwrap_or(Caller::Unbound),
+                                    bearer: bearer.as_ref().map(|value| value.as_str()),
+                                },
+                                |caller, route, body| {
+                                    let member = match caller {
+                                        Caller::Member(id) => Some(id),
+                                        _ => None,
+                                    };
+                                    runtime.handle(member, route, body)
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             active.fetch_sub(1, Ordering::Relaxed);
         });
     }

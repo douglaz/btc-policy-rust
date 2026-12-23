@@ -2,9 +2,9 @@ use policy_btc::rev5::{canonical_destination, vault_descriptor};
 use policy_crypto::rev5::{random, Key};
 use policy_crypto::secp256k1::sha256;
 use policy_fed::rev5::{
-    array, endpoint, object, quote, read_ceremony, read_public_file, GuardianConfig, Manifest,
-    Member, PinBudget, ARTIFACT_NAMES, OPERATOR_PLACEHOLDER, READ_PLACEHOLDER, REVISION,
-    RPC_PLACEHOLDER,
+    array, endpoint, object, quote, read_ceremony, read_public_file, routable_listen_addr,
+    GuardianConfig, Manifest, Member, PinBudget, ARTIFACT_NAMES, OPERATOR_PLACEHOLDER,
+    READ_PLACEHOLDER, REVISION, RPC_PLACEHOLDER,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -190,8 +190,17 @@ impl Spec {
             .first()
             .and_then(|entry| endpoint(entry))
             .ok_or("guardian has no valid first endpoint")?;
-        if loopback && self.read_auth {
-            return Err("read_auth needs routable endpoints".into());
+        if loopback && (self.read_auth || guardian.listen_addr.is_some()) {
+            return Err("listen_addr and read_auth need routable endpoints".into());
+        }
+        if guardian
+            .listen_addr
+            .as_deref()
+            .is_some_and(|addr| routable_listen_addr(addr, port).is_none())
+        {
+            return Err(
+                "listen_addr must name a permitted bind address with the listen port".into(),
+            );
         }
         let mut config = String::from("# btc-policy-node configuration template. It holds no secret.\n# Replace each REPLACE-ON-THE-GUARDIAN value on the guardian.\n");
         let mut line = |key: &str, value: String| {

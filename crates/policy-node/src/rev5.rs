@@ -1,5 +1,6 @@
 mod http;
 mod runtime;
+mod transport;
 
 use policy_crypto::rev5::{Key, Pins};
 use policy_fed::rev5::{read_public_file, GuardianConfig, MAX_BODY};
@@ -35,7 +36,14 @@ impl Held {
             ));
         }
         let manifest = cfg.manifest().map_err(|err| (64, err))?;
-        let checked = manifest.validate(endorsed).map_err(|err| (64, err))?;
+        let checked = manifest.validate(endorsed).map_err(|err| {
+            let code = if err.starts_with("node-endpoint:") {
+                115
+            } else {
+                64
+            };
+            fail(code, err)
+        })?;
         let id = usize::from(cfg.channel.node_id);
         if checked.signing_keys.get(id) != Some(&self.signing.public_key())
             || checked.channel_keys.get(id) != Some(&self.channel.public_key())

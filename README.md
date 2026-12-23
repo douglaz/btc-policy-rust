@@ -2,7 +2,9 @@
 
 Greenfield **Rust + Lean 4** formally verified Bitcoin Policy soft-vault implementation.
 
-The Protocol v2 policy state machine, multi-node federation laws, Bitcoin wire codec, script-specific dust rules, and BIP-143 sighash construction are written and machine-checked in **Lean 4** (zero Mathlib, zero `sorry`, standard axioms only). Memory-safe **Rust** (`#![forbid(unsafe_code)]` across every systems crate) handles RAM-only Argon2id PIN custody, encrypted hash-chained WAL durability, fixed-size authenticated carrier gossip, Bitcoin Core JSON-RPC + reorg tracking, operator ceremony/recovery tooling, and bounded HTTP/1.1 transport through a single-threaded C11 wire-bytes FFI bridge.
+The Protocol v2 policy state machine, multi-node federation laws, Bitcoin wire codec, script-specific dust rules, and BIP-143 sighash construction are written and machine-checked in **Lean 4** (zero Mathlib, zero `sorry`, standard axioms only). Memory-safe **Rust** (`#![forbid(unsafe_code)]` across every systems crate) handles RAM-only Argon2id PIN custody, encrypted hash-chained WAL durability, fixed-size authenticated carrier gossip, Bitcoin Core JSON-RPC + reorg tracking, operator ceremony/recovery tooling, and bounded HTTP/1.1 transport. Policy calls cross a single-threaded C11 wire-bytes FFI bridge.
+
+Protocol v2 revision-5 Rust guardians interoperate with pure-Lean guardians over plaintext loopback or the routable F74 TLS 1.3 profile. The transport uses rustls and authenticates peers against the sealed federation manifest.
 
 ## Architecture
 
@@ -40,6 +42,7 @@ Experimental regtest/signet/testnet4 implementation; mainnet is explicitly refus
 
 ## Documentation
 
+- [Revision-five guardian transport](docs/revision-five-transport.md)
 - [Operator Guide](docs/operator-guide.md)
 - [Protocol v2 Conformance Matrix](docs/conformance-matrix.md)
 - [Formal Core](docs/formal-core.md)
