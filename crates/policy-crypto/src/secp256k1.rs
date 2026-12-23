@@ -521,13 +521,13 @@ fn u256_sub_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
     let mut out = [0u64; 4];
     let mut borrow = 0u128;
     for i in 0..4 {
-        let ai = a[i] as u128;
+        let left_limb = a[i] as u128;
         let bi = (b[i] as u128) + borrow;
-        if ai >= bi {
-            out[i] = (ai - bi) as u64;
+        if left_limb >= bi {
+            out[i] = (left_limb - bi) as u64;
             borrow = 0;
         } else {
-            out[i] = ((1u128 << 64) + ai - bi) as u64;
+            out[i] = ((1u128 << 64) + left_limb - bi) as u64;
             borrow = 1;
         }
     }

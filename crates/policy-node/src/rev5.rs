@@ -271,8 +271,6 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
 }
 
 pub fn main(args: &[String]) -> u8 {
-    // Set this before creating the first Rust or Lean runtime thread.
-    std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     let action = match words.as_slice() {
         ["--enroll", folder, flags @ ..]

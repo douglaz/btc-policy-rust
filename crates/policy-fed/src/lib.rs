@@ -316,18 +316,23 @@ fn post_peer_json(
         .map_err(|e| FedError::Transport(format!("connect {host_port}: {e}")))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!(
+    let req = zeroize::Zeroizing::new(format!(
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    );
+    ));
     stream
         .write_all(req.as_bytes())
         .map_err(|e| FedError::Transport(e.to_string()))?;
     stream.flush().map_err(|e| FedError::Transport(e.to_string()))?;
     let mut raw = String::new();
+    let limit = rev5::MAX_BODY;
     stream
+        .take((limit + 1) as u64)
         .read_to_string(&mut raw)
         .map_err(|e| FedError::Transport(e.to_string()))?;
+    if raw.len() > limit {
+        return Err(FedError::Transport("peer response exceeds bound".into()));
+    }
     let (_, resp_body) = raw
         .split_once("\r\n\r\n")
         .ok_or_else(|| FedError::Transport("malformed HTTP response".into()))?;

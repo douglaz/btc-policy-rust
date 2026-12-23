@@ -1,6 +1,7 @@
 # Protocol v2 Conformance Matrix (`btc-policy-rust`)
 
-Traceability from Protocol v2 requirements to machine-checked Lean 4 theorems, `#![forbid(unsafe_code)]` Rust modules, integration tests, and planted negative controls.
+Traceability for the baseline guardian, operator, and verifier. For revision five,
+see the [formal core](formal-core.md) and [transport guide](revision-five-transport.md).
 
 | Requirement / Law | Lean 4 Verification (`PolicyAudit` + `leanchecker --fresh`) | Rust Implementation | Live / Unit Test & Negative Control |
 | --- | --- | --- | --- |

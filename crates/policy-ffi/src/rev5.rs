@@ -125,7 +125,7 @@ pub(super) fn invoke(
     commit: bool,
 ) -> Result<(Reply, Option<*mut PolicySession>), FfiError> {
     let (mut next, mut raw, mut length) = (ptr::null_mut(), ptr::null_mut(), 0);
-    // The owner thread owns both session references and any returned reply buffer.
+    // The owner thread owns both state references and any returned reply buffer.
     unsafe {
         let code = policy_rev5_step(
             prior,

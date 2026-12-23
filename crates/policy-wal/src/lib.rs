@@ -302,60 +302,43 @@ impl EncryptedWal {
             ));
         }
 
-        let mut bytes = Vec::new();
-        File::open(&path)
-            .map_err(|e| WalError::Io(e.to_string()))?
-            .read_to_end(&mut bytes)
-            .map_err(|e| WalError::Io(e.to_string()))?;
-
+        let mut input = File::open(&path).map_err(|err| WalError::Io(err.to_string()))?;
         let mut entries = Vec::new();
-        let mut cursor = 0usize;
         let mut expected_seq = 0u64;
         let mut prev_hash = GENESIS_CHAIN_HASH;
+        let mut header = [0; RECORD_HEADER_LEN];
+        let mut ciphertext = Vec::new();
+        let mut stored_mac = [0; MAC_LEN];
 
-        while cursor < bytes.len() {
-            if bytes.len() - cursor < RECORD_HEADER_LEN + MAC_LEN {
-                return Err(WalError::CorruptOrTampered("truncated record header"));
-            }
-            if bytes[cursor..cursor + 4] != WAL_MAGIC {
+        while input.read(&mut header[..1]).map_err(wal_io)? != 0 {
+            read_frame(&mut input, &mut header[1..])?;
+            if header[..4] != WAL_MAGIC {
                 return Err(WalError::CorruptOrTampered("bad magic"));
             }
-            if bytes[cursor + 4] != WAL_VERSION {
+            if header[4] != WAL_VERSION {
                 return Err(WalError::CorruptOrTampered("unsupported version"));
             }
-            let seq = u64::from_le_bytes(bytes[cursor + 5..cursor + 13].try_into().unwrap());
+            let seq = u64::from_le_bytes(header[5..13].try_into().unwrap());
             if seq != expected_seq {
                 return Err(WalError::CorruptOrTampered("sequence mismatch"));
             }
-            let rec_prev: [u8; 32] = bytes[cursor + 13..cursor + 45].try_into().unwrap();
-            if !bool::from(rec_prev.ct_eq(&prev_hash)) {
+            if !bool::from(header[13..45].ct_eq(&prev_hash)) {
                 return Err(WalError::CorruptOrTampered("broken chain hash"));
             }
-            let nonce: [u8; 16] = bytes[cursor + 45..cursor + 61].try_into().unwrap();
-            let ct_len =
-                u32::from_le_bytes(bytes[cursor + 61..cursor + 65].try_into().unwrap()) as usize;
-            if ct_len > MAX_RECORD_PLAINTEXT {
+            let nonce: [u8; 16] = header[45..61].try_into().unwrap();
+            let length = u32::from_le_bytes(header[61..65].try_into().unwrap()) as usize;
+            if length > MAX_RECORD_PLAINTEXT {
                 return Err(WalError::CorruptOrTampered("oversized record"));
             }
-            let body_start = cursor + RECORD_HEADER_LEN;
-            let mac_start = body_start
-                .checked_add(ct_len)
-                .ok_or(WalError::CorruptOrTampered("length overflow"))?;
-            let record_end = mac_start
-                .checked_add(MAC_LEN)
-                .ok_or(WalError::CorruptOrTampered("length overflow"))?;
-            if record_end > bytes.len() {
-                return Err(WalError::CorruptOrTampered("truncated ciphertext or MAC"));
-            }
-
-            let ciphertext = &bytes[body_start..mac_start];
-            let stored_mac: [u8; 32] = bytes[mac_start..record_end].try_into().unwrap();
-            let expected_mac = key.compute_mac(seq, &prev_hash, &nonce, ciphertext);
+            ciphertext.resize(length, 0);
+            read_frame(&mut input, &mut ciphertext)?;
+            read_frame(&mut input, &mut stored_mac)?;
+            let expected_mac = key.compute_mac(seq, &prev_hash, &nonce, &ciphertext);
             if !bool::from(stored_mac.ct_eq(&expected_mac)) {
                 return Err(WalError::CorruptOrTampered("MAC verification failed"));
             }
 
-            let plaintext = Zeroizing::new(key.xor_stream(&nonce, ciphertext));
+            let plaintext = Zeroizing::new(key.xor_stream(&nonce, &ciphertext));
             let entry: WalEntry = serde_json::from_slice(&plaintext)
                 .map_err(|_| WalError::CorruptOrTampered("invalid authenticated payload"))?;
             entries.push(entry);
@@ -364,7 +347,6 @@ impl EncryptedWal {
             expected_seq = expected_seq
                 .checked_add(1)
                 .ok_or(WalError::CorruptOrTampered("sequence overflow"))?;
-            cursor = record_end;
         }
 
         Ok((
@@ -430,6 +412,20 @@ impl EncryptedWal {
     pub fn tip_hash(&self) -> [u8; 32] {
         self.tip_hash
     }
+}
+
+fn wal_io(err: std::io::Error) -> WalError {
+    WalError::Io(err.to_string())
+}
+
+fn read_frame(input: &mut File, data: &mut [u8]) -> Result<(), WalError> {
+    input.read_exact(data).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            WalError::CorruptOrTampered("truncated WAL record")
+        } else {
+            wal_io(err)
+        }
+    })
 }
 
 fn create_secure_file(path: &Path) -> Result<(), WalError> {

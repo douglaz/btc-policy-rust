@@ -68,6 +68,7 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.law3_recordSig_monotone
   , ``PolicyProofs.revision5_lockdown_irreversible
   , ``PolicyProofs.revision5_pre_horizon_silence
+  , ``PolicyProofs.revision5_open_intent_covers_refresh
   , ``PolicyProofs.revision5_armed_blocks_hot
   , ``PolicyProofs.revision5_escape_requires_lockdown
   , ``PolicyProofs.revision5_conflicting_authority_rejected

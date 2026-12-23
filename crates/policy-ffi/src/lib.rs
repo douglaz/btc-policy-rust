@@ -30,7 +30,7 @@ extern "C" {
         reply_len: *mut usize,
     ) -> u32;
     fn policy_summary(
-        session: *const PolicySession,
+        state: *const PolicySession,
         now: u64,
         reply: *mut *mut u8,
         reply_len: *mut usize,
@@ -60,7 +60,7 @@ extern "C" {
         reply: *mut *mut u8,
         reply_len: *mut usize,
     ) -> u32;
-    fn policy_session_free(session: *mut PolicySession);
+    fn policy_session_free(state: *mut PolicySession);
     fn policy_bytes_free(bytes: *mut u8);
 }
 
@@ -498,7 +498,7 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                     return;
                 }
                 let _ = init_tx.send(Ok(()));
-                let mut sessions: HashMap<u64, *mut PolicySession> = HashMap::new();
+                let mut states: HashMap<u64, *mut PolicySession> = HashMap::new();
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         WorkerCmd::Create { cfg, rev5, tx } => {
@@ -507,14 +507,14 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                             let rc = unsafe { create(cfg.as_ptr(), cfg.len(), &mut ptr) };
                             if rc == 0 && !ptr.is_null() {
                                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                                sessions.insert(id, ptr);
+                                states.insert(id, ptr);
                                 let _ = tx.send(Ok(id));
                             } else {
                                 let _ = tx.send(Err(FfiError::Malformed(rc)));
                             }
                         }
                         WorkerCmd::Step { id, act, commit, tx } => {
-                            let Some(&prior) = sessions.get(&id) else {
+                            let Some(&prior) = states.get(&id) else {
                                 let _ = tx.send(Err(FfiError::SessionNotFound));
                                 continue;
                             };
@@ -542,7 +542,7 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                                 v
                             };
                             if commit {
-                                if let Some(old) = sessions.insert(id, next_ptr) {
+                                if let Some(old) = states.insert(id, next_ptr) {
                                     unsafe { policy_session_free(old) };
                                 }
                             } else {
@@ -552,20 +552,20 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                             let _ = tx.send(decode_step_reply(&bytes));
                         }
                         WorkerCmd::Rev5Step { id, act, commit, tx } => {
-                            let Some(&prior) = sessions.get(&id) else {
+                            let Some(&prior) = states.get(&id) else {
                                 let _ = tx.send(Err(FfiError::SessionNotFound));
                                 continue;
                             };
                             let result = rev5::invoke(prior, &act, commit).map(|(reply, next)| {
                                 if let Some(next) = next {
-                                    sessions.insert(id, next);
+                                    states.insert(id, next);
                                 }
                                 reply
                             });
                             let _ = tx.send(result);
                         }
                         WorkerCmd::Summary { id, now, tx } => {
-                            let Some(&ptr) = sessions.get(&id) else {
+                            let Some(&ptr) = states.get(&id) else {
                                 let _ = tx.send(Err(FfiError::SessionNotFound));
                                 continue;
                             };
@@ -605,7 +605,7 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                             cutoff_at,
                             tx,
                         } => {
-                            let res = match sessions.get(&id).copied() {
+                            let res = match states.get(&id).copied() {
                                 None => Err(FfiError::SessionNotFound),
                                 Some(prior) => {
                                     let mut next: *mut PolicySession = std::ptr::null_mut();
@@ -616,7 +616,7 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                                         Err(FfiError::Malformed(rc))
                                     } else {
                                         unsafe { policy_session_free(prior) };
-                                        sessions.insert(id, next);
+                                        states.insert(id, next);
                                         Ok(())
                                     }
                                 }
@@ -632,7 +632,7 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                             let _ = tx.send(ok);
                         }
                         WorkerCmd::Freeze { id, req, tx } => {
-                            let Some(&prior) = sessions.get(&id) else {
+                            let Some(&prior) = states.get(&id) else {
                                 let _ = tx.send(Err(FfiError::SessionNotFound));
                                 continue;
                             };
@@ -658,13 +658,13 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                                 policy_bytes_free(reply_ptr);
                                 v
                             };
-                            if let Some(old) = sessions.insert(id, next_ptr) {
+                            if let Some(old) = states.insert(id, next_ptr) {
                                 unsafe { policy_session_free(old) };
                             }
                             let _ = tx.send(decode_step_reply(&bytes));
                         }
                         WorkerCmd::LockdownEscape { id, req, tx } => {
-                            let Some(&prior) = sessions.get(&id) else {
+                            let Some(&prior) = states.get(&id) else {
                                 let _ = tx.send(Err(FfiError::SessionNotFound));
                                 continue;
                             };
@@ -690,13 +690,13 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                                 policy_bytes_free(reply_ptr);
                                 v
                             };
-                            if let Some(old) = sessions.insert(id, next_ptr) {
+                            if let Some(old) = states.insert(id, next_ptr) {
                                 unsafe { policy_session_free(old) };
                             }
                             let _ = tx.send(decode_step_reply(&bytes));
                         }
                         WorkerCmd::DropSession { id } => {
-                            if let Some(old) = sessions.remove(&id) {
+                            if let Some(old) = states.remove(&id) {
                                 unsafe { policy_session_free(old) };
                             }
                         }

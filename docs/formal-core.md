@@ -8,9 +8,9 @@ The verified policy kernel lives under `lean/` with zero Mathlib dependencies:
 - `PolicyCore/Revision5.lean`: The native revision-five guardian calls this kernel for admission, replay checks, holder quorum, Lockdown, and signing eligibility.
 - `packages/btc-codec-lean/`: Verified SegWit/legacy wire codec, BIP-143 preimage soundness, and Bitcoin Core script-specific dust kernel.
 
-## Audited Theorem Inventory (66 Required Theorems)
+## Audited Theorem Inventory (67 Required Theorems)
 
-`lake exe policy-audit` enforces that all 66 required theorems are present and depend strictly on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound` — zero `sorryAx`, zero `Lean.ofReduceBool`), and `lake env leanchecker --fresh` independently replays `PolicyProofs` and `PolicyFfi`:
+`lake exe policy-audit` enforces that all 67 required theorems are present and depend strictly on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound` — zero `sorryAx`, zero `Lean.ofReduceBool`), and `lake env leanchecker --fresh` independently replays `PolicyProofs` and `PolicyFfi`:
 
 - **Law 1 (`SILENCE`):** `law1_pre_horizon_step_silence`, `law1_pre_horizon_trace_silence`, `fed_broadcast_pre_horizon_silence`, `fed_trace_pre_horizon_silence`, `law1_freeze_pre_horizon_silence`.
 - **Law 2 (`Safety` / Irreversibility):** `law2_poison_irreversible`, `law2_poison_no_effects`, `law2_lockdown_irreversible`, `law2_armed_irreversible`, `law2_armed_never_authorizes_hot`, `fed_armed_monotone`, `fed_duress_blocks_hot_quorum`, `fed_trace_duress_blocks_hot_quorum_forever`, `fed_applyCarrier_poison_inert`, `fed_applyCarrier_armed_monotone`, `fed_applyCarrier_all_armed_monotone`, `trace_poison_irreversible_and_zero_effects`, `trace_armed_never_authorizes_hot`, `law2_freeze_zero_effects`, `law2_freeze_armed_irreversible`, `law2_lockdown_escape_never_authorizes_hot`, `law2_lockdown_escape_poison_blocked`.
@@ -20,8 +20,9 @@ The verified policy kernel lives under `lean/` with zero Mathlib dependencies:
 ## Revision-five proof boundary
 
 The revision-five theorems cover the observation returned by a policy clock
-advance before cutoff, sticky Lockdown, the armed Hot gate, the Escape Lockdown
-gate, and conflicting authorization against the branch's journaled inputs.
+advance before cutoff, Refresh subordination under either PIN, sticky Lockdown,
+the armed Hot gate, the Escape Lockdown gate, and conflicting authorization
+against the branch's journaled inputs.
 Their premises concern the state and inputs passed into Lean. Rust supplies
 chain evidence, validates transactions and signatures, and implements transport,
 scheduling, persistence and broadcast. The mixed regression tests exercise

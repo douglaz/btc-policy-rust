@@ -28,6 +28,7 @@ fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut invocation = std::env::args().skip(1);
     if invocation.next().as_deref() == Some("--v2") {
+        std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
         std::process::exit(i32::from(policy_node::rev5::main(&invocation.collect::<Vec<_>>())));
     }
     let args: Vec<String> = std::env::args().skip(1).collect();

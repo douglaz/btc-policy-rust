@@ -338,7 +338,11 @@ fn fetch_healthz(host_port: &str, timeout: Duration) -> Result<StateSummary, Str
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    let limit = policy_fed::rev5::MAX_BODY;
+    stream.take((limit + 1) as u64).read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    if raw.len() > limit {
+        return Err("health response exceeds bound".into());
+    }
     let (_, body) = raw
         .split_once("\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response".to_string())?;

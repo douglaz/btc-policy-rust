@@ -106,6 +106,10 @@ def Candidate.close (c : Candidate) (cfg : Config) : Nat :=
 def State.pending (s : State) : List String :=
   (s.candidates.filter fun c => c.admitted && !c.refresh && !c.settled && s.wall ≤ c.expiry).map (·.id)
 
+def State.refreshBlocked (s : State) : Bool :=
+  !s.pending.isEmpty || s.candidates.any (fun c =>
+    !c.refresh && c.opened && s.wall < c.firstSeen + s.config.duressDelay)
+
 def State.observe (s : State) (code : String) (seen remaining deadline delay : Nat := 0) : Reply :=
   ⟨code, seen, remaining, deadline, s.locked, s.pending, delay, false⟩
 
@@ -116,7 +120,8 @@ def State.advance (s : State) (raw : Nat) : State :=
     locked := s.locked || s.cutoff.any (· ≤ now)
     charges := s.charges.filter (HotCharge.isActive s.config.hotWindow now)
     candidates := s.candidates.filter (fun c =>
-      now ≤ c.expiry || (c.duress && s.cutoff.any (fun t => now ≤ t + s.config.slack)))
+      now ≤ c.expiry ||
+        (!c.refresh && c.opened && now ≤ c.firstSeen + s.config.duressDelay + s.config.slack))
     channelNonces := s.channelNonces.filter (fun row => now ≤ row.2.2 + 300)
     channelAttempts := s.channelAttempts.filter (fun row => now < row.2 + 60) }
 
@@ -213,12 +218,12 @@ def State.admit (s : State) (input : Command) : State × Reply := Id.run do
   if s.candidates.length ≥ 1024 then return reject "capacity"
   let (s, verdict, delay) := if refresh then (s, "ok", 0) else s.chargePin input
   let reject := fun code => if refresh then (s, s.observe code)
-    else s.remember input false false (verdict == "ok" && input.pin == 2) code delay
+    else s.remember input false false (input.pin == 2) code delay
   if verdict != "ok" then return reject verdict
   if !input.present then return reject "preflight"
   if !refresh && input.expiry < s.wall + s.config.hold + s.config.slack then return reject "schedule"
   if refresh then
-    if !s.pending.isEmpty || s.cutoff.isSome then return reject "subordinated"
+    if s.refreshBlocked || s.cutoff.isSome then return reject "subordinated"
     if input.age < s.config.refreshAge then return reject "refresh_age"
     if s.config.refreshRate * input.size < input.fee then return reject "refresh_fee"
   else
@@ -238,7 +243,7 @@ def State.eligible (s : State) (c : Candidate) (escape : Bool) (elapsed : Nat) :
   c.admitted && c.opened && !c.settled && !s.poisoned && s.wall ≤ s.deadline c escape &&
     if escape then s.locked && c.duress && s.cutoff.isSome
     else !s.locked && s.cutoff.isNone && c.fireAt ≤ s.wall &&
-      (if c.refresh then s.pending.isEmpty else c.holdAt ≤ elapsed)
+      (if c.refresh then !s.refreshBlocked else c.holdAt ≤ elapsed)
 
 def Candidate.inputs (c : Candidate) (escape : Bool) : List String :=
   if escape then c.escapeCoins else c.coins

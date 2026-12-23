@@ -106,13 +106,13 @@ uint32_t policy_step(const struct policy_session *prior,
     return POLICY_OK;
 }
 
-uint32_t policy_summary(const struct policy_session *session, uint64_t now,
+uint32_t policy_summary(const struct policy_session *state, uint64_t now,
                         uint8_t **reply, size_t *reply_len) {
-    if (!session || !reply || !reply_len) return POLICY_MALFORMED;
+    if (!state || !reply || !reply_len) return POLICY_MALFORMED;
     *reply = NULL;
     *reply_len = 0;
 
-    lean_object *st = (lean_object *)session;
+    lean_object *st = (lean_object *)state;
     lean_inc(st);
     lean_object *bytes = policy_lean_summary(st, now);
     size_t sz = lean_sarray_size(bytes);
@@ -225,8 +225,8 @@ uint32_t policy_lockdown_escape(const struct policy_session *prior,
     return run_pair_transition(policy_lean_lockdown_escape, prior, req, req_len, next_session, reply, reply_len);
 }
 
-void policy_session_free(struct policy_session *session) {
-    if (session) lean_dec((lean_object *)session);
+void policy_session_free(struct policy_session *state) {
+    if (state) lean_dec((lean_object *)state);
 }
 
 void policy_bytes_free(uint8_t *bytes) {

@@ -13,13 +13,15 @@ theorem revision5_pre_horizon_silence (s : State) (now cutoff : Nat)
     ({ s with cutoff := some cutoff }.advance now).observe "ok" =
       ({ s with cutoff := none }.advance now).observe "ok" := by
   have notReached : ¬ cutoff ≤ max s.wall now := Nat.not_le.mpr before
-  simp [State.advance, State.observe, State.pending, notReached, List.filter_filter, Bool.and_assoc]
-  congr 1
-  apply List.filter_congr
-  intro row _
-  by_cases live : max s.wall now ≤ row.expiry
-  · simp [live]
-  · simp [live]
+  simp [State.advance, State.observe, State.pending, notReached]
+
+theorem revision5_open_intent_covers_refresh (s : State) (c : Candidate)
+    (resident : c ∈ s.candidates) (spend : c.refresh = false) (opened : c.opened = true)
+    (before : s.wall < c.firstSeen + s.config.duressDelay) : s.refreshBlocked = true := by
+  have covered : s.candidates.any (fun row =>
+      !row.refresh && row.opened && s.wall < row.firstSeen + s.config.duressDelay) = true := by
+    exact List.any_eq_true.mpr ⟨c, resident, by simp [spend, opened, before]⟩
+  simp [State.refreshBlocked, covered]
 
 theorem revision5_armed_blocks_hot (s : State) (c : Candidate) (elapsed cutoff : Nat)
     (armed : s.cutoff = some cutoff) :

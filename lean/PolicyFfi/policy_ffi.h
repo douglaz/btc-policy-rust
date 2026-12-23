@@ -24,14 +24,14 @@ void policy_stop(void);
 /* Create an immutable guardian NodeState from a 56-byte Policy frame. */
 uint32_t policy_create(const uint8_t *cfg, size_t cfg_len, struct policy_session **out_session);
 
-/* Pure persistent transition: prior session stays untouched (enabling O(1) rollback!). */
+/* Pure persistent transition: prior state stays untouched (enabling O(1) rollback!). */
 uint32_t policy_step(const struct policy_session *prior,
                      const uint8_t *act, size_t act_len,
                      struct policy_session **next_session,
                      uint8_t **reply, size_t *reply_len);
 
 /* Read canonical 23-byte state summary at wall time `now`. */
-uint32_t policy_summary(const struct policy_session *session, uint64_t now,
+uint32_t policy_summary(const struct policy_session *state, uint64_t now,
                         uint8_t **reply, size_t *reply_len);
 
 /* Verified CHN-19 Core dust threshold for any scriptPubKey byte slice. */
@@ -60,7 +60,7 @@ uint32_t policy_rev5_step(const struct policy_session *prior,
                           struct policy_session **next_session,
                           uint8_t **reply, size_t *reply_len);
 
-void policy_session_free(struct policy_session *session);
+void policy_session_free(struct policy_session *state);
 void policy_bytes_free(uint8_t *bytes);
 
 #endif
