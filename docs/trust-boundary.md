@@ -1,10 +1,22 @@
-# Trust Boundary (`btc-policy-rust`)
+# Trust boundary
 
-## Machine-Checked (Verified in Lean 4 Kernel)
-- Guardian policy state transitions, refusal ordering (`SPN-26`), fee-inclusive Hot caps, reorg budget non-amplification, pre-horizon `SILENCE`, irreversible `Poison`/`Lockdown`/`Armed`, `t`-of-`n` duress blocking quorum, `NCH-21` 512-byte carrier length, BIP-68 CSV recovery lock checks, Bitcoin Core script-specific dust, and BIP-143 preimage construction.
+Lean 4 checks properties of the policy transitions, including Hot budget and
+reorg accounting, pre-horizon observations, Lockdown, quorum, dust, and
+BIP-143 preimage construction. The [formal core](formal-core.md) lists the
+theorems and describes their scope.
 
-## Trusted Computing Base (Auditable, Minimal)
-- Lean 4.30.0 compiler/runtime (`libleanshared.so`) with `LEAN_ABORT_ON_PANIC=1`.
-- Thin C11 wire-bytes shim (`lean/PolicyFfi/shim.c`, <180 lines) and single-threaded Rust FFI owner (`crates/policy-ffi/`).
-- Memory-safe Rust (`#![forbid(unsafe_code)]`) crates: `policy-crypto` (Argon2id + pure-Rust `secp256k1` + `zeroize` + `subtle`), `policy-wal` (Encrypt-then-MAC hash-chained WAL), `policy-btc` (JSON-RPC + PSBT + P2WSH), `policy-fed` (carrier + pinned transport), `policy-node`, `policy-operator`, `policy-verify`.
-- Host OS kernel, RNG/secret files (`0o600`), and connected Bitcoin Core node (`bitcoind`).
+The native runtime supplies the evidence those transitions consume. Trust in
+end-to-end operation includes the following components.
+
+- The Lean compiler and runtime, C11 wire bridge, and Rust FFI owner thread.
+- Rust PSBT and manifest parsing, transaction assembly, guardian scheduling,
+  key and PIN custody, TLS and authorization, and WAL persistence.
+- Bitcoin Core for chain, prevout, and mempool observations and for transaction
+  validation. The Rust runtime uses these observations when asking Lean to
+  authorize release.
+- The operating system, random number generator, file permissions, and guardian
+  operator. A revision-five configuration generation is single-use and
+  signing keys are per enrollment.
+
+Pre-horizon timing and wire behavior are tested by the integration suites.
+Read the [security policy](../SECURITY.md) for deployment limits.

@@ -90,13 +90,16 @@ def main : IO UInt32 := do
       | none =>
           IO.eprintln s!"FAIL: missing required theorem {nm}"
           failed := true
-      | some _ =>
+      | some (.thmInfo _) =>
           let axioms ← collectAxioms nm
           for ax in axioms do
             if !allowedAxioms.contains ax then
               IO.eprintln s!"FAIL: forbidden axiom {ax} in {nm}"
               failed := true
           checkedReq := checkedReq + 1
+      | some _ =>
+          IO.eprintln s!"FAIL: required declaration is not a theorem {nm}"
+          failed := true
     let mut checkedDecls : Nat := 0
     for mod in env.header.modules, data in env.header.moduleData do
       let m := mod.module

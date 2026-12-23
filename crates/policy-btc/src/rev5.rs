@@ -140,6 +140,10 @@ impl Spend {
                 .get(&vault.user_pubkey)
                 .ok_or("missing user signature")?;
             if prevout.script_pubkey != vault.script_pubkey
+                || input
+                    .witness_script
+                    .as_ref()
+                    .is_some_and(|script| script != &vault.witness_script)
                 || input.sighash_type.unwrap_or(SIGHASH_ALL) != SIGHASH_ALL
                 || signature.last() != Some(&(SIGHASH_ALL as u8))
                 || input.final_script_witness.is_some()
@@ -369,7 +373,7 @@ pub fn active_block(
     previous: &Anchor,
     script: &[u8],
 ) -> Result<VaultBlock, String> {
-    let height = previous.height + 1;
+    let height = previous.height.checked_add(1).ok_or("watch height overflow")?;
     let hash = rpc.get_block_hash(height).map_err(|err| err.to_string())?;
     let value = rpc
         .call("getblock", json!([hash, 3]))

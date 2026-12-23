@@ -33,7 +33,7 @@ impl PeerPin {
     }
 }
 
-/// Session key material derived from peer PSK bound to both pinned peer identities.
+/// Connection key material derived from a peer PSK bound to both pinned peer identities.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PinnedChannel {
     #[zeroize(skip)]

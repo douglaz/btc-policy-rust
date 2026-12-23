@@ -124,6 +124,12 @@ impl PsbtV0 {
             if rev5 && !keys.insert(k.clone()) {
                 return Err(crate::rev5::error("duplicate PSBT global key"));
             }
+            if rev5
+                && ((k[0] == 0 && k.len() != 1)
+                    || (k[0] == 0xfb && (k.len() != 1 || v != [0; 4])))
+            {
+                return Err(crate::rev5::error("invalid PSBT global field"));
+            }
             if k == [PSBT_GLOBAL_UNSIGNED_TX] {
                 if unsigned_tx_bytes.is_some() {
                     return Err(BtcError::Protocol(
@@ -150,9 +156,9 @@ impl PsbtV0 {
                 let Some((k, v)) = read_kv(bytes, &mut cursor)? else {
                     break;
                 };
-                if rev5 && (!keys.insert(k.clone()) || k[0] == 0) {
+                if rev5 && (!keys.insert(k.clone()) || matches!(k[0], 0 | 0x07 | 0x08)) {
                     return Err(crate::rev5::error(
-                        "duplicate PSBT input key or non-witness UTXO",
+                        "duplicate PSBT input key or unsupported input field",
                     ));
                 }
                 if rev5
@@ -160,6 +166,7 @@ impl PsbtV0 {
                         PSBT_IN_WITNESS_UTXO => k.len() != 1,
                         PSBT_IN_PARTIAL_SIG => !matches!(k.len(), 34 | 66),
                         PSBT_IN_SIGHASH_TYPE => k.len() != 1 || v.len() != 4,
+                        PSBT_IN_WITNESS_SCRIPT => k.len() != 1,
                         _ => false,
                     }
                 {
@@ -172,15 +179,15 @@ impl PsbtV0 {
                         }
                         let amount = u64::from_le_bytes(v[0..8].try_into().unwrap());
                         let mut c = 8usize;
-                        let spk_len = read_compact_size(&v, &mut c)? as usize;
-                        if c + spk_len != v.len() {
+                        let spk_len = read_compact_size(&v, &mut c)?;
+                        if spk_len != (v.len() - c) as u64 {
                             return Err(BtcError::Protocol(
                                 "malformed PSBT witness_utxo script".into(),
                             ));
                         }
                         pin.witness_utxo = Some(TxOut {
                             amount,
-                            script_pubkey: v[c..c + spk_len].to_vec(),
+                            script_pubkey: v[c..].to_vec(),
                         });
                     }
                     PSBT_IN_PARTIAL_SIG if k.len() == 34 => {
@@ -198,16 +205,17 @@ impl PsbtV0 {
                     }
                     PSBT_IN_FINAL_SCRIPTWITNESS if k.len() == 1 => {
                         let mut c = 0usize;
-                        let count = read_compact_size(&v, &mut c)? as usize;
-                        if count > v.len() {
+                        let count = read_compact_size(&v, &mut c)?;
+                        if count > (v.len() - c) as u64 {
                             return Err(crate::rev5::error("invalid final witness element count"));
                         }
-                        let mut stack = Vec::with_capacity(count);
+                        let mut stack = Vec::with_capacity(count as usize);
                         for _ in 0..count {
-                            let len = read_compact_size(&v, &mut c)? as usize;
-                            if len > v.len().saturating_sub(c) {
+                            let len = read_compact_size(&v, &mut c)?;
+                            if len > (v.len() - c) as u64 {
                                 return Err(BtcError::Protocol("truncated final witness".into()));
                             }
+                            let len = len as usize;
                             stack.push(v[c..c + len].to_vec());
                             c += len;
                         }
@@ -256,19 +264,21 @@ fn write_kv(out: &mut Vec<u8>, key: &[u8], val: &[u8]) {
 }
 
 fn read_kv(bytes: &[u8], cursor: &mut usize) -> Result<Option<(Vec<u8>, Vec<u8>)>, BtcError> {
-    let klen = read_compact_size(bytes, cursor)? as usize;
+    let klen = read_compact_size(bytes, cursor)?;
     if klen == 0 {
         return Ok(None);
     }
-    if klen > bytes.len().saturating_sub(*cursor) {
+    if klen > (bytes.len() - *cursor) as u64 {
         return Err(BtcError::Protocol("truncated PSBT key".into()));
     }
+    let klen = klen as usize;
     let key = bytes[*cursor..*cursor + klen].to_vec();
     *cursor += klen;
-    let vlen = read_compact_size(bytes, cursor)? as usize;
-    if vlen > bytes.len().saturating_sub(*cursor) {
+    let vlen = read_compact_size(bytes, cursor)?;
+    if vlen > (bytes.len() - *cursor) as u64 {
         return Err(BtcError::Protocol("truncated PSBT value".into()));
     }
+    let vlen = vlen as usize;
     let val = bytes[*cursor..*cursor + vlen].to_vec();
     *cursor += vlen;
     Ok(Some((key, val)))
@@ -314,21 +324,26 @@ fn scan_legacy_tx_counts(raw: &[u8]) -> Result<(usize, usize), BtcError> {
         return Err(BtcError::Protocol("truncated legacy tx in PSBT".into()));
     }
     let mut c = 4usize; // version
-    let in_count = read_compact_size(raw, &mut c)? as usize;
+    let in_count = read_compact_size(raw, &mut c)?;
+    if in_count > ((raw.len() - c) / 41) as u64 {
+        return Err(crate::rev5::error("invalid unsigned transaction input count"));
+    }
     for _ in 0..in_count {
         c = c
             .checked_add(36)
             .ok_or_else(|| BtcError::Protocol("tx overflow".into()))?; // prevout
-        let slen = read_compact_size(raw, &mut c)? as usize;
-        c = c
-            .checked_add(slen + 4)
-            .ok_or_else(|| BtcError::Protocol("tx overflow".into()))?; // scriptSig + sequence
-        if c > raw.len() {
+        let slen = read_compact_size(raw, &mut c)?;
+        let remaining = raw.len() - c;
+        if remaining < 4 || slen > (remaining - 4) as u64 {
             return Err(BtcError::Protocol("truncated tx input in PSBT".into()));
         }
+        c += slen as usize + 4; // scriptSig + sequence
     }
-    let out_count = read_compact_size(raw, &mut c)? as usize;
-    Ok((in_count, out_count))
+    let out_count = read_compact_size(raw, &mut c)?;
+    if out_count > ((raw.len() - c) / 9) as u64 {
+        return Err(crate::rev5::error("invalid unsigned transaction output count"));
+    }
+    Ok((in_count as usize, out_count as usize))
 }
 
 #[cfg(test)]

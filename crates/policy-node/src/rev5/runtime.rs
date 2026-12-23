@@ -229,7 +229,7 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         .map_err(|err| fail(64, err))?;
     let info = rpc
         .get_blockchain_info()
-        .map_err(|err| fail(120, format!("backend check failed: {err}")))?;
+        .map_err(|_| fail(120, "backend check failed"))?;
     let chain = if manifest.network == "bitcoin" {
         "main"
     } else {
@@ -307,6 +307,7 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         stale_alerts: BTreeMap::new(),
         anchor: None,
         coins: BTreeMap::new(),
+        escape_authority: BTreeMap::new(),
     };
     Ok(Ready {
         listener,
@@ -375,9 +376,21 @@ struct State {
     stale_alerts: BTreeMap<u16, (u64, u64, usize)>,
     anchor: Option<Anchor>,
     coins: BTreeMap<String, u64>,
+    escape_authority: BTreeMap<String, u64>,
 }
 
 impl State {
+    fn protected_vault_amount(&self) -> Option<u64> {
+        self.coins
+            .values()
+            .chain(
+                self.escape_authority.iter().filter_map(|(coin, amount)| {
+                    (!self.coins.contains_key(coin)).then_some(amount)
+                }),
+            )
+            .try_fold(0u64, |sum, amount| sum.checked_add(*amount))
+    }
+
     fn poison(&mut self, command: &Command) {
         self.poisoned = true;
         self.sends.clear();
@@ -399,7 +412,7 @@ impl State {
         let expected = decide(&self.engine, false)?;
         if !write
             || (command.kind == "release" && expected.code != "release")
-            || (command.kind == "channel" && expected.code != "ok")
+            || (command.kind == "channel" && expected.code == "channel_quota")
             || (command.kind == "receipt"
                 && matches!(expected.code.as_str(), "new" | "derive" | "stale"))
         {
@@ -423,13 +436,17 @@ impl State {
                 return Err(reason);
             }
         }
-        let decision = decide(&self.engine, true)?;
+        let decision = decide(&self.engine, true).map_err(|reason| {
+            self.poison(command);
+            reason
+        })?;
         self.locked = decision.locked_down;
         Ok(decision)
     }
 }
 
 struct Runtime {
+    pin_work: Mutex<()>,
     rpc: BitcoinRpcClient,
     manifest: Manifest,
     checked: CheckedManifest,
@@ -538,6 +555,17 @@ impl Runtime {
             return Ok(response(&gate.code));
         }
         let refreshing = req.escape().is_none();
+        let pin_work = if refreshing {
+            None
+        } else {
+            let Ok(permit) = self.pin_work.try_lock() else {
+                return Ok(Reply::json(
+                    429,
+                    json!({"status": "RATE_LIMITED", "retry_after_secs": 1}),
+                ));
+            };
+            Some(permit)
+        };
         if relayed && !refreshing {
             let mut receipt = command.clone();
             receipt.kind = "receipt".into();
@@ -582,15 +610,11 @@ impl Runtime {
                         req.policy_version(),
                     ))
                 });
-                command.coins = primary
-                    .tx
-                    .inputs
-                    .iter()
-                    .map(|coin| format!("{}:{}", display_prev(coin), coin.prev_vout))
-                    .collect();
+                command.coins = outpoints(primary);
                 command.present = true;
                 command.hot_charge = *hot_charge;
                 if let Some(escape) = escape {
+                    command.escape_coins = outpoints(escape);
                     command.escape_amount = self.escape_amount(escape);
                     command.vault_amount = escape.prevouts.iter().map(|out| out.amount).sum();
                 }
@@ -635,6 +659,7 @@ impl Runtime {
             }
             decision
         };
+        drop(pin_work);
         if decision.delay > 0 {
             thread::sleep(Duration::from_secs(decision.delay.min(5)));
         }
@@ -751,6 +776,12 @@ impl Runtime {
                 true
             }
             "channel_replay" => return reject("REPLAYED_NONCE"),
+            "channel_quota" => {
+                return Ok(Reply::json(
+                    429,
+                    json!({"status": "RATE_LIMITED", "retry_after_secs": 30}),
+                ))
+            }
             "ok" => false,
             _ => return reject("MALFORMED_JSON"),
         };
@@ -899,6 +930,15 @@ impl Runtime {
             _ => Reply::empty(500),
         })
     }
+}
+
+fn outpoints(spend: &Spend) -> Vec<String> {
+    spend
+        .tx
+        .inputs
+        .iter()
+        .map(|coin| format!("{}:{}", display_prev(coin), coin.prev_vout))
+        .collect()
 }
 
 fn replaceable(spend: &Spend) -> bool {
@@ -1132,7 +1172,7 @@ impl Runtime {
             state.anchor = Some(anchor);
             return Ok(());
         };
-        for _ in anchor.height..tip.blocks.min(anchor.height + 50) {
+        for _ in anchor.height..tip.blocks.min(anchor.height.saturating_add(50)) {
             let block = active_block(&self.rpc, &anchor, script)?;
             let mut state = self.state();
             for spend in block.spends {
@@ -1224,29 +1264,50 @@ impl Runtime {
             let mut command = self.command("release");
             command.id = id.clone();
             command.present = true;
-            if locked {
+            let escape_anchor = if locked {
                 let tip = self
                     .rpc
                     .call("getbestblockhash", json!([]))
                     .map_err(|err| err.to_string())?;
                 let state = self.state();
-                if state
+                let Some(anchor) = state
                     .anchor
                     .as_ref()
-                    .is_none_or(|anchor| tip.as_str() != Some(&anchor.hash))
-                {
+                    .filter(|anchor| tip.as_str() == Some(&anchor.hash))
+                else {
                     continue;
-                }
-                command.vault_amount = state.coins.values().sum();
+                };
+                let Some(amount) = state.protected_vault_amount() else {
+                    continue;
+                };
+                command.vault_amount = amount;
                 command.escape_amount = self.escape_amount(&spend);
                 command.fee = spend.fee;
                 command.size = spend.upper_vsize(&self.checked.vault.script);
-            }
-            if let Some(raw) = self.assemble(&id, &spend, &command)? {
+                Some(anchor.clone())
+            } else {
+                None
+            };
+            if let Some(raw) = self.assemble(&id, &spend, &command, escape_anchor.as_ref())? {
                 let raw = hex::encode(raw);
                 if self.rpc.test_mempool_accept(&raw).unwrap_or(false) {
+                    if let Some(anchor) = &escape_anchor {
+                        let tip = self
+                            .rpc
+                            .call("getbestblockhash", json!([]))
+                            .map_err(|err| err.to_string())?;
+                        if tip.as_str() != Some(&anchor.hash) {
+                            continue;
+                        }
+                    }
                     // A fresh policy check fences assembly against a concurrent Duress latch.
                     let mut state = self.state();
+                    if escape_anchor.as_ref().is_some_and(|anchor| {
+                        state.anchor.as_ref() != Some(anchor)
+                            || state.protected_vault_amount() != Some(command.vault_amount)
+                    }) {
+                        continue;
+                    }
                     let decision = state.apply(
                         &Command {
                             now: wall(),
@@ -1266,8 +1327,29 @@ impl Runtime {
         Ok(())
     }
 
-    fn assemble(&self, id: &str, spend: &Spend, command: &Command) -> Result<Option<Vec<u8>>> {
+    fn assemble(
+        &self,
+        id: &str,
+        spend: &Spend,
+        command: &Command,
+        escape_anchor: Option<&Anchor>,
+    ) -> Result<Option<Vec<u8>>> {
         let mut state = self.state();
+        if escape_anchor.is_some_and(|anchor| {
+            state.anchor.as_ref() != Some(anchor)
+                || state.protected_vault_amount() != Some(command.vault_amount)
+                || spend
+                    .tx
+                    .inputs
+                    .iter()
+                    .zip(&spend.prevouts)
+                    .any(|(coin, expected)| {
+                        let outpoint = format!("{}:{}", display_prev(coin), coin.prev_vout);
+                        state.coins.get(&outpoint) != Some(&expected.amount)
+                    })
+        }) {
+            return Ok(None);
+        }
         let Some(candidate) = state.candidates.get(id) else {
             return Ok(None);
         };
@@ -1306,6 +1388,13 @@ impl Runtime {
                 candidate.partials[input].insert(self.local, der);
             }
             candidate.released = true;
+            if escape_anchor.is_some() {
+                state.escape_authority.extend(
+                    outpoints(spend)
+                        .into_iter()
+                        .zip(spend.prevouts.iter().map(|out| out.amount)),
+                );
+            }
             for body in bodies {
                 self.queue(&mut state, "partial", body, decision.release_until);
             }
@@ -1351,6 +1440,7 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
         salt,
     } = ready;
     let runtime = Arc::new(Runtime {
+        pin_work: Mutex::new(()),
         rpc,
         manifest,
         checked,

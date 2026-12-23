@@ -17,7 +17,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-argon2 = "0.5"
+argon2 = { version = "0.5", features = ["zeroize"] }
 hex = "0.4"
 hmac = "0.12"
 serde = { version = "1.0", features = ["derive"] }

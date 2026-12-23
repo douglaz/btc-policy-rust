@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 
 /// Upper bound on any single Bitcoin Core JSON-RPC response body (8 MiB).
 pub const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BtcError {
@@ -147,10 +148,8 @@ impl BitcoinRpcClient {
         stream.flush().map_err(|e| BtcError::Network(e.to_string()))?;
 
         let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .map_err(|e| BtcError::Network(e.to_string()))?;
+        let mut header_budget = MAX_RPC_HEADER_BYTES;
+        let status_line = read_rpc_line(&mut reader, &mut header_budget)?;
         let status: u16 = status_line
             .split_whitespace()
             .nth(1)
@@ -161,25 +160,31 @@ impl BitcoinRpcClient {
         let mut content_length: Option<usize> = None;
         let mut chunked = false;
         loop {
-            let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .map_err(|e| BtcError::Network(e.to_string()))?;
+            let line = read_rpc_line(&mut reader, &mut header_budget)?;
             let t = line.trim();
             if t.is_empty() {
                 break;
             }
             if let Some((k, v)) = t.split_once(':') {
                 if k.eq_ignore_ascii_case("content-length") {
-                    content_length = v.trim().parse().ok();
-                } else if k.eq_ignore_ascii_case("transfer-encoding")
-                    && v.to_ascii_lowercase().contains("chunked")
-                {
+                    if content_length.is_some() {
+                        return Err(BtcError::Protocol("duplicate RPC content length".into()));
+                    }
+                    content_length = Some(v.trim().parse().map_err(|_| {
+                        BtcError::Protocol("invalid RPC content length".into())
+                    })?);
+                } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                    if chunked || !v.trim().eq_ignore_ascii_case("chunked") {
+                        return Err(BtcError::Protocol("unsupported RPC transfer encoding".into()));
+                    }
                     chunked = true;
                 }
             }
         }
 
+        if chunked && content_length.is_some() {
+            return Err(BtcError::Protocol("ambiguous RPC response framing".into()));
+        }
         let body_bytes = if chunked {
             read_chunked_bounded(&mut reader, MAX_RPC_RESPONSE_BYTES)?
         } else if let Some(len) = content_length {
@@ -390,13 +395,23 @@ pub fn verified_bip143_sighash(
         .map_err(|e| BtcError::Ffi(e.to_string()))
 }
 
+fn read_rpc_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<String, BtcError> {
+    let mut line = String::new();
+    let length = reader.take(*budget as u64)
+        .read_line(&mut line)
+        .map_err(|err| BtcError::Network(err.to_string()))?;
+    *budget -= length;
+    if !line.ends_with("\r\n") {
+        return Err(BtcError::Protocol("incomplete or oversized RPC header".into()));
+    }
+    Ok(line)
+}
+
 fn read_chunked_bounded<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>, BtcError> {
     let mut out = Vec::new();
+    let mut framing_budget = MAX_RPC_HEADER_BYTES;
     loop {
-        let mut size_line = String::new();
-        reader
-            .read_line(&mut size_line)
-            .map_err(|e| BtcError::Network(e.to_string()))?;
+        let size_line = read_rpc_line(reader, &mut framing_budget)?;
         let hex_len = size_line.trim().split(';').next().unwrap_or("");
         let chunk_len = usize::from_str_radix(hex_len, 16)
             .map_err(|_| BtcError::Protocol("invalid chunk size".into()))?;
@@ -415,6 +430,9 @@ fn read_chunked_bounded<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<
         reader
             .read_exact(&mut crlf)
             .map_err(|e| BtcError::Network(e.to_string()))?;
+        if crlf != *b"\r\n" {
+            return Err(BtcError::Protocol("invalid RPC chunk ending".into()));
+        }
     }
     Ok(out)
 }

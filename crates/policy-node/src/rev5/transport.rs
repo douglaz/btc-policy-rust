@@ -119,7 +119,11 @@ impl DeadlineSocket {
     }
 
     pub fn renew(&mut self) {
-        self.deadline = Instant::now() + TLS_TIMEOUT;
+        self.renew_for(TLS_TIMEOUT);
+    }
+
+    pub fn renew_for(&mut self, timeout: Duration) {
+        self.deadline = Instant::now() + timeout;
     }
 
     pub fn cork(&self, enabled: bool) -> io::Result<()> {

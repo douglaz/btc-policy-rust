@@ -39,3 +39,16 @@ without a certificate can use this header for reads.
 The mixed regtest exercises two Rust and three pure-Lean guardians in each
 endpoint form. The routable run checks TLS negotiation, certificate bindings,
 route admission, and a confirmed spend relayed through the mixed federation.
+
+Use the built binaries from a separate Protocol v2 revision-five Lean
+reference checkout with F74 support. The harness also uses that checkout's
+`tests/node` fixtures and Nix development environment. On Linux with user
+namespaces enabled, run both profiles from this repository:
+
+```sh
+export BTC_POLICY_LEAN_REF_BIN="$(realpath ../btc-policy-lean/.lake/build/bin)"
+nix develop --no-update-lock-file --command bash tests/regtest/mixed_federation.sh
+```
+
+The harness looks for Bitcoin Core's `bitcoind` in `PATH`. Set `BITCOIND_BIN`
+to use a specific binary.

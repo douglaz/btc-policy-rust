@@ -2,7 +2,7 @@ import PolicyCore.Provenance
 
 namespace PolicyCore
 
-/-- Formal ceremony configuration model checked at vault sealing time. -/
+/-- Formal ceremony configuration checked at vault sealing time. -/
 structure CeremonyParams where
   threshold : Nat
   totalGuardians : Nat

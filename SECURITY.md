@@ -1,20 +1,24 @@
-# Security Policy (`btc-policy-rust`)
+# Security policy
 
-## Experimental Status
+This experimental Bitcoin soft vault is intended for regtest. Keep real funds
+outside the test ceremonies. The legacy binaries refuse mainnet and revision-five
+guardian startup requires the explicit `--pilot-mainnet` flag for Bitcoin mainnet.
 
-This repository is experimental, pre-mainnet software implementing Protocol v2 (schema revision 5) of the Bitcoin Policy soft vault in **Lean 4 + Rust**. It has not undergone an external cryptographic or security audit. **Do not use it with real mainnet funds.**
+## Scope
 
-Both `btc-policy-node-rs` and `btc-policy-operator-rs` explicitly refuse `network = "mainnet"` (`V9` gate).
+- The [formal core](docs/formal-core.md) describes the Lean 4 state machines,
+  the audited theorems, and their premises. The C11 bridge hands each transition
+  to one FFI owner thread. Lean receives discrete PIN verdicts.
+- Guardian keys and PIN verifiers are held in memory. The revision-five guardian
+  uses a single-use configuration generation and refuses to resume a used
+  generation. Its WAL is encrypted and authenticated. The baseline replay
+  detects invalid records and partial-record truncation. Detecting rollback to
+  a complete authenticated prefix requires a separately trusted head.
+- Revision-five routable links use TLS 1.3 with manifest-bound roles. See the
+  [transport guide](docs/revision-five-transport.md) for access rules.
+- The SILENCE theorem covers discrete Lean observations under its premises.
+  The pre-horizon checks in the loopback suites exercise observable behavior.
+  Timing across hosts and the effects of local scheduling are outside that proof.
 
-## Security Boundaries & Guarantees
-
-1. **Formal Policy Core (`lean/`):**
-   - Zero-Mathlib Lean 4.30.0 executable kernel (`PolicyCore` + `BtcCodec`) checked by 61 audited theorems (`PolicyAudit` + `leanchecker --fresh`, standard axioms only, zero `sorry`) and 19 planted negative-control mutations (`tools/check-controls.py`).
-2. **FFI & Secret Isolation (`crates/policy-ffi/`, `crates/policy-crypto/`):**
-   - Raw PINs and secp256k1 private keys live strictly in Rust `ZeroizeOnDrop` buffers (`#![forbid(unsafe_code)]`) and **never cross into the Lean runtime**.
-   - All Lean FFI calls execute on a single dedicated OS thread with `LEAN_ABORT_ON_PANIC=1`.
-3. **Fail-Closed Persistence (`crates/policy-wal/`):**
-   - Encrypted, hash-chained WAL (`0o600`, `fsync`). Any tamper, truncation, or key mismatch latches permanent `Poison` (`DUR-9`).
-4. **Out of Scope / Known Limits:**
-   - Pure-Rust `secp256k1` scalar multiplication has not been side-channel audited against local power/cache-timing attackers; use hardware custody before any production deployment.
-   - Pre-horizon `SILENCE` is formally proved for the discrete observational model and empirically measured on loopback HTTP (`f22_silence.rs`), not proved against hardware timing channels.
+The [trust boundary](docs/trust-boundary.md) lists the components relied on by
+the running guardian.

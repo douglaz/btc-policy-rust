@@ -25,12 +25,10 @@ fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
         .collect()
 }
 
-mod rev5;
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut invocation = std::env::args().skip(1);
     if invocation.next().as_deref() == Some("--v2") {
-        std::process::exit(i32::from(rev5::main(&invocation.collect::<Vec<_>>())));
+        std::process::exit(i32::from(policy_node::rev5::main(&invocation.collect::<Vec<_>>())));
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode = "serve".to_string();

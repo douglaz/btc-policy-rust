@@ -2,16 +2,9 @@
 # Exercise mixed revision-five guardians over loopback and routable transports.
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
-work=${BTC_POLICY_M1_WORK:-"$repo/../btc-policy-rust-m1"}
-work=$(realpath -m -- "$work")
-reference=${BTC_POLICY_LEAN_REF_BIN:-"$work/lean-ref/.lake/build/bin"}
-reference=$(realpath -- "$reference")
+reference=$(realpath -- "${BTC_POLICY_LEAN_REF_BIN:?set this to the pure-Lean reference build bin directory}")
 source=$(cd -- "$reference/../../.." && pwd)
-bitcoind=$(realpath -- "${BITCOIND_BIN:-/run/current-system/sw/bin/bitcoind}")
-mkdir -p -- "$work/tmp" "$work/cargo" "$work/cache"
-export TMPDIR="$work/tmp"
-export CARGO_HOME=${CARGO_HOME:-"$work/cargo"}
-export XDG_CACHE_HOME=${XDG_CACHE_HOME:-"$work/cache"}
+bitcoind=$(realpath -- "${BITCOIND_BIN:-$(command -v bitcoind)}")
 cd -- "$repo"
 cargo build --locked -p policy-node -p policy-operator -p policy-verify
 binaries=$(realpath -- "${CARGO_TARGET_DIR:-"$repo/target"}/debug")
@@ -19,10 +12,11 @@ for name in btc-policy-node btc-policy-operator btc-policy-verify; do
     test -x "$reference/$name"
 done
 test -x "$bitcoind"
-private=$(mktemp -d -- "$work/mixed.XXXXXXXX")
+private=$(mktemp -d)
+trap 'rmdir -- "$private"' EXIT
 # The mount point and all cache paths live in the work folder. The private PID namespace
 # provides a final cleanup fence when either the test or its supervising unit is interrupted.
-exec nix develop "path:$source" --no-update-lock-file --command \
+nix develop "path:$source" --no-update-lock-file --command \
     unshare --user --map-root-user --mount --propagation private --net --pid \
     --fork --kill-child --forward-signals \
     bash -eu -c '

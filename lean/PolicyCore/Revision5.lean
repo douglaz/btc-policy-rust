@@ -44,6 +44,7 @@ structure Command where
   pin : Nat
   expiry : Nat
   coins : List String
+  escapeCoins : List String
   fee : Nat
   hotCharge : Nat
   age : Nat
@@ -57,6 +58,7 @@ structure Candidate where
   id : String
   escape : String
   coins : List String
+  escapeCoins : List String
   nonce : String
   carrier : String
   signature : String
@@ -82,6 +84,7 @@ structure State where
   candidates : List Candidate := []
   charges : List HotCharge := []
   channelNonces : List (Nat × String × Nat) := []
+  channelAttempts : List (Nat × Nat) := []
   released : List (String × Bool × String) := []
   pinFailures : List Nat := []
   pinLockedUntil : Nat := 0
@@ -114,21 +117,22 @@ def State.advance (s : State) (raw : Nat) : State :=
     charges := s.charges.filter (HotCharge.isActive s.config.hotWindow now)
     candidates := s.candidates.filter (fun c =>
       now ≤ c.expiry || (c.duress && s.cutoff.any (fun t => now ≤ t + s.config.slack)))
-    channelNonces := s.channelNonces.filter (fun row => now ≤ row.2.2 + 300) }
+    channelNonces := s.channelNonces.filter (fun row => now ≤ row.2.2 + 300)
+    channelAttempts := s.channelAttempts.filter (fun row => now < row.2 + 60) }
 
 def State.noteHolder (s : State) (c : Candidate) (peer : Nat) : State :=
   if c.opened || c.holders.contains peer || c.expiry ≤ s.wall then s
   else
     let holders := peer :: c.holders
     let opened := s.config.threshold ≤ holders.length
-    let cutoff := if opened && c.duress then
-      let initial := c.firstSeen + s.config.duressDelay
-      let cap := s.candidates.foldl (fun limit candidate =>
-        if candidate.admitted && !candidate.refresh && !candidate.settled && s.wall ≤ candidate.close s.config then
-          min limit (candidate.fireAt - s.config.epsilon)
-        else limit) initial
-      some (max s.wall (min cap (s.cutoff.getD cap)))
-    else s.cutoff
+    let initial := c.firstSeen + s.config.duressDelay
+    let cap := s.candidates.foldl (fun limit candidate =>
+      if candidate.admitted && !candidate.refresh && !candidate.settled && s.wall ≤ candidate.close s.config then
+        min limit (candidate.fireAt - s.config.epsilon)
+      else limit) initial
+    let cutoff := if opened && (c.duress || s.cutoff.isSome)
+      then some (max s.wall (min cap (s.cutoff.getD cap)))
+      else s.cutoff
     let candidates := s.candidates.map fun row =>
       if row.nonce == c.nonce then { row with holders, opened } else row
     { s with
@@ -172,7 +176,8 @@ def State.remember (s : State) (input : Command) (refresh admitted duress : Bool
   let fireAt := s.wall + if refresh then 0 else s.config.hold
   let firstSeen := min s.wall input.seen
   let c : Candidate := {
-    id := input.id, escape := input.escape, coins := input.coins, nonce := input.nonce
+    id := input.id, escape := input.escape, coins := input.coins,
+    escapeCoins := input.escapeCoins, nonce := input.nonce
     signature := input.signature, carrier := input.carrier, expiry := input.expiry
     firstSeen, fireAt, holdAt := input.elapsed + 1000 * s.config.hold
     duress, holders := [s.config.selfId], opened := refresh, refresh, admitted }
@@ -235,8 +240,11 @@ def State.eligible (s : State) (c : Candidate) (escape : Bool) (elapsed : Nat) :
     else !s.locked && s.cutoff.isNone && c.fireAt ≤ s.wall &&
       (if c.refresh then s.pending.isEmpty else c.holdAt ≤ elapsed)
 
+def Candidate.inputs (c : Candidate) (escape : Bool) : List String :=
+  if escape then c.escapeCoins else c.coins
+
 def State.maySign (s : State) (c : Candidate) (escape : Bool) (id : String) : Bool :=
-  c.coins.all fun point => !(s.released.any fun (prior, branch, owner) =>
+  (c.inputs escape).all fun point => !(s.released.any fun (prior, branch, owner) =>
     point == prior && branch == escape && owner != id)
 
 def State.release (s : State) (input : Command) : State × Reply := Id.run do
@@ -248,7 +256,7 @@ def State.release (s : State) (input : Command) : State × Reply := Id.run do
   if escape && (input.escapeAmount * 100 < input.vaultAmount * s.config.coverage ||
       input.fee < input.size * s.config.escapeFloor) then return reject "waiting"
   if !s.maySign c escape input.id then return reject "equivocation"
-  let entries := c.coins.filterMap fun point =>
+  let entries := (c.inputs escape).filterMap fun point =>
     let row := (point, escape, input.id)
     if s.released.contains row then none else some row
   let next := { s with released := entries ++ s.released }
@@ -256,6 +264,9 @@ def State.release (s : State) (input : Command) : State × Reply := Id.run do
 
 def State.channel (s : State) (input : Command) : State × Reply := Id.run do
   let some peer := input.peer | return (s, s.observe "unknown_sender")
+  if s.channelAttempts.countP (fun row => row.1 == peer) ≥ 600 then
+    return (s, s.observe "channel_quota")
+  let s := { s with channelAttempts := (peer, s.wall) :: s.channelAttempts }
   if input.timestamp + 300 < s.wall || s.wall + 60 < input.timestamp then return (s, s.observe "stale")
   if s.channelNonces.any (fun (sender, nonce, _) => sender == peer && nonce == input.nonce) then
     return (s, s.observe "channel_replay")

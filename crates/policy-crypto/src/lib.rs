@@ -9,7 +9,7 @@ pub mod ceremony;
 pub mod custody;
 pub mod secp256k1;
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use hmac::{Hmac, Mac};
 use policy_ffi::PinVerdict;
 use sha2::{Digest, Sha256};
@@ -69,8 +69,8 @@ impl PinSlots {
             params,
             normal_salt,
             duress_salt,
-            normal_digest,
-            duress_digest,
+            normal_digest: *normal_digest,
+            duress_digest: *duress_digest,
         })
     }
 
@@ -87,8 +87,8 @@ impl PinSlots {
         let Ok(cand_duress) = derive_argon2(self.params, &pin_buf, &self.duress_salt) else {
             return PinVerdict::Invalid;
         };
-        let normal_ok: bool = cand_normal.ct_eq(&self.normal_digest).into();
-        let duress_ok: bool = cand_duress.ct_eq(&self.duress_digest).into();
+        let normal_ok: bool = (*cand_normal).ct_eq(&self.normal_digest).into();
+        let duress_ok: bool = (*cand_duress).ct_eq(&self.duress_digest).into();
         if duress_ok {
             PinVerdict::Duress
         } else if normal_ok {
@@ -99,14 +99,31 @@ impl PinSlots {
     }
 }
 
-fn derive_argon2(params: KdfParams, pin: &[u8], salt: &[u8; 16]) -> Result<[u8; 32], &'static str> {
+fn derive_argon2(
+    params: KdfParams,
+    pin: &[u8],
+    salt: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, &'static str> {
     let p = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
         .map_err(|_| "invalid Argon2id params")?;
-    let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, p);
-    let mut out = Zeroizing::new([0u8; 32]);
-    a2.hash_password_into(pin, salt, &mut *out)
-        .map_err(|_| "Argon2id hashing failed")?;
-    Ok(*out)
+    stretch_pin(p, pin, salt).map_err(|_| "Argon2id hashing failed")
+}
+
+fn stretch_pin(
+    params: Params,
+    password: &[u8],
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, argon2::Error> {
+    let mut memory = Zeroizing::new(Vec::new());
+    let blocks = params.block_count();
+    memory
+        .try_reserve_exact(blocks)
+        .map_err(|_| argon2::Error::MemoryTooMuch)?;
+    memory.resize(blocks, Block::default());
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut output = Zeroizing::new([0; 32]);
+    argon.hash_password_into_with_memory(password, salt, &mut *output, &mut *memory)?;
+    Ok(output)
 }
 
 /// RAM-only 256-bit guardian signing key (zeroized automatically on drop).

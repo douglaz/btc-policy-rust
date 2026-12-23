@@ -1,6 +1,6 @@
-mod http;
+pub(crate) mod http;
 mod runtime;
-mod transport;
+pub(crate) mod transport;
 
 use policy_crypto::rev5::{Key, Pins};
 use policy_fed::rev5::{read_public_file, GuardianConfig, MAX_BODY};

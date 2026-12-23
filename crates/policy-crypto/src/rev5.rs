@@ -1,4 +1,4 @@
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::Params;
 use hmac::{Hmac, Mac};
 use k256::ecdsa::{
     signature::hazmat::{PrehashSigner, PrehashVerifier},
@@ -143,12 +143,7 @@ pub struct Pins {
 fn stretch(weak: bool, password: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
     let (memory, time, lanes) = if weak { (32, 1, 1) } else { (65536, 3, 4) };
     let params = Params::new(memory, time, lanes, Some(32)).map_err(|err| err.to_string())?;
-    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut data = Zeroizing::new([0; 32]);
-    argon
-        .hash_password_into(password, salt, &mut *data)
-        .map_err(|err| err.to_string())?;
-    Ok(data)
+    super::stretch_pin(params, password, salt).map_err(|err| err.to_string())
 }
 
 fn pin_message(weak: bool, pin: &[u8], salt: &[u8; 16]) -> Result<Zeroizing<[u8; 48]>, String> {

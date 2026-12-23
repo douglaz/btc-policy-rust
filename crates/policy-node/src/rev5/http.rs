@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-const HEADER_LIMIT: usize = 16 * 1024;
+pub(crate) const HEADER_LIMIT: usize = 16 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Reply {
@@ -69,7 +69,7 @@ pub enum Route {
     Events(u64),
 }
 
-fn line(reader: &mut impl BufRead, remaining: &mut usize) -> Option<String> {
+pub(crate) fn line(reader: &mut impl BufRead, remaining: &mut usize) -> Option<String> {
     if *remaining == 0 {
         return None;
     }
@@ -208,11 +208,13 @@ fn exchange<R: Read>(
     }
 }
 
-pub fn serve_plain(mut stream: TcpStream, handler: impl FnOnce(Route, &[u8]) -> Reply) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+pub fn serve_plain(stream: TcpStream, handler: impl FnOnce(Route, &[u8]) -> Reply) {
+    let Ok(mut stream) = DeadlineSocket::new(stream, Instant::now() + IO_TIMEOUT) else {
+        return;
+    };
     let mut reader = BufReader::new(&mut stream);
     if let Some(reply) = exchange(&mut reader, None, |_| {}, handler) {
+        stream.renew_for(IO_TIMEOUT);
         let _ = stream.write_all(reply.header().as_bytes());
         let _ = stream.write_all(&reply.body);
     }
@@ -253,8 +255,7 @@ pub fn serve_tls<'a>(
 pub fn post_plain(endpoint: SocketAddr, body: &[u8]) -> Option<(u16, Value)> {
     let timeout = Duration::from_millis(800);
     let stream = TcpStream::connect_timeout(&endpoint, timeout).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
+    let stream = DeadlineSocket::new(stream, Instant::now() + timeout).ok()?;
     post(stream, &endpoint.to_string(), body)
 }
 

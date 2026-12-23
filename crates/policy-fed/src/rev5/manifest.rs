@@ -563,7 +563,7 @@ pub struct ConfigMember {
 
 impl GuardianConfig {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let cfg: Self = toml::from_str(text).map_err(|err| err.message().to_owned())?;
+        let cfg: Self = toml::from_str(text).map_err(|_| "invalid guardian TOML")?;
         if !cfg.pin_attempt_budget.valid()
             || !cfg.allowlist.contains(&cfg.escape_descriptor)
             || cfg.hold_secs >= cfg.max_commitment_age_secs

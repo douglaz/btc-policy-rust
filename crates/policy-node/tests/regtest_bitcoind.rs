@@ -80,8 +80,6 @@ fn live_bitcoind_regtest_cooperative_and_csv_recovery_settlement() {
             "-listen=0",
             "-txindex=1",
             "-fallbackfee=0.0001",
-            "-rpcuser=reguser",
-            "-rpcpassword=regpass",
             &format!("-rpcport={rpc_port}"),
             &format!("-port={p2p_port}"),
             &format!("-datadir={}", datadir.display()),
@@ -92,27 +90,29 @@ fn live_bitcoind_regtest_cooperative_and_csv_recovery_settlement() {
         .spawn()
         .expect("spawn bitcoind -regtest");
 
-    let _guard = BitcoindGuard { child, datadir };
+    let guard = BitcoindGuard { child, datadir };
+    let cookie = guard.datadir.join("regtest/.cookie");
     let host_port = format!("127.0.0.1:{rpc_port}");
-    let rpc = BitcoinRpcClient::with_credentials(&host_port, "reguser", "regpass", None);
 
     // Wait for bitcoind RPC readiness
-    let mut ready = false;
-    for _ in 0..60 {
-        if rpc.get_blockchain_info().is_ok() {
-            ready = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-    assert!(ready, "bitcoind -regtest did not become ready");
+    let rpc = (0..60)
+        .find_map(|_| {
+            if let Ok(rpc) = BitcoinRpcClient::from_cookie_file(&host_port, &cookie, None) {
+                if rpc.get_blockchain_info().is_ok() {
+                    return Some(rpc);
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+            None
+        })
+        .expect("bitcoind regtest RPC ready");
 
     // Create miner wallet and mine 101 mature coinbase blocks
     let _ = rpc
         .call("createwallet", json!(["miner"]))
         .expect("create miner wallet");
     let miner_rpc =
-        BitcoinRpcClient::with_credentials(&host_port, "reguser", "regpass", Some("miner"));
+        BitcoinRpcClient::from_cookie_file(&host_port, &cookie, Some("miner")).unwrap();
     let miner_addr = miner_rpc
         .call("getnewaddress", json!(["", "bech32"]))
         .unwrap()

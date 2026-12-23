@@ -172,9 +172,9 @@ mod tests {
             "network": "regtest",
             "bind": "127.0.0.1:8781",
             "kdf_profile": "test_fast",
-            "seed_file": "/tmp/s",
-            "normal_pin_file": "/tmp/n",
-            "duress_pin_file": "/tmp/d",
+            "seed_file": "seed",
+            "normal_pin_file": "normal-pin",
+            "duress_pin_file": "duress-pin",
             "typo_field": true,
             "policy": {
                 "hot_max_tx": 50000, "hot_max_window": 100000, "hot_window_secs": 3600,

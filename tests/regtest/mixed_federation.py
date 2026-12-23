@@ -274,7 +274,7 @@ def loopback(core, inventory):
 
 def routable(core, inventory):
     """Check F74 on live mixed guardians and prove a signed request relays over TLS."""
-    host = "10.83.0.1"
+    host = "192.0.2.1"
     subprocess.run(["ip", "address", "add", f"{host}/32", "dev", "lo"], check=True, timeout=10)
     folder = ROOT / "routable"
     folder.mkdir(mode=0o700)

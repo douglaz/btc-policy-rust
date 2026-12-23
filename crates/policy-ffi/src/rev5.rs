@@ -48,6 +48,8 @@ pub struct Command {
     pub pin: u8,
     pub expiry: u64,
     pub coins: Vec<String>,
+    #[serde(default)]
+    pub escape_coins: Vec<String>,
     pub fee: u64,
     pub hot_charge: u64,
     pub age: u64,

@@ -66,6 +66,7 @@ fn certificate(key: &Ed25519KeyPair, proof: &[u8; 64]) -> Vec<u8> {
 }
 
 fn parse(der: &[u8]) -> Option<X509Certificate<'_>> {
+    canonical_der_headers(der, 0).ok()?;
     let ([], certificate) = X509CertificateParser::new()
         .with_deep_parse_extensions(false)
         .parse(der)
@@ -107,12 +108,15 @@ fn ed25519(cert: &X509Certificate<'_>) -> Option<[u8; 32]> {
     spki.subject_public_key.data.as_ref().try_into().ok()
 }
 
-fn canonical_der_headers(bytes: &[u8]) -> der::Result<()> {
+fn canonical_der_headers(bytes: &[u8], depth: usize) -> der::Result<()> {
+    if depth > 16 {
+        return Err(der::ErrorKind::Overlength.into());
+    }
     let mut reader = SliceReader::new(bytes)?;
     while !reader.is_finished() {
         let field = AnyRef::decode(&mut reader)?;
         if field.tag().is_constructed() {
-            canonical_der_headers(field.value())?;
+            canonical_der_headers(field.value(), depth + 1)?;
         }
     }
     Ok(())
@@ -122,8 +126,6 @@ fn binding(der: &[u8]) -> Option<([u8; 32], [u8; 64])> {
     if der.len() != CERTIFICATE_LEN {
         return None;
     }
-    // Check the DER framing even in fields that carry no authority.
-    canonical_der_headers(der).ok()?;
     let cert = parse(der)?;
     let [ext] = cert.extensions() else {
         return None;

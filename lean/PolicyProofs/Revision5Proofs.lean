@@ -33,7 +33,7 @@ theorem revision5_escape_requires_lockdown (s : State) (c : Candidate) (elapsed 
 
 theorem revision5_conflicting_authority_rejected (s : State) (c : Candidate)
     (branch : Bool) (point prior id : String) (different : prior ≠ id)
-    (spends : point ∈ c.coins) (released : (point, branch, prior) ∈ s.released) :
+    (spends : point ∈ c.inputs branch) (released : (point, branch, prior) ∈ s.released) :
     s.maySign c branch id = false := by
   cases allowed : s.maySign c branch id with
   | false => rfl

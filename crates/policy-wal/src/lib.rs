@@ -167,6 +167,8 @@ pub enum WalEntry {
         fee: u64,
         verdict: PinVerdict,
         now: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sighash: Option<[u8; 32]>,
     },
     Tick {
         now: u64,
@@ -184,6 +186,12 @@ pub enum WalEntry {
     Carrier {
         tag: u8,
         cutoff_at: u64,
+    },
+    Authority {
+        txid: Vec<u8>,
+        digest: [u8; 32],
+        tx_class: TxClass,
+        hot_charge: u64,
     },
     Revision5 { command: policy_ffi::rev5::Command },
     Poison,
@@ -206,12 +214,14 @@ impl WalEntry {
                 fee: *fee,
                 verdict: *verdict,
                 now: *now,
+                sighash: None,
             },
             Action::Tick { now } => WalEntry::Tick { now: *now },
             Action::ChainReorg {
                 new_height,
                 evicted_txids,
                 now,
+                ..
             } => WalEntry::ChainReorg {
                 new_height: *new_height,
                 evicted_txids: evicted_txids.clone(),
@@ -231,6 +241,7 @@ impl WalEntry {
                 fee,
                 verdict,
                 now,
+                ..
             } => Some(Action::SignRequest {
                 txid: txid.clone(),
                 tx_class: *tx_class,
@@ -250,7 +261,7 @@ impl WalEntry {
                 now: *now,
             }),
             WalEntry::Freeze { .. } => None,
-            WalEntry::Carrier { .. } | WalEntry::Revision5 { .. } => None,
+            WalEntry::Carrier { .. } | WalEntry::Authority { .. } | WalEntry::Revision5 { .. } => None,
             WalEntry::Poison => Some(Action::Poison),
         }
     }
@@ -261,6 +272,7 @@ pub struct EncryptedWal {
     key: WalKey,
     next_seq: u64,
     tip_hash: [u8; 32],
+    append_failed: bool,
 }
 
 impl std::fmt::Debug for EncryptedWal {
@@ -284,6 +296,7 @@ impl EncryptedWal {
                     key,
                     next_seq: 0,
                     tip_hash: GENESIS_CHAIN_HASH,
+                    append_failed: false,
                 },
                 Vec::new(),
             ));
@@ -360,6 +373,7 @@ impl EncryptedWal {
                 key,
                 next_seq: expected_seq,
                 tip_hash: prev_hash,
+                append_failed: false,
             },
             entries,
         ))
@@ -367,6 +381,9 @@ impl EncryptedWal {
 
     /// Encrypt, authenticate, append, and `fsync` a single WAL entry.
     pub fn append(&mut self, entry: &WalEntry) -> Result<u64, WalError> {
+        if self.append_failed {
+            return Err(WalError::Io("append disabled after a failed WAL write".into()));
+        }
         let plaintext = Zeroizing::new(
             serde_json::to_vec(entry).map_err(|e| WalError::Codec(e.to_string()))?,
         );
@@ -375,6 +392,9 @@ impl EncryptedWal {
         }
 
         let seq = self.next_seq;
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or(WalError::CorruptOrTampered("sequence overflow"))?;
         let nonce = derive_nonce(&self.key, seq, &self.tip_hash);
         let ciphertext = self.key.xor_stream(&nonce, &plaintext);
         let tag = self.key.compute_mac(seq, &self.tip_hash, &nonce, &ciphertext);
@@ -393,13 +413,13 @@ impl EncryptedWal {
             .append(true)
             .open(&self.path)
             .map_err(|e| WalError::Io(e.to_string()))?;
-        file.write_all(&frame)
-            .map_err(|e| WalError::Io(e.to_string()))?;
-        file.sync_data()
-            .map_err(|e| WalError::Io(e.to_string()))?;
+        if let Err(err) = file.write_all(&frame).and_then(|()| file.sync_data()) {
+            self.append_failed = true;
+            return Err(WalError::Io(err.to_string()));
+        }
 
         self.tip_hash = chain_hash(seq, &self.tip_hash, &nonce, &tag);
-        self.next_seq = seq + 1;
+        self.next_seq = next_seq;
         Ok(seq)
     }
 

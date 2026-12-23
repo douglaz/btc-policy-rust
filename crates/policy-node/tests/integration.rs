@@ -563,7 +563,7 @@ fn wal_restart_replay_and_dur9_tamper_poison() {
                 fee: 1_000,
                 pin: "pin-n".into(),
                 now: 1000,
-                sighash_hex: None,
+                sighash_hex: Some(hex::encode([0x31; 32])),
             })
             .unwrap();
         assert!(resp.obs.accepted);
@@ -588,6 +588,10 @@ fn wal_restart_replay_and_dur9_tamper_poison() {
         assert_eq!(summary.pending_count, 1);
         assert_eq!(summary.remaining_hot_budget, 59_000);
         assert!(!summary.poisoned);
+        let receipt = reopened.handle_tick(1600).unwrap().receipts.pop().unwrap();
+        let signature = hex::decode(receipt.ecdsa_sig_der_hex).unwrap();
+        let pubkey = hex::decode(receipt.guardian_pubkey_hex).unwrap();
+        assert!(policy_crypto::rev5::verify(&pubkey, &[0x31; 32], &signature));
     }
 
     // Tamper 1 byte in encrypted WAL -> DUR-9 fail-closed latches permanent Poison in Lean!
