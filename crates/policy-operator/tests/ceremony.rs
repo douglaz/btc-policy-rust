@@ -566,6 +566,12 @@ fn ceremony_json_follows_the_strict_profile() {
     ] {
         ceremony.refuses(&text, "duplicate name");
     }
+    let zero = spec.replace("\"max_derivation_index\":2", "\"max_derivation_index\":-0");
+    let assembled = ceremony.assemble(&zero, "signed-zero").unwrap();
+    ceremony.endorse(&assembled);
+    seal(&assembled).unwrap();
+    let manifest = fs::read_to_string(assembled.join("sealed/manifest.json")).unwrap();
+    assert!(manifest.contains("\"max_derivation_index\": 0"));
     ceremony.refuses_change(|spec| spec["policy"]["note"] = json!(1), "unknown field");
     let input = ceremony.root.join("bytes.json");
     fs::write(&input, [b"{\"network\":\"", &[0xff][..], b"\"}"].concat()).unwrap();
@@ -591,6 +597,8 @@ fn a_guardian_applies_the_integer_bound_to_its_toml() {
     );
     // The offline readers apply the same bound to the JSON manifest.
     let manifest = fs::read_to_string(sealed.join("manifest.json")).unwrap();
+    fs::write(sealed.join("manifest.json"), format!("\u{b}{manifest}")).unwrap();
+    assert!(read_ceremony(&sealed).is_err());
     let above = manifest.replace(&EXACT.to_string(), &(EXACT + 1).to_string());
     fs::write(sealed.join("manifest.json"), above).unwrap();
     let refused = read_ceremony(&sealed).err().unwrap();

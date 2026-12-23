@@ -56,10 +56,11 @@ impl Held {
         Ok(manifest)
     }
 
-    fn endorse(&self, template: &str, pilot: bool) -> Result<String> {
+    fn endorse(&self, template: &[u8], pilot: bool) -> Result<String> {
         if template.len() > CONFIG_LIMIT {
             return Err(fail(10, "the endorsement template exceeds its size limit"));
         }
+        let template = std::str::from_utf8(template).map_err(|err| fail(64, err))?;
         let cfg = GuardianConfig::parse(template).map_err(|err| (10, err))?;
         if !cfg.is_public_template() {
             return Err(fail(144, "the endorsement template holds a credential: it must be the public unsigned template"));
@@ -244,9 +245,7 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
         let mut stream = stream.map_err(|err| fail(141, err))?;
         let request = receive(&stream);
         let response = match request.as_ref().map(|bytes| bytes.as_slice()) {
-            Ok([b'e', pilot @ (0 | 1), text @ ..]) => std::str::from_utf8(text)
-                .map_err(|err| fail(64, err))
-                .and_then(|text| held.endorse(text, *pilot == 1)),
+            Ok([b'e', pilot @ (0 | 1), text @ ..]) => held.endorse(text, *pilot == 1),
             Ok([b's', pilot @ (0 | 1), text @ ..]) => {
                 let ready = std::str::from_utf8(text)
                     .map_err(|err| fail(64, err))

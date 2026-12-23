@@ -3,6 +3,7 @@
 use super::MAX_BODY;
 use serde::de::{DeserializeOwned, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
@@ -71,9 +72,55 @@ pub fn trimmed(text: &str) -> &str {
 /// every number an integer that needs no rounding. The typed decoder alone would not look inside
 /// a member that it is about to refuse for another reason, or bound a `u64`.
 pub fn artifact_json<T: DeserializeOwned>(text: &str) -> Result<T, String> {
-    serde_json::from_str::<Strict>(text)
-        .and_then(|Strict| serde_json::from_str(text))
+    let text = exact_numbers(text)?;
+    serde_json::from_str::<Strict>(&text)
+        .and_then(|Strict| serde_json::from_str(&text))
         .map_err(|err| err.to_string())
+}
+
+/// Check the number tokens before serde_json can round them. In particular, serde_json would
+/// report `-0` as a float, so give its integer decoder `0` with the same byte offsets.
+fn exact_numbers(text: &str) -> Result<Cow<'_, str>, String> {
+    let mut tokens = text.bytes().enumerate().peekable();
+    let mut normalized = Cow::Borrowed(text);
+    while let Some((start, byte)) = tokens.next() {
+        match byte {
+            b'"' => {
+                while let Some((_, byte)) = tokens.next() {
+                    match byte {
+                        b'\\' => {
+                            tokens.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let mut end = start + 1;
+                while let Some((index, _)) = tokens.next_if(|(_, byte)| {
+                    matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'E' | b'-' | b'+')
+                }) {
+                    end = index + 1;
+                }
+                let number = &text[start..end];
+                if number.contains(['.', 'e', 'E']) {
+                    return Err("number has a fraction or exponent".into());
+                }
+                if !number
+                    .parse::<i64>()
+                    .is_ok_and(|value| value.unsigned_abs() <= MAX_INTEGER)
+                {
+                    return Err("invalid integer or integer outside the exact JSON range".into());
+                }
+                if number == "-0" {
+                    normalized.to_mut().replace_range(start..start + 1, " ");
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(normalized)
 }
 
 struct Strict;
@@ -148,7 +195,7 @@ mod tests {
     fn artifact_numbers_and_names_are_strict_at_every_depth() {
         let read = |text: &str| artifact_json::<Value>(text).is_ok();
         for text in [
-            r#"{"a": 9007199254740991, "b": [-9007199254740991, 0, {"a": null}]}"#,
+            r#"{"a": 9007199254740991, "b": [-9007199254740991, -0, {"a": null}]}"#,
             r#"[{"a": true}, {"a": "9007199254740992"}]"#,
         ] {
             assert!(read(text), "{text}");
@@ -161,12 +208,17 @@ mod tests {
             "1e0",
             "1E2",
             "0.5",
+            "-0.0",
+            "-0e0",
+            "-00",
             "01",
         ] {
             for text in [token.to_owned(), format!(r#"{{"a": [{{"b": {token}}}]}}"#)] {
                 assert!(!read(&text), "{text}");
             }
         }
+        assert_eq!(artifact_json::<u64>("-0"), Ok(0));
+        assert_eq!(artifact_json::<String>(r#""\"-0""#), Ok("\"-0".into()));
         for text in [
             r#"{"a": 1, "a": 1}"#,
             r#"[{"b": {"a": 1, "\u0061": 2}}]"#,

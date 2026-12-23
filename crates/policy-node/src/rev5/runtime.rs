@@ -171,7 +171,7 @@ const GENERATION: &str = "user.btc-policy.generation.v1";
 fn open_generation(
     path: &Path,
     allow_durable: bool,
-) -> StartResult<(File, Zeroizing<String>, bool)> {
+) -> StartResult<(File, Zeroizing<Vec<u8>>, bool)> {
     use rustix::fs::{self, Mode, OFlags, XattrFlags};
     use rustix::io::Errno;
     let fd = fs::open(
@@ -209,10 +209,10 @@ fn open_generation(
         1 => true,
         _ => return Err(fail(122, "invalid configuration Lockdown attribute")),
     };
-    let mut text = Zeroizing::new(String::new());
+    let mut text = Zeroizing::new(Vec::with_capacity(CONFIG_LIMIT + 1));
     (&mut file)
         .take(CONFIG_LIMIT as u64 + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut text)
         .map_err(|err| fail(101, err))?;
     if text.len() > CONFIG_LIMIT {
         return Err(fail(101, "configuration exceeds its size limit"));
@@ -225,7 +225,8 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         return Err(fail(101, "configuration requires an absolute path"));
     }
     let (generation, text, locked) = open_generation(path, held.allow_durable)?;
-    let config = GuardianConfig::parse(&text).map_err(|err| fail(64, err))?;
+    let input = std::str::from_utf8(&text).map_err(|err| fail(101, err))?;
+    let config = GuardianConfig::parse(input).map_err(|err| fail(64, err))?;
     let manifest = held.check_local(&config, true, pilot)?;
     let checked = manifest.validate(true).map_err(|err| fail(64, err))?;
     let backend = config.backend().map_err(|err| fail(64, err))?;

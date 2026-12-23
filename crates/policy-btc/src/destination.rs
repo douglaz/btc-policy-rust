@@ -566,7 +566,9 @@ pub fn destination(text: &str, mainnet: bool, max_index: u32) -> Result<Destinat
                             return Err("extended key depth overflow".into());
                         }
                         let Some(child) = parent.child(index) else {
-                            break;
+                            // The script needs every key. The independence scan still needs the
+                            // other cosigners' keys at this index.
+                            continue;
                         };
                         child.point
                     }

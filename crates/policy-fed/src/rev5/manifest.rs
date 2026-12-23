@@ -428,7 +428,7 @@ pub fn canonical_der(text: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
-    let manifest: Manifest = artifact_json(trimmed(&read_public_file(path, MANIFEST_LIMIT)?))?;
+    let manifest: Manifest = artifact_json(&read_public_file(path, MANIFEST_LIMIT)?)?;
     manifest.validate(true)?;
     Ok(manifest)
 }

@@ -134,7 +134,7 @@ fn read_request(
     let mut remaining = HEADER_LIMIT;
     let first_line = line(reader, &mut remaining).map_err(unread)?;
     let fields: Vec<_> = first_line.split(' ').collect();
-    let [method, target, "HTTP/1.1" | "HTTP/1.0"] = fields.as_slice() else {
+    let [method, target, version @ ("HTTP/1.1" | "HTTP/1.0")] = fields.as_slice() else {
         return Err(bad());
     };
     // Only `/events` takes a query. On any other route a `?` belongs to an unknown path (`API-2`).
@@ -162,6 +162,7 @@ fn read_request(
         return Err(Some(Reply::empty(405)));
     }
     let mut length = None;
+    let mut chunked = false;
     let mut credentials = 0;
     let mut matched = false;
     loop {
@@ -174,19 +175,24 @@ fn read_request(
             || !name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
-            || name.eq_ignore_ascii_case("transfer-encoding")
         {
             return Err(bad());
         }
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if write || *version != "HTTP/1.1" || chunked || !value.eq_ignore_ascii_case("chunked")
+            {
+                return Err(bad());
+            }
+            chunked = true;
+        }
         if let Some(access) = admission.filter(|_| name.eq_ignore_ascii_case("authorization")) {
-            let value = value.trim_matches([' ', '\t']);
             credentials += 1;
             matched = access
                 .bearer
                 .is_some_and(|expected| bool::from(value.as_bytes().ct_eq(expected.as_bytes())));
         }
         if name.eq_ignore_ascii_case("content-length") {
-            let value = value.trim();
             if length.is_some()
                 || value.is_empty()
                 || !value.bytes().all(|byte| byte.is_ascii_digit())
@@ -195,6 +201,9 @@ fn read_request(
             }
             length = Some(value.parse::<usize>().unwrap_or(usize::MAX));
         }
+    }
+    if chunked && length.is_some() {
+        return Err(bad());
     }
     if let Some(access) = admission {
         let credential = credentials == 1 && matched;
@@ -482,10 +491,14 @@ mod tests {
             "Content-Length: 1\r\nContent-Length: 1",
             "Content-Length: +1",
             "Content-Length:",
+            "Transfer-Encoding:",
+            "Transfer-Encoding: chunked\r\nContent-Length: 1",
         ] {
             let head = format!("GET /healthz HTTP/1.1\r\n{field}\r\n\r\n");
             assert_eq!(answer(Stalled(head.as_bytes())).0, 400, "{field}");
         }
+        let chunked = b"GET /healthz HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(answer(Stalled(&chunked[..])), (200, served.into()));
 
         // On a socket: one reply, then the end of the stream, whether or not body bytes came. The
         // bytes here spell a second request, which must get no answer.

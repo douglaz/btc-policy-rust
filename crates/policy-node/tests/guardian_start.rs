@@ -81,7 +81,7 @@ impl Guardian {
         )
     }
 
-    fn start(&self, text: &str) -> (i32, String) {
+    fn start(&self, text: impl AsRef<[u8]>) -> (i32, String) {
         let path = self
             .folder
             .join(format!("{}.toml", hex::encode(random::<8>().unwrap())));
@@ -201,6 +201,9 @@ fn a_guardian_refuses_a_noncanonical_start_configuration() {
 
     let padded = |size: usize| format!("{filled}{}", "\n".repeat(size - filled.len()));
     let (code, message) = guardian.start(&padded(262_145));
+    assert_eq!(code, 101, "{message}");
+    assert!(message.contains("size limit"), "{message}");
+    let (code, message) = guardian.start(vec![0xff; 262_145]);
     assert_eq!(code, 101, "{message}");
     assert!(message.contains("size limit"), "{message}");
 
