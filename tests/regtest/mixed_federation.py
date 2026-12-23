@@ -348,13 +348,15 @@ def routable(core, inventory):
 
 def run():
     inventory = []
+    loopback_only = os.environ.get("BTC_POLICY_MIXED_ONLY") == "loopback"
     core = Core(ROOT, inventory)
     with core.running():
         children = [core.child]
         children.extend(loopback(core, inventory))
-        children.extend(routable(core, inventory))
+        if not loopback_only:
+            children.extend(routable(core, inventory))
     assert all(child.poll() is not None for child in children)
-    journey.log("All ten guardians across both ceremonies and bitcoind reaped")
+    journey.log(f"All {len(children) - 1} guardians and bitcoind reaped")
 
 
 if __name__ == "__main__":

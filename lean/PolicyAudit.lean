@@ -66,6 +66,11 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.law4_outputsAllowed_escape_mem
   , ``PolicyProofs.law3_recordSig_preserves_no_equivocation
   , ``PolicyProofs.law3_recordSig_monotone
+  , ``PolicyProofs.revision5_lockdown_irreversible
+  , ``PolicyProofs.revision5_pre_horizon_silence
+  , ``PolicyProofs.revision5_armed_blocks_hot
+  , ``PolicyProofs.revision5_escape_requires_lockdown
+  , ``PolicyProofs.revision5_conflicting_authority_rejected
   , ``PolicyProofs.exhibit_spn26_dual_fault_fee_first
   , ``PolicyProofs.exhibit_csv_144_accepts_and_rejects
   , ``PolicyProofs.exhibit_3of5_twin_pre_horizon_silence

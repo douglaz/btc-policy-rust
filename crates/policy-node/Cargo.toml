@@ -9,6 +9,8 @@ name = "btc-policy-node-rs"
 path = "src/main.rs"
 
 [dependencies]
+rustix.workspace = true
+base64.workspace = true
 hex.workspace = true
 policy-btc = { path = "../policy-btc" }
 policy-crypto = { path = "../policy-crypto" }

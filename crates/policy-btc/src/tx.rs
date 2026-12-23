@@ -249,3 +249,75 @@ mod tests {
         assert!(tx_signed.serialize_wire().len() > tx_signed.serialize_legacy().len());
     }
 }
+
+impl BitcoinTx {
+    pub(crate) fn deserialize_unsigned(bytes: &[u8]) -> Result<Self, BtcError> {
+        use crate::psbt::read_compact_size;
+        use crate::rev5::error;
+
+        fn take<'a>(
+            bytes: &'a [u8],
+            offset: &mut usize,
+            count: usize,
+        ) -> Result<&'a [u8], BtcError> {
+            let value = bytes
+                .get(*offset..)
+                .and_then(|rest| rest.get(..count))
+                .ok_or_else(|| error("truncated unsigned transaction"))?;
+            *offset += count;
+            Ok(value)
+        }
+        fn fixed<const N: usize>(bytes: &[u8], offset: &mut usize) -> Result<[u8; N], BtcError> {
+            Ok(take(bytes, offset, N)?
+                .try_into()
+                .expect("fixed field width"))
+        }
+        let mut offset = 0;
+        let version = u32::from_le_bytes(fixed(bytes, &mut offset)?);
+        let count = read_compact_size(bytes, &mut offset)? as usize;
+        if count == 0 || count > bytes.len() / 41 {
+            return Err(error("invalid unsigned transaction input count"));
+        }
+        let mut inputs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let prev_txid_le = fixed(bytes, &mut offset)?;
+            let prev_vout = u32::from_le_bytes(fixed(bytes, &mut offset)?);
+            if take(bytes, &mut offset, 1)? != [0] {
+                return Err(error("unsigned transaction scriptSig must be empty"));
+            }
+            let sequence = u32::from_le_bytes(fixed(bytes, &mut offset)?);
+            inputs.push(TxInput {
+                prev_txid_le,
+                prev_vout,
+                sequence,
+                script_sig: vec![],
+                witness: vec![],
+            });
+        }
+        let count = read_compact_size(bytes, &mut offset)? as usize;
+        if count == 0 || count > bytes.len() / 9 {
+            return Err(error("invalid unsigned transaction output count"));
+        }
+        let mut outputs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let amount = u64::from_le_bytes(fixed(bytes, &mut offset)?);
+            let length = read_compact_size(bytes, &mut offset)? as usize;
+            let script_pubkey = take(bytes, &mut offset, length)?.to_vec();
+            outputs.push(TxOut {
+                amount,
+                script_pubkey,
+            });
+        }
+        let locktime = u32::from_le_bytes(fixed(bytes, &mut offset)?);
+        let tx = Self {
+            version,
+            inputs,
+            outputs,
+            locktime,
+        };
+        if tx.serialize_legacy() != bytes {
+            return Err(error("unsigned transaction encoding is not canonical"));
+        }
+        Ok(tx)
+    }
+}

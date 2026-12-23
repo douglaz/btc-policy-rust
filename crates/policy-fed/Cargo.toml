@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+toml.workspace = true
+policy-btc = { path = "../policy-btc" }
+policy-crypto = { path = "../policy-crypto" }
 hex.workspace = true
 hmac.workspace = true
 policy-ffi = { path = "../policy-ffi" }

@@ -393,3 +393,5 @@ mod tests {
         assert_eq!(inbox.receive(&bad_wire), Err(FedError::InvalidMac));
     }
 }
+
+pub mod rev5;

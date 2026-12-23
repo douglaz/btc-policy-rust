@@ -20,6 +20,7 @@ const OP_1_BASE: u8 = 0x50; // OP_1 = 0x51 .. OP_16 = 0x60
 const OP_IF: u8 = 0x63;
 const OP_ELSE: u8 = 0x67;
 const OP_ENDIF: u8 = 0x68;
+const OP_VERIFY: u8 = 0x69;
 const OP_DROP: u8 = 0x75;
 const OP_CHECKSIG: u8 = 0xac;
 const OP_CHECKSIGVERIFY: u8 = 0xad;
@@ -103,31 +104,76 @@ impl VaultScript {
     pub fn compile_with_cold_recovery(
         user_pubkey: [u8; 33],
         threshold: u8,
-        mut guardian_pubkeys: Vec<[u8; 33]>,
+        guardian_pubkeys: Vec<[u8; 33]>,
         csv_blocks: u16,
         cold_threshold: u8,
         mut cold_pubkeys: Vec<[u8; 33]>,
     ) -> Result<Self, BtcError> {
+        cold_pubkeys.sort();
+        Self::compile_branches(
+            user_pubkey,
+            threshold,
+            guardian_pubkeys,
+            u32::from(csv_blocks),
+            cold_threshold,
+            cold_pubkeys,
+        )
+    }
+
+    /// Compile the revision-five time-based recovery branch in descriptor order.
+    pub fn compile_time_recovery(
+        user_pubkey: [u8; 33],
+        threshold: u8,
+        guardian_pubkeys: Vec<[u8; 33]>,
+        sequence: u32,
+        cold_pubkeys: Vec<[u8; 33]>,
+    ) -> Result<Self, BtcError> {
+        if !(0x0040_0001..=0x0040_ffff).contains(&sequence) || cold_pubkeys.len() != 3 {
+            return Err(BtcError::Protocol(
+                "invalid time-based recovery branch".into(),
+            ));
+        }
+        Self::compile_branches(
+            user_pubkey,
+            threshold,
+            guardian_pubkeys,
+            sequence,
+            2,
+            cold_pubkeys,
+        )
+    }
+
+    fn compile_branches(
+        user_pubkey: [u8; 33],
+        threshold: u8,
+        mut guardian_pubkeys: Vec<[u8; 33]>,
+        sequence: u32,
+        cold_threshold: u8,
+        cold_pubkeys: Vec<[u8; 33]>,
+    ) -> Result<Self, BtcError> {
         let n = guardian_pubkeys.len();
         let m = cold_pubkeys.len();
         if threshold == 0 || (threshold as usize) > n || n > 16 {
-            return Err(BtcError::Protocol("invalid guardian threshold/count".into()));
+            return Err(BtcError::Protocol(
+                "invalid guardian threshold/count".into(),
+            ));
         }
         if cold_threshold == 0 || (cold_threshold as usize) > m || m > 16 {
-            return Err(BtcError::Protocol("invalid cold recovery threshold/count".into()));
+            return Err(BtcError::Protocol(
+                "invalid cold recovery threshold/count".into(),
+            ));
         }
-        if csv_blocks == 0 {
+        if sequence == 0 {
             return Err(BtcError::Protocol("csv_blocks must be >= 1".into()));
         }
         guardian_pubkeys.sort();
-        cold_pubkeys.sort();
         for w in guardian_pubkeys.windows(2) {
             if w[0] == w[1] {
                 return Err(BtcError::Protocol("duplicate guardian pubkey".into()));
             }
         }
-        for w in cold_pubkeys.windows(2) {
-            if w[0] == w[1] {
+        for (index, key) in cold_pubkeys.iter().enumerate() {
+            if cold_pubkeys[..index].contains(key) {
                 return Err(BtcError::Protocol("duplicate cold recovery pubkey".into()));
             }
         }
@@ -143,9 +189,13 @@ impl VaultScript {
         ws.push(OP_1_BASE + (n as u8));
         ws.push(OP_CHECKMULTISIG);
         ws.push(OP_ELSE);
-        push_script_num(&mut ws, csv_blocks as i64);
+        push_script_num(&mut ws, i64::from(sequence));
         ws.push(OP_CHECKSEQUENCEVERIFY);
-        ws.push(OP_DROP);
+        ws.push(if sequence & (1 << 22) == 0 {
+            OP_DROP
+        } else {
+            OP_VERIFY
+        });
         ws.push(OP_1_BASE + cold_threshold);
         for c in &cold_pubkeys {
             push_data(&mut ws, c);
@@ -164,7 +214,7 @@ impl VaultScript {
             user_pubkey,
             threshold,
             guardian_pubkeys,
-            csv_blocks,
+            csv_blocks: sequence as u16,
             witness_script: ws,
             script_pubkey: spk,
         })
@@ -249,11 +299,7 @@ impl VaultScript {
     }
 
     /// Assemble the SegWit witness stack for the timelocked ELSE recovery branch.
-    pub fn assemble_recovery_witness(
-        &self,
-        user_der_sig: &[u8],
-        sighash_type: u8,
-    ) -> Vec<Vec<u8>> {
+    pub fn assemble_recovery_witness(&self, user_der_sig: &[u8], sighash_type: u8) -> Vec<Vec<u8>> {
         let mut user_sig = user_der_sig.to_vec();
         user_sig.push(sighash_type);
         vec![
@@ -264,14 +310,14 @@ impl VaultScript {
     }
 }
 
-fn push_data(script: &mut Vec<u8>, data: &[u8]) {
+pub(crate) fn push_data(script: &mut Vec<u8>, data: &[u8]) {
     let len = data.len();
     assert!(len <= 75, "vault script pushes <= 75 bytes");
     script.push(len as u8);
     script.extend_from_slice(data);
 }
 
-fn push_script_num(script: &mut Vec<u8>, val: i64) {
+pub(crate) fn push_script_num(script: &mut Vec<u8>, val: i64) {
     if val == 0 {
         script.push(OP_0);
         return;

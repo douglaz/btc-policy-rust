@@ -157,3 +157,5 @@ pub fn double_sha256(data: &[u8]) -> [u8; 32] {
     out.copy_from_slice(&second);
     out
 }
+
+pub mod rev5;

@@ -185,6 +185,7 @@ pub enum WalEntry {
         tag: u8,
         cutoff_at: u64,
     },
+    Revision5 { command: policy_ffi::rev5::Command },
     Poison,
 }
 
@@ -249,7 +250,7 @@ impl WalEntry {
                 now: *now,
             }),
             WalEntry::Freeze { .. } => None,
-            WalEntry::Carrier { .. } => None,
+            WalEntry::Carrier { .. } | WalEntry::Revision5 { .. } => None,
             WalEntry::Poison => Some(Action::Poison),
         }
     }

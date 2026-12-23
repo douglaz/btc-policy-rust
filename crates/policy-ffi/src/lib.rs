@@ -15,6 +15,11 @@ struct PolicySession(c_void);
 
 extern "C" {
     fn policy_start() -> u32;
+    fn policy_rev5_create(cfg: *const u8, cfg_len: usize, out: *mut *mut PolicySession) -> u32;
+    fn policy_rev5_step(
+        prior: *const PolicySession, act: *const u8, act_len: usize, next: *mut *mut PolicySession,
+        reply: *mut *mut u8, reply_len: *mut usize,
+    ) -> u32;
     fn policy_create(cfg: *const u8, cfg_len: usize, out: *mut *mut PolicySession) -> u32;
     fn policy_step(
         prior: *const PolicySession,
@@ -418,6 +423,7 @@ fn decode_summary(buf: &[u8]) -> Result<StateSummary, FfiError> {
 enum WorkerCmd {
     Create {
         cfg: Vec<u8>,
+        rev5: bool,
         tx: mpsc::SyncSender<Result<u64, FfiError>>,
     },
     Step {
@@ -425,6 +431,12 @@ enum WorkerCmd {
         act: Vec<u8>,
         commit: bool,
         tx: mpsc::SyncSender<Result<StepReply, FfiError>>,
+    },
+    Rev5Step {
+        id: u64,
+        act: Vec<u8>,
+        commit: bool,
+        tx: mpsc::SyncSender<Result<rev5::Reply, FfiError>>,
     },
     Summary {
         id: u64,
@@ -489,9 +501,10 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                 let mut sessions: HashMap<u64, *mut PolicySession> = HashMap::new();
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
-                        WorkerCmd::Create { cfg, tx } => {
+                        WorkerCmd::Create { cfg, rev5, tx } => {
                             let mut ptr: *mut PolicySession = std::ptr::null_mut();
-                            let rc = unsafe { policy_create(cfg.as_ptr(), cfg.len(), &mut ptr) };
+                            let create = if rev5 { policy_rev5_create } else { policy_create };
+                            let rc = unsafe { create(cfg.as_ptr(), cfg.len(), &mut ptr) };
                             if rc == 0 && !ptr.is_null() {
                                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                                 sessions.insert(id, ptr);
@@ -537,6 +550,19 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                                 unsafe { policy_session_free(next_ptr) };
                             }
                             let _ = tx.send(decode_step_reply(&bytes));
+                        }
+                        WorkerCmd::Rev5Step { id, act, commit, tx } => {
+                            let Some(&prior) = sessions.get(&id) else {
+                                let _ = tx.send(Err(FfiError::SessionNotFound));
+                                continue;
+                            };
+                            let result = rev5::invoke(prior, &act, commit).map(|(reply, next)| {
+                                if let Some(next) = next {
+                                    sessions.insert(id, next);
+                                }
+                                reply
+                            });
+                            let _ = tx.send(result);
                         }
                         WorkerCmd::Summary { id, now, tx } => {
                             let Some(&ptr) = sessions.get(&id) else {
@@ -696,6 +722,7 @@ impl PolicyEngine {
         rt.tx
             .send(WorkerCmd::Create {
                 cfg: config.encode(),
+                rev5: false,
                 tx,
             })
             .map_err(|_| FfiError::InitFailed(99))?;
@@ -863,3 +890,5 @@ pub fn recovery_sequence_matches_lock(csv_blocks: u32, n_sequence: u32) -> Resul
         .map_err(|_| FfiError::InitFailed(99))?;
     rx.recv().map_err(|_| FfiError::InitFailed(99))
 }
+
+pub mod rev5;

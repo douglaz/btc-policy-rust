@@ -43,6 +43,10 @@ fn print_usage() {
     println!(
         "Usage: btc-policy-operator-rs <command> [args...]\n\
          Commands:\n  \
+           key new --out FILE\n  \
+           ceremony assemble --spec FILE --out DIR\n  \
+           ceremony seal --assembly DIR\n  \
+           backup-verify-v2 DIR\n  \
            ceremony-assemble <network> <threshold> <user_pk_hex> <csv_blocks> <offers.json> <out_pkg.json>\n  \
            ceremony-seal <spec.json>\n  \
            backup-verify <descriptor-backup.json>\n  \
@@ -65,6 +69,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage();
         return Ok(());
+    }
+    use std::path::Path;
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["key", "new", "--out", path] => return Ok(policy_operator::rev5::key_new(Path::new(path))?),
+        ["ceremony", "assemble", "--spec", spec, "--out", path] => {
+            return Ok(policy_operator::rev5::assemble(Path::new(spec), Path::new(path))?);
+        }
+        ["ceremony", "seal", "--assembly", path] => return Ok(policy_operator::rev5::seal(Path::new(path))?),
+        ["backup-verify-v2", path] => {
+            let manifest = policy_operator::rev5::check_backup(Path::new(path))?;
+            println!("ok: sealed descriptor backup for {} on {}", manifest.manifest_hash, manifest.network);
+            return Ok(());
+        }
+        _ => {}
     }
     match args[0].as_str() {
         "ceremony-assemble" if args.len() == 7 => {

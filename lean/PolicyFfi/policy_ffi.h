@@ -54,6 +54,12 @@ uint32_t policy_lockdown_escape(const struct policy_session *prior,
                                 struct policy_session **next_session,
                                 uint8_t **reply, size_t *reply_len);
 
+uint32_t policy_rev5_create(const uint8_t *cfg, size_t cfg_len, struct policy_session **out_session);
+uint32_t policy_rev5_step(const struct policy_session *prior,
+                          const uint8_t *req, size_t req_len,
+                          struct policy_session **next_session,
+                          uint8_t **reply, size_t *reply_len);
+
 void policy_session_free(struct policy_session *session);
 void policy_bytes_free(uint8_t *bytes);
 

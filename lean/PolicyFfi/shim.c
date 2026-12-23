@@ -8,6 +8,8 @@ extern void lean_initialize_thread(void);
 extern void lean_finalize_thread(void);
 extern lean_obj_res initialize_policy_x2dkernel_PolicyFfi(uint8_t builtin);
 
+extern lean_obj_res policy_lean_rev5_create(lean_obj_arg cfg_bytes);
+extern lean_obj_res policy_lean_rev5_step(lean_obj_arg state, lean_obj_arg act_bytes);
 extern lean_obj_res policy_lean_create(lean_obj_arg cfg_bytes);
 extern lean_obj_res policy_lean_step(lean_obj_arg state, lean_obj_arg act_bytes);
 extern lean_obj_res policy_lean_summary(lean_obj_arg state, uint64_t now);
@@ -45,12 +47,13 @@ void policy_stop(void) {
     lean_finalize_thread();
 }
 
-uint32_t policy_create(const uint8_t *cfg, size_t cfg_len, struct policy_session **out_session) {
+static uint32_t create_session(lean_obj_res (*fn)(lean_obj_arg),
+    const uint8_t *cfg, size_t cfg_len, struct policy_session **out_session) {
     if (!out_session || !cfg) return POLICY_MALFORMED;
     *out_session = NULL;
     if (cfg_len > POLICY_MAX_FRAME) return POLICY_BOUNDS;
 
-    lean_object *opt = policy_lean_create(make_byte_array(cfg, cfg_len));
+    lean_object *opt = fn(make_byte_array(cfg, cfg_len));
     if (lean_is_scalar(opt)) {
         return POLICY_MALFORMED;
     }
@@ -59,6 +62,14 @@ uint32_t policy_create(const uint8_t *cfg, size_t cfg_len, struct policy_session
     lean_dec(opt);
     *out_session = (struct policy_session *)state;
     return POLICY_OK;
+}
+
+uint32_t policy_create(const uint8_t *cfg, size_t cfg_len, struct policy_session **out_session) {
+    return create_session(policy_lean_create, cfg, cfg_len, out_session);
+}
+
+uint32_t policy_rev5_create(const uint8_t *cfg, size_t cfg_len, struct policy_session **out_session) {
+    return create_session(policy_lean_rev5_create, cfg, cfg_len, out_session);
 }
 
 uint32_t policy_step(const struct policy_session *prior,
@@ -191,6 +202,13 @@ static uint32_t run_pair_transition(
     *reply = copy;
     *reply_len = sz;
     return POLICY_OK;
+}
+
+uint32_t policy_rev5_step(const struct policy_session *prior,
+                          const uint8_t *req, size_t req_len,
+                          struct policy_session **next_session,
+                          uint8_t **reply, size_t *reply_len) {
+    return run_pair_transition(policy_lean_rev5_step, prior, req, req_len, next_session, reply, reply_len);
 }
 
 uint32_t policy_freeze(const struct policy_session *prior,

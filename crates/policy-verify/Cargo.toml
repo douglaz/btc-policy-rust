@@ -9,6 +9,7 @@ name = "btc-policy-verify-rs"
 path = "src/main.rs"
 
 [dependencies]
+policy-fed = { path = "../policy-fed" }
 hex.workspace = true
 policy-btc = { path = "../policy-btc" }
 policy-crypto = { path = "../policy-crypto" }

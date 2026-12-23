@@ -2,6 +2,22 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+for path in Node Operator S25Core S25Proofs Verifier PolicyFfi/node.c PolicyFfi/secp.c PolicyFfi/v2_wire.c; do
+  if [[ -e "$ROOT/lean/$path" || -L "$ROOT/lean/$path" ]]; then
+    echo "Forbidden Lean source path: lean/$path" >&2
+    exit 1
+  fi
+done
+for crate in policy-crypto policy-wal policy-btc policy-fed policy-node policy-operator policy-verify; do
+  for name in lib main; do
+    path="$ROOT/crates/$crate/src/$name.rs"
+    if [[ -f "$path" ]] && ! grep -Fxq '#![forbid(unsafe_code)]' "$path"; then
+      echo "Missing unsafe-code prohibition: crates/$crate/src/$name.rs" >&2
+      exit 1
+    fi
+  done
+done
+
 export LEAN_ABORT_ON_PANIC=1
 export TMPDIR="${TMPDIR:-/tmp}"
 mkdir -p "$TMPDIR"

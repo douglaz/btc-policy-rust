@@ -12,7 +12,7 @@
 use crate::tx::{push_compact_size, BitcoinTx};
 use crate::BtcError;
 use policy_ffi::TxOut;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const PSBT_MAGIC: [u8; 5] = [0x70, 0x73, 0x62, 0x74, 0xff];
 const PSBT_GLOBAL_UNSIGNED_TX: u8 = 0x00;
@@ -53,7 +53,11 @@ impl PsbtV0 {
         out.extend_from_slice(&PSBT_MAGIC);
 
         // Global map
-        write_kv(&mut out, &[PSBT_GLOBAL_UNSIGNED_TX], &self.unsigned_tx_bytes);
+        write_kv(
+            &mut out,
+            &[PSBT_GLOBAL_UNSIGNED_TX],
+            &self.unsigned_tx_bytes,
+        );
         out.push(0x00); // end global map
 
         // Input maps
@@ -97,35 +101,70 @@ impl PsbtV0 {
     }
 
     pub fn deserialize(bytes: &[u8]) -> Result<Self, BtcError> {
+        Self::decode(bytes, false)
+    }
+
+    pub(crate) fn deserialize_rev5(bytes: &[u8]) -> Result<Self, BtcError> {
+        Self::decode(bytes, true)
+    }
+
+    fn decode(bytes: &[u8], rev5: bool) -> Result<Self, BtcError> {
         if bytes.len() < 6 || bytes[0..5] != PSBT_MAGIC {
             return Err(BtcError::Protocol("invalid PSBT magic".into()));
         }
         let mut cursor = 5usize;
 
+        let mut keys = BTreeSet::new();
         // Parse global map
         let mut unsigned_tx_bytes: Option<Vec<u8>> = None;
         loop {
             let Some((k, v)) = read_kv(bytes, &mut cursor)? else {
                 break;
             };
+            if rev5 && !keys.insert(k.clone()) {
+                return Err(crate::rev5::error("duplicate PSBT global key"));
+            }
             if k == [PSBT_GLOBAL_UNSIGNED_TX] {
                 if unsigned_tx_bytes.is_some() {
-                    return Err(BtcError::Protocol("duplicate PSBT_GLOBAL_UNSIGNED_TX".into()));
+                    return Err(BtcError::Protocol(
+                        "duplicate PSBT_GLOBAL_UNSIGNED_TX".into(),
+                    ));
                 }
                 unsigned_tx_bytes = Some(v);
             }
         }
         let unsigned_tx_bytes = unsigned_tx_bytes
             .ok_or_else(|| BtcError::Protocol("missing PSBT_GLOBAL_UNSIGNED_TX".into()))?;
-        let (in_count, out_count) = scan_legacy_tx_counts(&unsigned_tx_bytes)?;
+        let (in_count, out_count) = if rev5 {
+            let tx = BitcoinTx::deserialize_unsigned(&unsigned_tx_bytes)?;
+            (tx.inputs.len(), tx.outputs.len())
+        } else {
+            scan_legacy_tx_counts(&unsigned_tx_bytes)?
+        };
 
         let mut inputs = Vec::with_capacity(in_count);
         for _ in 0..in_count {
             let mut pin = PsbtInput::default();
+            keys.clear();
             loop {
                 let Some((k, v)) = read_kv(bytes, &mut cursor)? else {
                     break;
                 };
+                if rev5 && (!keys.insert(k.clone()) || k[0] == 0) {
+                    return Err(crate::rev5::error(
+                        "duplicate PSBT input key or non-witness UTXO",
+                    ));
+                }
+                if rev5
+                    && match k[0] {
+                        PSBT_IN_WITNESS_UTXO => k.len() != 1,
+                        PSBT_IN_PARTIAL_SIG => !matches!(k.len(), 34 | 66),
+                        PSBT_IN_SIGHASH_TYPE => k.len() != 1 || v.len() != 4,
+                        _ => false,
+                    }
+                {
+                    return Err(crate::rev5::error("invalid PSBT input field"));
+                }
                 match k[0] {
                     PSBT_IN_WITNESS_UTXO if k.len() == 1 => {
                         if v.len() < 9 {
@@ -135,7 +174,9 @@ impl PsbtV0 {
                         let mut c = 8usize;
                         let spk_len = read_compact_size(&v, &mut c)? as usize;
                         if c + spk_len != v.len() {
-                            return Err(BtcError::Protocol("malformed PSBT witness_utxo script".into()));
+                            return Err(BtcError::Protocol(
+                                "malformed PSBT witness_utxo script".into(),
+                            ));
                         }
                         pin.witness_utxo = Some(TxOut {
                             amount,
@@ -158,10 +199,13 @@ impl PsbtV0 {
                     PSBT_IN_FINAL_SCRIPTWITNESS if k.len() == 1 => {
                         let mut c = 0usize;
                         let count = read_compact_size(&v, &mut c)? as usize;
+                        if count > v.len() {
+                            return Err(crate::rev5::error("invalid final witness element count"));
+                        }
                         let mut stack = Vec::with_capacity(count);
                         for _ in 0..count {
                             let len = read_compact_size(&v, &mut c)? as usize;
-                            if c + len > v.len() {
+                            if len > v.len().saturating_sub(c) {
                                 return Err(BtcError::Protocol("truncated final witness".into()));
                             }
                             stack.push(v[c..c + len].to_vec());
@@ -177,9 +221,25 @@ impl PsbtV0 {
 
         // Consume output maps
         for _ in 0..out_count {
-            while read_kv(bytes, &mut cursor)?.is_some() {}
+            keys.clear();
+            while let Some((key, value)) = read_kv(bytes, &mut cursor)? {
+                if rev5
+                    && (!keys.insert(key.clone())
+                        || (key[0] == 2
+                            && (value.len() < 4
+                                || value.len() % 4 != 0
+                                || !policy_crypto::rev5::point(&key[1..]))))
+                {
+                    return Err(crate::rev5::error(
+                        "duplicate PSBT output key or invalid public derivation",
+                    ));
+                }
+            }
         }
 
+        if rev5 && cursor != bytes.len() {
+            return Err(crate::rev5::error("trailing PSBT data"));
+        }
         Ok(Self {
             unsigned_tx_bytes,
             inputs,
@@ -200,13 +260,13 @@ fn read_kv(bytes: &[u8], cursor: &mut usize) -> Result<Option<(Vec<u8>, Vec<u8>)
     if klen == 0 {
         return Ok(None);
     }
-    if *cursor + klen > bytes.len() {
+    if klen > bytes.len().saturating_sub(*cursor) {
         return Err(BtcError::Protocol("truncated PSBT key".into()));
     }
     let key = bytes[*cursor..*cursor + klen].to_vec();
     *cursor += klen;
     let vlen = read_compact_size(bytes, cursor)? as usize;
-    if *cursor + vlen > bytes.len() {
+    if vlen > bytes.len().saturating_sub(*cursor) {
         return Err(BtcError::Protocol("truncated PSBT value".into()));
     }
     let val = bytes[*cursor..*cursor + vlen].to_vec();
@@ -214,7 +274,7 @@ fn read_kv(bytes: &[u8], cursor: &mut usize) -> Result<Option<(Vec<u8>, Vec<u8>)
     Ok(Some((key, val)))
 }
 
-fn read_compact_size(bytes: &[u8], cursor: &mut usize) -> Result<u64, BtcError> {
+pub(crate) fn read_compact_size(bytes: &[u8], cursor: &mut usize) -> Result<u64, BtcError> {
     if *cursor >= bytes.len() {
         return Err(BtcError::Protocol("unexpected EOF in compactSize".into()));
     }

@@ -10,3 +10,5 @@ import PolicyProofs.EscapeFreezeProofs
 import PolicyProofs.FreezeEscapeTraceProofs
 import PolicyProofs.EquivocationProofs
 import PolicyProofs.Exhibits
+
+import PolicyProofs.Revision5Proofs

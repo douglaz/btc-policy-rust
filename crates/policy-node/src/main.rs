@@ -25,7 +25,13 @@ fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
         .collect()
 }
 
+mod rev5;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut invocation = std::env::args().skip(1);
+    if invocation.next().as_deref() == Some("--v2") {
+        std::process::exit(i32::from(rev5::main(&invocation.collect::<Vec<_>>())));
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode = "serve".to_string();
     let mut config_file: Option<String> = None;
@@ -133,6 +139,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--help" | "-h" => {
                 println!(
                     "Usage:\n  \
+                     btc-policy-node-rs --v2 --enroll DIR\n  \
+                     btc-policy-node-rs --v2 --endorse DIR FILE\n  \
+                     btc-policy-node-rs --v2 --start DIR FILE\n  \
                      btc-policy-node-rs --enroll --node-id N [--seed-file FILE] [--out offer.json]\n  \
                      btc-policy-node-rs --endorse --node-id N [--seed-file FILE] --bundle endorsement.json [--out echo.json]\n  \
                      btc-policy-node-rs [--bind ADDR] [--wal PATH] [--seed-file FILE] [--hook BIN] [--rpc-host HOST:PORT --rpc-cookie FILE] [--peers h1:p1,h2:p2] [--tick-secs N] [--network regtest|signet|testnet4] [--node-id N]"

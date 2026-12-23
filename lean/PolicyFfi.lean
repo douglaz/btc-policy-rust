@@ -1,5 +1,6 @@
 import PolicyCore
 import BtcCodec
+import Lean.Data.Json.Parser
 
 namespace PolicyFfi
 
@@ -207,5 +208,29 @@ def policyLeanLockdownEscape (st : NodeState) (reqBytes : ByteArray) : NodeState
       let dp : DestinationPolicy := { allowlist := [], escapeScript := escScript }
       let res := stepLockdownEscape st dp txid outs fee now
       (res.state, encodeStepReply res)
+
+end PolicyFfi
+
+namespace PolicyFfi
+
+open Lean PolicyCore.Revision5
+
+private def jsonFromBytes (bytes : ByteArray) : Except String Json := do
+  let some text := String.fromUTF8? bytes | throw "invalid UTF-8"
+  Json.parse text
+
+@[export policy_lean_rev5_create]
+def rev5Create (bytes : ByteArray) : Option State :=
+  match jsonFromBytes bytes >>= fromJson? with
+  | .ok config => some { config }
+  | .error _ => none
+
+@[export policy_lean_rev5_step]
+def rev5Step (state : State) (bytes : ByteArray) : State × ByteArray :=
+  match jsonFromBytes bytes >>= fromJson? with
+  | .ok input =>
+    let (next, reply) := step state input
+    (next, (toJson reply).compress.toUTF8)
+  | .error _ => (state, ByteArray.empty)
 
 end PolicyFfi

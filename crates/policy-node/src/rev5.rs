@@ -1,0 +1,307 @@
+mod http;
+mod runtime;
+
+use policy_crypto::rev5::{Key, Pins};
+use policy_fed::rev5::{read_public_file, GuardianConfig, MAX_BODY};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+type Failure = (u8, String);
+type Result<T> = std::result::Result<T, Failure>;
+
+struct Held {
+    signing: Key,
+    channel: Key,
+    pins: Pins,
+    allow_durable: bool,
+}
+
+impl Held {
+    fn check_local(
+        &self,
+        cfg: &GuardianConfig,
+        endorsed: bool,
+        pilot: bool,
+    ) -> Result<policy_fed::rev5::Manifest> {
+        if cfg.network == "bitcoin" && !pilot {
+            return Err((
+                135,
+                "network bitcoin needs the explicit pilot setting --pilot-mainnet".into(),
+            ));
+        }
+        let manifest = cfg.manifest().map_err(|err| (64, err))?;
+        let checked = manifest.validate(endorsed).map_err(|err| (64, err))?;
+        let id = usize::from(cfg.channel.node_id);
+        if checked.signing_keys.get(id) != Some(&self.signing.public_key())
+            || checked.channel_keys.get(id) != Some(&self.channel.public_key())
+        {
+            return Err((
+                123,
+                "configuration signing or channel key differs from this guardian".into(),
+            ));
+        }
+        Ok(manifest)
+    }
+
+    fn endorse(&self, template: &str, pilot: bool) -> Result<String> {
+        let cfg = GuardianConfig::parse(template).map_err(|err| (10, err))?;
+        if !cfg.is_public_template() {
+            return Err(fail(144, "the endorsement template holds a credential: it must be the public unsigned template"));
+        }
+        let manifest = self.check_local(&cfg, false, pilot)?;
+        let own = &manifest.nodes[usize::from(cfg.channel.node_id)];
+        let digest = manifest.endorsement_digest(own).map_err(|err| (64, err))?;
+        self.signing
+            .sign(&digest)
+            .map(hex::encode)
+            .map_err(|err| (128, err))
+    }
+}
+
+fn fail(code: u8, error: impl std::fmt::Display) -> Failure {
+    (code, error.to_string())
+}
+
+fn configure_stream(stream: &UnixStream) -> io::Result<()> {
+    let timeout = Some(std::time::Duration::from_secs(10));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)
+}
+
+fn receive(stream: &UnixStream) -> io::Result<Zeroizing<Vec<u8>>> {
+    configure_stream(stream)?;
+    let mut body = Zeroizing::new(Vec::new());
+    stream.take((MAX_BODY + 1) as u64).read_to_end(&mut body)?;
+    if body.len() > MAX_BODY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ceremony request exceeds bound",
+        ));
+    }
+    Ok(body)
+}
+
+fn client(folder: &Path, path: &Path, start: bool, pilot: bool) -> Result<String> {
+    let mut request = vec![if start { b's' } else { b'e' }, u8::from(pilot)];
+    if start {
+        let absolute = std::path::absolute(path).map_err(|err| fail(141, err))?;
+        request.extend_from_slice(
+            absolute
+                .to_str()
+                .ok_or_else(|| fail(141, "invalid path"))?
+                .as_bytes(),
+        );
+    } else {
+        request.extend_from_slice(
+            read_public_file(path)
+                .map_err(|err| fail(141, err))?
+                .as_bytes(),
+        );
+    }
+    let mut socket =
+        UnixStream::connect(folder.join("ceremony.sock")).map_err(|err| fail(141, err))?;
+    configure_stream(&socket).map_err(|err| fail(141, err))?;
+    socket
+        .write_all(&request)
+        .and_then(|()| socket.shutdown(Shutdown::Write))
+        .map_err(|err| fail(141, err))?;
+    let bytes = receive(&socket).map_err(|err| fail(141, err))?;
+    let reply = std::str::from_utf8(&bytes).map_err(|err| fail(141, err))?;
+    let (status, body) = reply
+        .split_once('\n')
+        .ok_or_else(|| fail(141, "invalid guardian response"))?;
+    match status.parse::<u8>().map_err(|err| fail(141, err))? {
+        0 => Ok(body.to_owned()),
+        code => Err((code, body.to_owned())),
+    }
+}
+
+fn read_pin(reader: &mut impl BufRead) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(67));
+    reader.take(67).read_until(b'\n', &mut bytes)?;
+    if bytes.pop() != Some(b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PIN needs a terminating line break",
+        ));
+    }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    Ok(bytes)
+}
+
+fn read_pins(weak: bool) -> Result<Pins> {
+    use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
+    let input = io::stdin();
+    let term = tcgetattr(&input).ok();
+    if let Some(original) = &term {
+        let mut hidden = original.clone();
+        hidden
+            .local_modes
+            .remove(LocalModes::ECHO | LocalModes::ECHONL);
+        tcsetattr(&input, OptionalActions::Now, &hidden).map_err(|err| fail(125, err))?;
+    }
+    let mut reader = input.lock();
+    let lines = (|| Ok::<_, io::Error>((read_pin(&mut reader)?, read_pin(&mut reader)?)))();
+    if let Some(original) = &term {
+        tcsetattr(&input, OptionalActions::Now, original).map_err(|err| fail(125, err))?;
+    }
+    let bad = || {
+        fail(
+            137,
+            "the ceremony needs two different PIN lines of 1 to 63 bytes",
+        )
+    };
+    let (normal, duress) = lines.map_err(|_| bad())?;
+    if normal.len() > 63 || duress.len() > 63 {
+        return Err(bad());
+    }
+    Pins::enroll(&normal, &duress, weak).map_err(|_| bad())
+}
+
+struct CeremonySocket(PathBuf);
+
+impl Drop for CeremonySocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn volatile(magic: u64) -> bool {
+    const TMPFS: u64 = 0x0102_1994;
+    const RAMFS: u64 = 0x8584_58f6;
+    matches!(magic, TMPFS | RAMFS)
+}
+
+fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|_| fail(103, "process hardening failed"))?;
+    let permissions = folder
+        .metadata()
+        .map_err(|err| fail(139, err))?
+        .permissions();
+    if permissions.mode() & 0o077 != 0 {
+        return Err(fail(
+            139,
+            "ceremony folder must be an owner-only (0700) directory",
+        ));
+    }
+    if !allow_durable {
+        let facts = rustix::fs::statfs(folder).map_err(|err| fail(139, err))?;
+        if !volatile(facts.f_type as u64) {
+            return Err(fail(102, "configuration filesystem must be tmpfs or ramfs"));
+        }
+    }
+    let path = folder.join("ceremony.sock");
+    let listener = UnixListener::bind(&path).map_err(|err| fail(140, err))?;
+    let socket = CeremonySocket(path);
+    fs::set_permissions(&socket.0, fs::Permissions::from_mode(0o600))
+        .map_err(|err| fail(140, err))?;
+    if weak {
+        eprintln!("WARNING: weak PIN digest cost (--allow-weak-kdf or BTC_POLICY_ALLOW_WEAK_KDF=1): test guardians only");
+    }
+    let signing = Key::generate().map_err(|err| fail(128, err))?;
+    let channel = signing.channel_key().map_err(|err| fail(128, err))?;
+    let pins = read_pins(weak)?;
+    let held = Held {
+        signing,
+        channel,
+        pins,
+        allow_durable,
+    };
+    let bundle = format!(
+        "{{\n  \"signing_pubkey\": \"{}\",\n  \"channel_pubkey\": \"{}\"\n}}",
+        hex::encode(held.signing.public_key()),
+        hex::encode(held.channel.public_key())
+    );
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(folder.join("bundle.json"))
+        .map_err(|err| fail(128, err))?;
+    writeln!(file, "{bundle}").map_err(|err| fail(128, err))?;
+    println!("{bundle}");
+    io::stdout().flush().map_err(|err| fail(128, err))?;
+    for stream in listener.incoming() {
+        let mut stream = stream.map_err(|err| fail(141, err))?;
+        let request = receive(&stream);
+        let response = match request.as_ref().map(|bytes| bytes.as_slice()) {
+            Ok([b'e', pilot @ (0 | 1), text @ ..]) => std::str::from_utf8(text)
+                .map_err(|err| fail(64, err))
+                .and_then(|text| held.endorse(text, *pilot == 1)),
+            Ok([b's', pilot @ (0 | 1), text @ ..]) => {
+                let ready = std::str::from_utf8(text)
+                    .map_err(|err| fail(64, err))
+                    .and_then(|path| runtime::prepare(&held, folder, Path::new(path), *pilot == 1));
+                match ready {
+                    Ok(ready) => {
+                        drop(listener);
+                        drop(socket);
+                        let _ = stream.write_all(b"0\nserving point reached");
+                        drop(stream);
+                        return runtime::serve(held, ready).map_err(|err| fail(143, err));
+                    }
+                    Err(reason) => Err(reason),
+                }
+            }
+            _ => Err(fail(142, "malformed ceremony request")),
+        };
+        let (status, message) = match response {
+            Ok(output) => (0, output),
+            Err(error) => error,
+        };
+        let _ = write!(stream, "{status}\n{message}");
+    }
+    Err(fail(141, "ceremony listener closed"))
+}
+
+pub fn main(args: &[String]) -> u8 {
+    // Set this before creating the first Rust or Lean runtime thread.
+    std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
+    let words: Vec<_> = args.iter().map(String::as_str).collect();
+    let action = match words.as_slice() {
+        ["--enroll", folder, flags @ ..]
+            if flags
+                .iter()
+                .all(|flag| matches!(*flag, "--allow-weak-kdf" | "--allow-durable-config")) =>
+        {
+            enroll(
+                Path::new(folder),
+                flags.contains(&"--allow-weak-kdf")
+                    || std::env::var("BTC_POLICY_ALLOW_WEAK_KDF").as_deref() == Ok("1"),
+                flags.contains(&"--allow-durable-config"),
+            )
+        }
+        [mode @ ("--endorse" | "--start"), folder, file, flags @ ..]
+            if flags.is_empty() || flags == ["--pilot-mainnet"] =>
+        {
+            client(
+                Path::new(folder),
+                Path::new(file),
+                *mode == "--start",
+                !flags.is_empty(),
+            )
+        }
+        _ => Err(fail(
+            2,
+            "usage: --v2 --enroll DIR | --v2 --endorse DIR FILE | --v2 --start DIR FILE",
+        )),
+    };
+    match action {
+        Ok(message) => {
+            println!("{message}");
+            0
+        }
+        Err((code, message)) => {
+            eprintln!("{message}");
+            code
+        }
+    }
+}
