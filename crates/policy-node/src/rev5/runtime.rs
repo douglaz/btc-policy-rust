@@ -310,17 +310,16 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
     if !prior.is_empty() {
         return Err(fail(123, "configuration generation has already run"));
     }
+    let latch = Arc::new(AtomicBool::new(locked));
     if locked {
         let command = Command {
             kind: "latch".into(),
             now: wall(),
             ..Command::default()
         };
-        wal.append(&WalEntry::Revision5 {
-            command: command.clone(),
-        })
-        .map_err(|err| fail(123, err))?;
         engine.step(&command, true).map_err(|err| fail(123, err))?;
+        wal.append(&WalEntry::Revision5 { command })
+            .map_err(|err| fail(123, err))?;
     }
     use rustix::fs::{fsetxattr, XattrFlags};
     match fsetxattr(&generation, GENERATION, b"1", XattrFlags::CREATE) {
@@ -334,7 +333,7 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         engine,
         wal,
         generation,
-        locked: Arc::new(AtomicBool::new(locked)),
+        locked: latch,
         poisoned: Arc::new(AtomicBool::new(false)),
         outbound: BTreeMap::new(),
         candidates: BTreeMap::new(),
@@ -471,9 +470,11 @@ impl State {
     }
 
     fn apply(&mut self, command: &Command, write: bool) -> Result<Decision> {
-        let decide =
-            |engine: &Engine, commit| engine.step(command, commit).map_err(|err| err.to_string());
-        let expected = decide(&self.engine, false)?;
+        let expected = self
+            .engine
+            .step(command, false)
+            .map_err(|err| err.to_string())?;
+        let latching = expected.locked_down && !self.locked.load(Ordering::Acquire);
         if !write
             || (matches!(command.kind.as_str(), "release" | "export")
                 && expected.code != command.kind)
@@ -481,33 +482,50 @@ impl State {
             || (command.kind == "receipt"
                 && matches!(expected.code.as_str(), "new" | "derive" | "stale"))
         {
+            if latching {
+                // Advancing the clock can reach the cutoff even when the command itself is
+                // read-only or refused. Commit the clock, without committing that command.
+                self.commit(
+                    &Command {
+                        kind: "tick".into(),
+                        now: command.now,
+                        ..Command::default()
+                    },
+                    true,
+                )?;
+            }
             return Ok(expected);
         }
-        let locked = self.locked.load(Ordering::Acquire);
-        if command.kind != "tick" || locked != expected.locked_down {
-            if let Err(err) = self.wal.append(&WalEntry::Revision5 {
-                command: command.clone(),
-            }) {
-                self.poison(command);
-                return Err(err.to_string());
-            }
+        self.commit(command, latching)
+    }
+
+    fn commit(&mut self, command: &Command, latching: bool) -> Result<Decision> {
+        if latching {
+            self.locked.store(true, Ordering::Release);
         }
-        if expected.locked_down && !locked {
-            use rustix::fs::{fsetxattr, XattrFlags};
-            let latch = fsetxattr(&self.generation, LOCKDOWN, b"1", XattrFlags::REPLACE)
+        if latching || command.kind != "tick" {
+            #[cfg(test)]
+            drills::before_policy_write();
+        }
+        let mut commit = || -> Result<Decision> {
+            if latching {
+                use rustix::fs::{fsetxattr, XattrFlags};
+                fsetxattr(&self.generation, LOCKDOWN, b"1", XattrFlags::REPLACE)
+                    .map_err(|err| err.to_string())?;
+                self.generation.sync_all().map_err(|err| err.to_string())?;
+            }
+            if latching || command.kind != "tick" {
+                self.wal
+                    .append(&WalEntry::Revision5 {
+                        command: command.clone(),
+                    })
+                    .map_err(|err| err.to_string())?;
+            }
+            self.engine
+                .step(command, true)
                 .map_err(|err| err.to_string())
-                .and_then(|()| self.generation.sync_all().map_err(|err| err.to_string()));
-            if let Err(reason) = latch {
-                self.poison(command);
-                return Err(reason);
-            }
-        }
-        let decision = decide(&self.engine, true).map_err(|reason| {
-            self.poison(command);
-            reason
-        })?;
-        self.locked.store(decision.locked_down, Ordering::Release);
-        Ok(decision)
+        };
+        commit().inspect_err(|_| self.poison(command))
     }
 }
 

@@ -54,6 +54,14 @@ def run_control(
 # Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
 RUST_CONTROLS = [
     (
+        "lockdown-delayed-by-persistence",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "            self.locked.store(true, Ordering::Release);",
+        "            // Delay the RAM latch until after persistence.",
+        "rev5::runtime::drills::lockdown_is_visible_before_policy_persistence",
+    ),
+    (
         "scan-with-a-deadline",
         "policy-btc",
         "policy-btc/src/lib.rs",

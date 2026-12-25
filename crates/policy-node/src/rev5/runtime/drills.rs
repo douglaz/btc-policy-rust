@@ -518,6 +518,85 @@ fn one_failed_read_discards_no_cache_and_no_deadline() {
     assert!(wall() >= submitted + DURESS);
 }
 
+thread_local! {
+    static BEFORE_POLICY_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
+pub(super) fn before_policy_write() {
+    BEFORE_POLICY_WRITE.with(|hook| {
+        if let Some(check) = hook.take() {
+            check();
+        }
+    });
+}
+
+#[test]
+fn lockdown_is_visible_before_policy_persistence() {
+    let script = Arc::new(Script::default());
+    let fake = Arc::clone(&script);
+    let federation =
+        Federation::prepared(backend(Arc::new(move |m, p| fake.answer(m, p))), 3, SLACK);
+    for (index, (runtime, _)) in federation.members.iter().enumerate() {
+        let now = wall();
+        let admit = Command {
+            nonce: "lockdown".into(),
+            id: "hot".into(),
+            escape: "escape".into(),
+            key: "pair".into(),
+            pin: 2,
+            seen: now,
+            expiry: now + 300,
+            present: true,
+            ..runtime.command("admit")
+        };
+        let mut state = runtime.state();
+        assert_eq!(state.apply(&admit, true).unwrap().code, "accepted");
+        let at = now + DURESS;
+        let receipt = Command {
+            kind: "receipt".into(),
+            peer: Some((index as u16 + 1) % 3),
+            now: if index == 1 { at } else { now },
+            ..admit
+        };
+        let check = Arc::clone(runtime);
+        let before_write =
+            move || assert!(check.health().locked_down, "latch must precede the WAL");
+        let before = state.wal.next_seq();
+        if index != 1 {
+            assert!(!state.apply(&receipt, true).unwrap().locked_down);
+            BEFORE_POLICY_WRITE.with(|hook| hook.replace(Some(Box::new(before_write))));
+            let command = if index == 0 { "tick" } else { "release" };
+            let command = Command {
+                now: at,
+                ..runtime.command(command)
+            };
+            let reply = state.apply(&command, true).unwrap();
+            assert!(reply.locked_down);
+            assert_eq!(reply.code, if index == 0 { "ok" } else { "unknown" });
+            assert_eq!(state.wal.next_seq(), before + 2);
+            assert_eq!(
+                rustix::fs::fgetxattr_query(&state.generation, LOCKDOWN),
+                Ok(1)
+            );
+            assert!(
+                state
+                    .engine
+                    .step(&runtime.command("tick"), false)
+                    .unwrap()
+                    .locked_down
+            );
+        } else {
+            // The immediate Duress receipt latches even when its persistent marker fails.
+            rustix::fs::fremovexattr(&state.generation, LOCKDOWN).unwrap();
+            BEFORE_POLICY_WRITE.with(|hook| hook.replace(Some(Box::new(before_write))));
+            assert!(state.apply(&receipt, true).is_err());
+            assert!(runtime.poisoned());
+            assert_eq!(state.wal.next_seq(), before);
+        }
+        assert!(runtime.health().locked_down);
+    }
+}
+
 /// A panic elsewhere leaves the policy state unusable, so no deadline could latch any more.
 #[test]
 fn a_broken_policy_state_fails_closed() {
