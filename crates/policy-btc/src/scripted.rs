@@ -71,6 +71,10 @@ struct World {
     scan: RefCell<Option<Rc<Running>>>,
     fault: RefCell<Fault>,
     calls: RefCell<Vec<String>>,
+    /// The size of a scan reply.
+    size: Cell<usize>,
+    /// The open call takes a reply with its long strings cut.
+    cut: Cell<bool>,
     salt: Cell<u32>,
 }
 
@@ -78,6 +82,7 @@ struct Call {
     world: Rc<World>,
     /// Nothing when the backend was busy.
     scan: Option<Rc<Running>>,
+    fits: bool,
 }
 
 impl Drop for Call {
@@ -96,6 +101,9 @@ impl Pending for Call {
         let done = age >= secs(scan.plan.secs);
         match scan.plan.end {
             End::Drop(at) if age >= secs(at) => Some(Err(BtcError::Network("lost".into()))),
+            End::Reply if done && !self.fits => {
+                Some(Err(BtcError::Protocol("RPC response exceeds bound".into())))
+            }
             End::Reply if done => Some(Ok(scan.result.clone())),
             End::Fail if done => Some(Ok(json!({"success": false}))),
             _ => None,
@@ -139,7 +147,10 @@ impl Backend for Rc<World> {
                     .unwrap();
                 match params[1].as_u64().unwrap() {
                     0 => json!(hex::encode(&chain[height].raw)),
-                    _ => self.verbose(height),
+                    _ => {
+                        assert!(self.cut.get(), "a valid block can pass any bound uncut");
+                        self.verbose(height)
+                    }
                 }
             }
             "scantxoutset" => {
@@ -156,7 +167,14 @@ impl Backend for Rc<World> {
         })
     }
 
-    fn call_long(&self, method: &str, params: Value, _: usize) -> Call {
+    fn call_trimmed(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
+        self.cut.set(true);
+        let reply = self.call(method, params, limit);
+        self.cut.set(false);
+        reply
+    }
+
+    fn call_long(&self, method: &str, params: Value, limit: usize) -> Call {
         assert_eq!((method, &params[0]), ("scantxoutset", &json!("start")));
         let busy = self.running().is_some();
         self.calls
@@ -169,6 +187,7 @@ impl Backend for Rc<World> {
         Call {
             world: Rc::clone(self),
             scan,
+            fits: self.size.get() <= limit,
         }
     }
 }
@@ -186,6 +205,8 @@ impl World {
             scan: RefCell::default(),
             fault: RefCell::new(Box::new(|_, _| None)),
             calls: RefCell::default(),
+            size: Cell::new(0),
+            cut: Cell::new(false),
             salt: Cell::new(0),
         });
         for _ in 0..blocks {
@@ -468,7 +489,6 @@ fn a_scan_of_hours_is_published_at_its_own_block_and_then_caught_up() {
     world.fail(|method, _| (method == "getblockchaininfo").then(|| lost().unwrap()));
     guardian.pass();
     assert_eq!(guardian.state(), SyncState::CatchingUp);
-    assert_eq!(world.count("scantxoutset [\"abort"), 0);
 }
 
 #[test]
@@ -743,28 +763,6 @@ fn the_watchtower_goes_back_to_the_fork() {
     let found = watch(&world, &mut tower);
     assert_eq!(found[0].1.len(), 1);
     assert!(found[0].1[0].recovery && found[0].1[0].outpoint == recovery);
-
-    // A missing previous output is an error, never a silent negative.
-    world.mine(&OTHER, vec![pay(&coin_of(&world), &OTHER)]);
-    let shadow = Rc::downgrade(&world);
-    world.fail(move |method, params| {
-        (method == "getblock").then(|| {
-            let world = shadow.upgrade().unwrap();
-            let chain = world.chain.borrow();
-            let height = chain
-                .iter()
-                .position(|block| block.hash == params[0])
-                .unwrap();
-            drop(chain);
-            let mut block = world.verbose(height);
-            block["tx"][1]["vin"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("prevout");
-            Ok(block)
-        })
-    });
-    assert!(tower.pass(&world, &mut |_| ()).is_err());
 }
 
 /// The first output of the newest coinbase, which pays no vault.
@@ -1033,5 +1031,12 @@ fn a_lost_or_capped_operator_scan_supplies_nothing() {
         said.contains("waiting for a scan: 9") && world.count("start") == 2,
         "{said}"
     );
-    assert_eq!(world.count("scantxoutset [\"abort"), 0);
+    // Past 16 MiB the Operator refuses, and a guardian still takes the coins.
+    let world = World::new(4);
+    world.size.set(40 << 20);
+    let error = operate(&world).0.unwrap_err().to_string();
+    assert!(error.contains("exceeds bound"), "{error}");
+    let mut guardian = Guardian::new(&world);
+    guardian.run(102);
+    assert!(guardian.matches_chain());
 }

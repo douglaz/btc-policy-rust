@@ -30,7 +30,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1988,6 +1988,10 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener) {
 
 pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
     let (runtime, listener) = assembled(held, ready);
+    run(runtime, &listener)
+}
+
+fn run(runtime: Arc<Runtime>, listener: &TcpListener) -> Result<String> {
     let local = runtime.local;
     for peer in runtime
         .manifest
@@ -2034,16 +2038,16 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
     );
     println!("manifest_hash {}", runtime.manifest.manifest_hash);
     println!("serving point reached");
-    let active = Arc::new(AtomicUsize::new(0));
+    let connections = Permits::new(128);
     for stream in listener.incoming() {
         let stream = stream.map_err(|err| err.to_string())?;
-        if active.load(Ordering::Relaxed) >= 128 {
+        let Some(permit) = connections.try_take() else {
             continue;
-        }
-        active.fetch_add(1, Ordering::Relaxed);
-        let active = Arc::clone(&active);
+        };
         let runtime = Arc::clone(&runtime);
         thread::spawn(move || {
+            // A handler that panics on a broken policy state gives its place back too.
+            let _permit = permit;
             match &runtime.network {
                 Network::Loopback(_) => {
                     let _ = http::serve_plain(stream, &runtime);
@@ -2082,7 +2086,6 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
                     }
                 }
             }
-            active.fetch_sub(1, Ordering::Relaxed);
         });
     }
     Err("guardian listener closed".into())

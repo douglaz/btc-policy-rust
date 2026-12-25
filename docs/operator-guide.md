@@ -69,7 +69,7 @@ With a Bitcoin Core address and cookie file, `watch` also counts the vault's con
 
 - It runs one full scan inside the command, which can take hours on a public chain. Progress goes to stderr. If another program's scan is running, it waits for that scan first.
 - Blocks that arrive during the scan are read afterwards and checked against their hash, parent and merkle root. Only a reorganization of the scanned block makes it scan again.
-- An unanswered call is repeated. Any other refusal ends the read with a warning in the report.
+- An unanswered call is repeated. Any other refusal ends the read with a warning in the report, no coin count and exit code 1.
 - Ctrl-C ends the command with exit code 1. Bitcoin Core may then still be finishing the scan. Its result is lost, and a later run waits for it to end.
 - The guardians are asked after the scan, so their reports are fresh. Run `watch` without the last two arguments for an immediate answer.
 

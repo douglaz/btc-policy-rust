@@ -79,11 +79,11 @@ fn watch_reads_the_coins_and_an_interrupted_scan_says_what_it_leaves() {
     let text = serde_json::to_string(&sealed.unwrap().descriptor_backup()).unwrap();
     std::fs::write(&backup, text).unwrap();
     std::fs::write(&cookie, "user:pass").unwrap();
-    let watch = |scan_answers| {
+    let watch = |address: String| {
         Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
-            .args(["watch", "1", "127.0.0.1:1"])
+            .args(["watch", "0", "127.0.0.1:1"])
             .arg(&backup)
-            .arg(backend(scan_answers))
+            .arg(address)
             .arg(&cookie)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -91,14 +91,22 @@ fn watch_reads_the_coins_and_an_interrupted_scan_says_what_it_leaves() {
             .unwrap()
     };
 
-    let output = watch(true).wait_with_output().unwrap();
+    let output = watch(backend(true)).wait_with_output().unwrap();
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         (&report["utxo_count"], &report["total_vault_sats"]),
         (&json!(2), &json!(75_000_000))
     );
+    assert_eq!(output.status.code(), Some(0));
+    // Coins that could not be read are no success, however healthy the guardians are.
+    let output = watch("127.0.0.1:1".into()).wait_with_output().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (&report["utxo_count"], output.status.code()),
+        (&Value::Null, Some(1))
+    );
 
-    let mut child = watch(false);
+    let mut child = watch(backend(false));
     let mut errors = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     while !line.contains("scanning") {

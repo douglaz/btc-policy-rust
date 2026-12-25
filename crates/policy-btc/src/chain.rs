@@ -9,8 +9,12 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-/// A full public block with its previous outputs is far larger than any other quick reply.
+/// A full public block with its previous outputs is far larger than any other quick reply. No valid
+/// block passes this once its long strings are cut.
 const BLOCK_LIMIT: usize = 32 * 1024 * 1024;
+/// Some 150 000 coins. A guardian whose scan reply is refused has no Automatic Escape, so sending it
+/// dust must not get there cheaply.
+const SCAN_LIMIT: usize = 64 * 1024 * 1024;
 const WALK: u64 = 32;
 const PASS: u64 = 144;
 const ANCHORS: usize = 101;
@@ -108,7 +112,7 @@ fn vault_block(
     let hash = backend
         .active_hash(height)?
         .ok_or_else(|| bad("no block at the watched height"))?;
-    let value = backend.call("getblock", json!([hash, 3]), BLOCK_LIMIT)?;
+    let value = backend.call_trimmed("getblock", json!([hash, 3]), BLOCK_LIMIT)?;
     if value["previousblockhash"].as_str() != parent
         || value["confirmations"].as_i64().unwrap_or(0) < 1
     {
@@ -229,7 +233,7 @@ impl<C: Pending> Refresher<C> {
     pub fn new(script: &[u8], limits: Limits) -> Self {
         Self {
             script: hex::encode(script),
-            scan: Scan::new(script, limits),
+            scan: Scan::new(script, SCAN_LIMIT, limits),
             scanned: None,
             cache: None,
             current: false,

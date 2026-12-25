@@ -86,6 +86,14 @@ RUST_CONTROLS = [
         "scripted::a_scan_of_hours_is_published_at_its_own_block_and_then_caught_up",
     ),
     (
+        "verbose-block-read-whole",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        'backend.call_trimmed("getblock"',
+        'backend.call("getblock"',
+        "scripted::the_watchtower_commits_each_pass_from_genesis",
+    ),
+    (
         "missing-prevout-skipped",
         "policy-btc",
         "policy-btc/src/chain.rs",

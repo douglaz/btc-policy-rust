@@ -30,6 +30,8 @@ pub const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// The one deadline of a quick call, from before connect to the complete reply (`WTC-4`).
 pub const QUICK_CALL: Duration = Duration::from_secs(60);
 const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
+/// What `call_trimmed` keeps of a string: more than a vault script or a hash needs in hex.
+const TRIMMED: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BtcError {
@@ -248,7 +250,19 @@ impl BitcoinRpcClient {
         limit: usize,
     ) -> Result<Value, BtcError> {
         let stream = self.connect()?;
-        self.exchange(stream, method, params, limit, true)
+        self.exchange(stream, method, params, limit, true, false)
+    }
+
+    /// `call` for a reply whose long strings do not matter: each is cut to its first 128 bytes
+    /// while it is read, and the bound applies to what is left.
+    pub fn call_trimmed(
+        &self,
+        method: &str,
+        params: Value,
+        limit: usize,
+    ) -> Result<Value, BtcError> {
+        let stream = self.connect()?;
+        self.exchange(stream, method, params, limit, true, true)
     }
 
     /// Send a long call from a thread of its own, which waits for the reply without a deadline.
@@ -266,7 +280,7 @@ impl BitcoinRpcClient {
                     }
                     *slot = Socket::Open(timed.stream.try_clone().map_err(|e| lost(&e))?);
                 }
-                client.exchange(timed, &method, params, limit, false)
+                client.exchange(timed, &method, params, limit, false, false)
             });
             let _ = sender.send(result);
         });
@@ -302,6 +316,7 @@ impl BitcoinRpcClient {
         params: Value,
         limit: usize,
         quick: bool,
+        trim: bool,
     ) -> Result<Value, BtcError> {
         let payload = serde_json::to_string(&json!({
             "jsonrpc": "1.0",
@@ -369,6 +384,8 @@ impl BitcoinRpcClient {
         }
         let body_bytes = if chunked {
             read_chunked_bounded(&mut reader, limit)?
+        } else if let Some(len) = content_length.filter(|_| trim) {
+            read_trimmed(&mut reader, len, limit)?
         } else if let Some(len) = content_length {
             if len > limit {
                 return Err(BtcError::Protocol("RPC response exceeds bound".into()));
@@ -540,6 +557,47 @@ fn read_rpc_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<String
         return Err(BtcError::Protocol("incomplete or oversized RPC header".into()));
     }
     Ok(line)
+}
+
+/// Read `length` bytes of JSON and drop what each string holds past `TRIMMED` bytes. The strings of
+/// a block hold no escapes, so none is cut inside one.
+fn read_trimmed(
+    reader: &mut impl BufRead,
+    mut length: usize,
+    limit: usize,
+) -> Result<Vec<u8>, BtcError> {
+    let mut out = Vec::new();
+    // The length of the open string so far, and whether its next byte is escaped.
+    let (mut open, mut escaped) = (None, false);
+    while length > 0 {
+        let bytes = reader
+            .fill_buf()
+            .map_err(|e| BtcError::Network(e.to_string()))?;
+        if bytes.is_empty() {
+            return Err(BtcError::Network("connection lost inside the reply".into()));
+        }
+        let size = bytes.len().min(length);
+        for byte in &bytes[..size] {
+            let quote = *byte == b'"' && !escaped;
+            match &mut open {
+                Some(run) if !quote => {
+                    escaped = *byte == b'\\' && !escaped;
+                    *run += 1;
+                    if *run > TRIMMED {
+                        continue;
+                    }
+                }
+                _ => open = (quote && open.is_none()).then_some(0),
+            }
+            out.push(*byte);
+        }
+        if out.len() > limit {
+            return Err(BtcError::Protocol("RPC response exceeds bound".into()));
+        }
+        reader.consume(size);
+        length -= size;
+    }
+    Ok(out)
 }
 
 fn read_chunked_bounded<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>, BtcError> {
@@ -726,6 +784,31 @@ mod tests {
             }
         };
         assert_eq!(reply, Ok(json!(true)));
+    }
+
+    /// A valid block's verbose reply can pass any bound, because it repeats the script of every
+    /// spent output three times.
+    #[test]
+    fn a_trimmed_reply_is_bounded_by_what_it_keeps() {
+        let long = "ab".repeat(50_000);
+        let body = format!(
+            r#"{{"result":{{"a":"{long}","b":["{}","","q\"{long}"],"c":7}},"error":null}}"#,
+            "c".repeat(TRIMMED)
+        );
+        let reply = |body: String, length: usize| {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}");
+            server(move |stream| stream.write_all(head.as_bytes()).unwrap())
+        };
+        let rpc = reply(body.clone(), body.len());
+        assert!(rpc.call_bounded("getblock", json!([]), 1_000).is_err());
+        let block = rpc.call_trimmed("getblock", json!([]), 1_000).unwrap();
+        assert_eq!(block["a"], long[..TRIMMED]);
+        assert_eq!(block["b"][0], "c".repeat(TRIMMED));
+        assert_eq!((&block["b"][1], &block["c"]), (&json!(""), &json!(7)));
+        assert!(rpc.call_trimmed("getblock", json!([]), 400).is_err());
+        let cut = reply(body.clone(), body.len() + 1);
+        let error = cut.call_trimmed("getblock", json!([]), 1_000).unwrap_err();
+        assert!(error.unanswered(), "{error}");
     }
 
     #[test]

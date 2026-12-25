@@ -51,7 +51,7 @@ live test needs `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core.
 | `WTC-4` long scans and quick calls | `policy-btc::{scan,BitcoinRpcClient}` | `policy-btc` `tests`, `scripted`; `drills`; controls `scan-with-a-deadline`, `stalled-scan-abandoned`, `broadcast-under-the-state-lock` | The full scan is the only long operation |
 | `WTC-5`, `WTC-6` vault-coin cache | `policy-btc::chain::Refresher`, `policy-node::rev5::runtime` | `scripted`; `drills`; controls `scan-published-off-the-chain`, `stale-cache-called-ready` | Delta walks and full scans only |
 | `WTC-7`, `WTC-8`, `WTC-9` descriptor wallet | Not implemented | None | `vault_wallet_serving` is always false |
-| `WTC-12`, `WTC-13`, `WTC-14` watchtower | `policy-btc::chain::Watchtower` | `scripted`; control `missing-prevout-skipped` | |
+| `WTC-12`, `WTC-13`, `WTC-14` watchtower | `policy-btc::chain::Watchtower` | `scripted`; controls `missing-prevout-skipped`, `verbose-block-read-whole` | |
 | `STO-13`, `STO-14` background loops | `policy-node::rev5::runtime::duties` | `drills`; control `no-deadline-driver` | The cache refresher runs every second |
 | `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | |
 | `OPR-50`, `OPR-82` Operator scan | `policy-btc::inventory`, `policy-operator::watch` | `scripted`; `policy-operator/tests/watch.rs`; control `operator-skips-the-merkle-root` | `watch` only, without evidence for single coins |

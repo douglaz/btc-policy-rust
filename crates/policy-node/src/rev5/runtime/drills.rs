@@ -436,11 +436,11 @@ fn a_broken_policy_state_fails_closed() {
     let rpc = backend(Arc::new(move |method, params| {
         script.answer(method, params)
     }));
-    let mut runtime = None;
-    let _folder = Federation::start_with(rpc, 1, |held, ready| {
-        runtime = Some(assembled(held, ready).0);
+    let mut parts = None;
+    let federation = Federation::start_with(rpc, 1, |held, ready| {
+        parts = Some(assembled(held, ready));
     });
-    let runtime = runtime.unwrap();
+    let (runtime, listener) = parts.unwrap();
     assert!(runtime.deadline_tick() && !runtime.health().locked_down);
     let broken = Arc::clone(&runtime);
     let panicked = thread::spawn(move || {
@@ -450,6 +450,12 @@ fn a_broken_policy_state_fails_closed() {
     assert!(panicked.join().is_err());
     assert!(runtime.deadline_tick() && runtime.health().locked_down);
     assert!(!runtime.deadline_tick(), "the heartbeat stops");
+    // No number of requests that meet the broken state uses up the places of the health report.
+    thread::spawn(move || run(runtime, &listener));
+    for _ in 0..130 {
+        assert!(http(federation.ports[0], "GET", "/events?since=0", b"", 5).is_none());
+    }
+    assert!(federation.health(0).locked_down);
 }
 
 struct Core {

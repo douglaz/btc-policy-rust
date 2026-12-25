@@ -362,7 +362,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &scanning,
             );
             println!("{}", serde_json::to_string_pretty(&snap)?);
-            if !snap.quorum_healthy {
+            // Coins that were asked for and not read are a refusal (`OPR-82`).
+            if !snap.quorum_healthy || rpc.is_some() != snap.utxo_count.is_some() {
                 std::process::exit(1);
             }
             Ok(())

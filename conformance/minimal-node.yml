@@ -84,6 +84,7 @@ requirements:
       - crates/policy-btc/src/scripted.rs
     controls:
       - missing-prevout-skipped
+      - verbose-block-read-whole
   - id: WTC-13
     status: verified
     implementation: crates/policy-btc/src/chain.rs

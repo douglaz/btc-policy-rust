@@ -10,9 +10,6 @@ use serde_json::{json, Value};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// The reply cap of `OPR-50`. A scan reply grows with the number of coins.
-pub const SCAN_LIMIT: usize = 16 * 1024 * 1024;
-
 /// Why a scan that somebody else aborted has no result.
 pub(crate) const STOPPED: &str = "the full scan was stopped before it was complete";
 
@@ -29,6 +26,11 @@ pub trait Backend {
     fn sleep(&self, time: Duration);
     fn call(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError>;
     fn call_long(&self, method: &str, params: Value, limit: usize) -> Self::Call;
+
+    /// `call` for a reply whose long strings may be cut (`BitcoinRpcClient::call_trimmed`).
+    fn call_trimmed(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
+        self.call(method, params, limit)
+    }
 
     fn quick(&self, method: &str, params: Value) -> Result<Value, BtcError> {
         self.call(method, params, MAX_RPC_RESPONSE_BYTES)
@@ -63,6 +65,10 @@ impl Backend for BitcoinRpcClient {
 
     fn call(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
         self.call_bounded(method, params, limit)
+    }
+
+    fn call_trimmed(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
+        BitcoinRpcClient::call_trimmed(self, method, params, limit)
     }
 
     fn call_long(&self, method: &str, params: Value, limit: usize) -> LongCall {
@@ -130,6 +136,8 @@ struct Still {
 
 pub struct Scan<C> {
     descriptor: String,
+    /// The reply cap. A scan reply grows with the number of coins.
+    cap: usize,
     limits: Limits,
     phase: Phase<C>,
     backoff: Backoff,
@@ -143,9 +151,10 @@ pub struct Scan<C> {
 }
 
 impl<C: Pending> Scan<C> {
-    pub fn new(script: &[u8], limits: Limits) -> Self {
+    pub fn new(script: &[u8], cap: usize, limits: Limits) -> Self {
         Self {
             descriptor: format!("raw({})", hex::encode(script)),
+            cap,
             limits,
             phase: Phase::Idle,
             backoff: Backoff::new(limits),
@@ -211,7 +220,7 @@ impl<C: Pending> Scan<C> {
         self.sampled = backend.now();
         self.settle_down();
         let params = json!(["start", [self.descriptor]]);
-        self.phase = Phase::Open(backend.call_long("scantxoutset", params, SCAN_LIMIT));
+        self.phase = Phase::Open(backend.call_long("scantxoutset", params, self.cap));
     }
 
     fn wait(&mut self, now: Duration, busy: bool, stall_retry: bool) -> Duration {
