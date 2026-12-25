@@ -1942,7 +1942,7 @@ fn converse<S: Read + Write, Guard>(
     )))
 }
 
-pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
+fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener) {
     let Ready {
         listener,
         rpc,
@@ -1983,6 +1983,12 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
         started: Instant::now(),
         salt,
     });
+    (runtime, listener)
+}
+
+pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
+    let (runtime, listener) = assembled(held, ready);
+    let local = runtime.local;
     for peer in runtime
         .manifest
         .nodes
@@ -1999,11 +2005,12 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
             }
         });
     }
-    // Without this thread no deadline would ever latch, so the guardian must not serve.
-    let duties: [(&str, fn(&Runtime)); 3] = [
+    // A guardian that lacks one of these, the deadline driver above all, must not serve.
+    let duties: [(&str, fn(&Runtime)); 4] = [
         ("deadline", Runtime::drive_deadline),
         ("vault-coins", Runtime::refresh),
         ("watchtower", Runtime::watch),
+        ("release", Runtime::release),
     ];
     let _ = writeln!(
         std::io::stderr(),
@@ -2016,11 +2023,6 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
             .spawn(move || duty(&runtime))
             .map_err(|err| format!("the {name} thread did not start: {err}"))?;
     }
-    let release = Arc::clone(&runtime);
-    thread::spawn(move || loop {
-        let _ = release.release_pass();
-        thread::sleep(RETRY);
-    });
     println!("node_id {local}");
     println!(
         "signing_pubkey {}",

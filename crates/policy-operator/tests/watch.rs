@@ -44,7 +44,10 @@ fn backend(scan_answers: bool) -> String {
                 };
                 let reply = json!({"result": result, "error": null}).to_string();
                 let size = reply.len();
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{reply}");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{reply}"
+                );
             });
         }
     });
@@ -90,14 +93,20 @@ fn watch_reads_the_coins_and_an_interrupted_scan_says_what_it_leaves() {
 
     let output = watch(true).wait_with_output().unwrap();
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!((&report["utxo_count"], &report["total_vault_sats"]), (&json!(2), &json!(75_000_000)));
+    assert_eq!(
+        (&report["utxo_count"], &report["total_vault_sats"]),
+        (&json!(2), &json!(75_000_000))
+    );
 
     let mut child = watch(false);
     let mut errors = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     while !line.contains("scanning") {
         line.clear();
-        assert!(errors.read_line(&mut line).unwrap() > 0, "the scan was not reported");
+        assert!(
+            errors.read_line(&mut line).unwrap() > 0,
+            "the scan was not reported"
+        );
     }
     kill_process(Pid::from_child(&child), Signal::INT).unwrap();
     let output = child.wait_with_output().unwrap();
@@ -105,5 +114,8 @@ fn watch_reads_the_coins_and_an_interrupted_scan_says_what_it_leaves() {
     errors.read_to_string(&mut rest).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
     assert_eq!((output.status.code(), output.stdout.len()), (Some(1), 0));
-    assert!(rest.contains("may still be finishing this program's full scan"), "{rest}");
+    assert!(
+        rest.contains("may still be finishing this program's full scan"),
+        "{rest}"
+    );
 }

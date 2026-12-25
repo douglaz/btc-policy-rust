@@ -126,8 +126,14 @@ struct Federation {
 type Coin<'a> = (&'a str, u32, u64);
 
 impl Federation {
-    /// Run a 2-of-3 regtest ceremony and serve the first `live` guardians.
     fn start(rpc: SocketAddr, live: usize) -> Self {
+        Self::start_with(rpc, live, |held, ready| {
+            thread::spawn(move || serve(held, ready));
+        })
+    }
+
+    /// Run a 2-of-3 regtest ceremony and hand over the first `live` guardians.
+    fn start_with(rpc: SocketAddr, live: usize, mut serve: impl FnMut(Held, Ready)) -> Self {
         let folder = Folder::new("federation");
         let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
         let mut held: Vec<_> = (0..3)
@@ -215,7 +221,7 @@ impl Federation {
                     first(&checked.escape),
                 )
             });
-            thread::spawn(move || serve(held, ready));
+            serve(held, ready);
         }
         let (wallet, vault, hot, escape) = facts.unwrap();
         Self {
@@ -421,6 +427,29 @@ fn one_failed_read_discards_no_cache_and_no_deadline() {
         federation.health(0).locked_down.then_some(())
     });
     assert!(wall() >= submitted + DURESS);
+}
+
+/// A panic elsewhere leaves the policy state unusable, so no deadline could latch any more.
+#[test]
+fn a_broken_policy_state_fails_closed() {
+    let script = Script::default();
+    let rpc = backend(Arc::new(move |method, params| {
+        script.answer(method, params)
+    }));
+    let mut runtime = None;
+    let _folder = Federation::start_with(rpc, 1, |held, ready| {
+        runtime = Some(assembled(held, ready).0);
+    });
+    let runtime = runtime.unwrap();
+    assert!(runtime.deadline_tick() && !runtime.health().locked_down);
+    let broken = Arc::clone(&runtime);
+    let panicked = thread::spawn(move || {
+        let _state = broken.state();
+        panic!("planted");
+    });
+    assert!(panicked.join().is_err());
+    assert!(runtime.deadline_tick() && runtime.health().locked_down);
+    assert!(!runtime.deadline_tick(), "the heartbeat stops");
 }
 
 struct Core {

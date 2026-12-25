@@ -31,15 +31,20 @@ impl Runtime {
         }
     }
 
-    fn deadline_tick(&self) -> bool {
+    pub(super) fn deadline_tick(&self) -> bool {
         if self.poisoned() {
             return false;
         }
         self.heartbeat.fetch_max(wall() / 10 * 10, Ordering::AcqRel);
-        match self.state.lock() {
-            // A failed write or sync poisons the guardian, so the next tick ends the driver.
-            Ok(mut state) => drop(state.apply(&self.command("tick"), true)),
-            Err(broken) => broken.into_inner().poison(&self.command("tick")),
+        // A tick that cannot be decided, or a state that a panic left behind, would let the
+        // deadline pass unseen. Either fails closed.
+        let (mut state, broken) = match self.state.lock() {
+            Ok(state) => (state, false),
+            Err(broken) => (broken.into_inner(), true),
+        };
+        let command = self.command("tick");
+        if broken || state.apply(&command, true).is_err() {
+            state.poison(&command);
         }
         true
     }
@@ -85,7 +90,7 @@ impl Runtime {
         let script = &self.checked.vault.script.script_pubkey;
         let mut say = voice();
         let mut tower = Watchtower::new(script);
-        loop {
+        while !self.state.is_poisoned() {
             let pass = catch_unwind(AssertUnwindSafe(|| {
                 let (spends, behind) = tower
                     .pass(&self.rpc, &mut say)
@@ -109,6 +114,13 @@ impl Runtime {
         }
     }
 
+    pub(super) fn release(&self) {
+        while !self.poisoned() {
+            let _ = catch_unwind(AssertUnwindSafe(|| self.release_pass()));
+            thread::sleep(RETRY);
+        }
+    }
+
     /// Alert on vault spends this guardian never accepted (`WTC-17`, `WTC-18`), then settle the
     /// candidates that confirmed.
     pub(super) fn record(&self, spends: &[VaultSpend]) -> Result<()> {
@@ -127,7 +139,9 @@ impl Runtime {
             };
             let key = (spend.txid.clone(), spend.outpoint.clone());
             if state.alert_keys.insert(key) {
-                state.alerts.push(json!({"kind": kind, "spend_txid": spend.txid,
+                state
+                    .alerts
+                    .push(json!({"kind": kind, "spend_txid": spend.txid,
                     "outpoint": spend.outpoint, "script": script}));
             }
         }

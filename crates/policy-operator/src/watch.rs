@@ -69,7 +69,11 @@ fn vault_coins(
     let inventory = Reader {
         backend: rpc,
         script: &script,
-        network: &backup.network,
+        // Bitcoin Core's name for the network.
+        network: match backup.network.as_str() {
+            "testnet" => "test",
+            other => other,
+        },
         limits: Limits::FIXED,
         say: &mut |text| eprintln!("{text}"),
         stage: &|stage| scanning.store(stage == Stage::Scanning, Ordering::Release),
