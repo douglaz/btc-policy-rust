@@ -1040,3 +1040,29 @@ fn a_lost_or_capped_operator_scan_supplies_nothing() {
     guardian.run(102);
     assert!(guardian.matches_chain());
 }
+
+#[test]
+fn a_new_tip_after_the_third_bracket_earns_a_bracket() {
+    // OPR-82: "at most three brackets per invocation may open at the same tip".
+    let world = World::new(4);
+    let (shared, mut reads) = (Rc::downgrade(&world), 0);
+    world.fail(move |method, _| {
+        if method == "getbestblockhash" {
+            reads += 1;
+            match reads {
+                3 | 6 => return Some(Ok(json!("elsewhere"))),
+                9 => {
+                    shared.upgrade().unwrap().mine(&VAULT, vec![]);
+                }
+                _ => {}
+            }
+        }
+        None
+    });
+    let (result, said) = operate(&world);
+    assert_whole(&world, &result.unwrap());
+    assert_eq!(
+        (world.count("start"), said.matches("are discarded").count()),
+        (1, 3)
+    );
+}

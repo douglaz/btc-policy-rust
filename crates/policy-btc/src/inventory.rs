@@ -49,12 +49,17 @@ impl<B: Backend> Reader<'_, B> {
     /// agreeing. This makes no other per-coin check.
     pub fn read(&mut self) -> Result<Inventory> {
         self.chain_info(self.backend.quick("getblockchaininfo", json!([]))?)?;
+        let mut opened: BTreeMap<String, u32> = BTreeMap::new();
         loop {
             let mut inventory = self.scan()?;
             (self.stage)(Stage::Reading);
-            let mut opened: BTreeMap<String, u32> = BTreeMap::new();
             while self.walk(&mut inventory)? {
                 let hash = &inventory.anchor.hash;
+                let count = opened.entry(hash.clone()).or_default();
+                if *count == 3 {
+                    return Err(bad("the backend reported movement three times at one tip"));
+                }
+                *count += 1;
                 let info = self.ask("getblockchaininfo", json!([]))?;
                 let mut tips = vec![self.chain_info(info)?];
                 for _ in 0..2 {
@@ -67,11 +72,6 @@ impl<B: Backend> Reader<'_, B> {
                     "the tip moved from height {}: these tip reads are discarded, the scan is kept",
                     inventory.anchor.height
                 ));
-                let count = opened.entry(hash.clone()).or_default();
-                *count += 1;
-                if *count == 3 {
-                    return Err(bad("the backend reported movement three times at one tip"));
-                }
             }
             (self.say)(format!(
                 "the block at height {} left the active chain: the inventory is discarded, scanning again",

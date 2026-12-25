@@ -54,6 +54,17 @@ def run_control(
 # Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
 RUST_CONTROLS = [
     (
+        "third-bracket-refuses-a-new-tip",
+        "policy-btc",
+        "policy-btc/src/inventory.rs",
+        '                    inventory.anchor.height\n                ));\n            }',
+        '                    inventory.anchor.height\n                ));\n'
+        '                if *opened.get(hash).unwrap() == 3 {\n'
+        '                    return Err(bad("the backend reported movement three times at one tip"));\n'
+        '                }\n            }',
+        "scripted::a_new_tip_after_the_third_bracket_earns_a_bracket",
+    ),
+    (
         "non-due-escape-gets-backend-work",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
