@@ -102,9 +102,9 @@ fn receive(stream: &UnixStream, patience: Duration) -> io::Result<Zeroizing<Vec<
 }
 
 fn client(folder: &Path, path: &Path, start: bool, pilot: bool) -> Result<String> {
-    // A start includes one backend call, which may take its whole deadline.
+    // Allow the full startup worker budget and the backend preflight deadline.
     let patience = if start {
-        CEREMONY + policy_btc::QUICK_CALL
+        CEREMONY + runtime::START_PATIENCE + policy_btc::QUICK_CALL
     } else {
         CEREMONY
     };
@@ -276,11 +276,19 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
             Ok([b's', pilot @ (0 | 1), text @ ..]) => {
                 let ready = std::str::from_utf8(text)
                     .map_err(|err| fail(64, err))
-                    .and_then(|path| runtime::prepare(&held, folder, Path::new(path), *pilot == 1));
+                    .and_then(|path| runtime::prepare(&held, folder, Path::new(path), *pilot == 1))
+                    .and_then(|ready| {
+                        ready.claim()?;
+                        Ok(ready)
+                    });
                 match ready {
-                    Ok(ready) => {
+                    Ok(mut ready) => {
                         drop(listener);
                         drop(socket);
+                        if let Err((status, message)) = ready.finish_claim() {
+                            let _ = write!(stream, "{status}\n{message}");
+                            return Err((status, message));
+                        }
                         let _ = stream.write_all(b"0\nserving point reached");
                         drop(stream);
                         return runtime::serve(held, ready).map_err(|err| fail(143, err));

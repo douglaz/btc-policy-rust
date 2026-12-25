@@ -122,7 +122,7 @@ impl Drop for Folder {
 struct Federation {
     ports: Vec<u16>,
     live: usize,
-    members: Vec<(Arc<Runtime>, TcpListener)>,
+    members: Vec<(Arc<Runtime>, TcpListener, Workers)>,
     user: Key,
     coordinator: Key,
     wallet: [u8; 32],
@@ -143,7 +143,8 @@ impl Federation {
     }
 
     fn serve(&self) {
-        for (runtime, listener) in &self.members {
+        for (runtime, listener, workers) in &self.members {
+            workers.release(runtime);
             let (runtime, listener) = (Arc::clone(runtime), listener.try_clone().unwrap());
             thread::spawn(move || run(runtime, &listener));
         }
@@ -151,6 +152,17 @@ impl Federation {
 
     /// Run a 2-of-3 regtest ceremony and prepare the first `live` guardians.
     fn prepared(rpc: SocketAddr, live: usize, slack: u64) -> Self {
+        Self::prepared_with(rpc, live, slack, |held, own, config| {
+            prepare(held, own, config, false).unwrap()
+        })
+    }
+
+    fn prepared_with(
+        rpc: SocketAddr,
+        live: usize,
+        slack: u64,
+        mut setup: impl FnMut(&Held, &Path, &Path) -> Ready,
+    ) -> Self {
         let folder = Folder::new("federation");
         let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
         let mut held: Vec<_> = (0..3)
@@ -226,7 +238,9 @@ impl Federation {
             let text = sealed.unwrap().replace(hole, "dXNlcjpwYXNz");
             std::fs::write(&config, text).unwrap();
             std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let mut ready = prepare(&held, &own, &config, false).unwrap();
+            let mut ready = setup(&held, &own, &config);
+            ready.claim().unwrap();
+            ready.finish_claim().unwrap();
             ready.limits = LIMITS;
             facts.get_or_insert_with(|| {
                 let checked = &ready.checked;
@@ -536,7 +550,7 @@ fn lockdown_is_visible_before_policy_persistence() {
     let fake = Arc::clone(&script);
     let federation =
         Federation::prepared(backend(Arc::new(move |m, p| fake.answer(m, p))), 3, SLACK);
-    for (index, (runtime, _)) in federation.members.iter().enumerate() {
+    for (index, (runtime, ..)) in federation.members.iter().enumerate() {
         let now = wall();
         let admit = Command {
             nonce: "lockdown".into(),
@@ -623,12 +637,78 @@ fn a_broken_policy_state_fails_closed() {
     assert!(federation.health(0).locked_down);
 }
 
+thread_local! {
+    static FAIL_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOSE_CLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn before_thread(name: &str) -> Result<()> {
+    if name == "release" && FAIL_THREAD.replace(false) {
+        Err("scripted thread shortage".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn before_claim(generation: &File) {
+    if LOSE_CLAIM.replace(false) {
+        use rustix::fs::{fsetxattr, XattrFlags};
+        fsetxattr(generation, GENERATION, b"competitor", XattrFlags::CREATE).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_claim_leaves_no_wal() {
+    let script = Script::default();
+    let rpc = backend(Arc::new(move |m, p| script.answer(m, p)));
+    Federation::prepared_with(rpc, 1, SLACK, |held, own, config| {
+        LOSE_CLAIM.set(true);
+        let ready = prepare(held, own, config, false).unwrap();
+        assert_eq!(ready.claim().unwrap_err().0, 123);
+        drop(ready);
+        assert!(
+            !own.join("policy.wal").exists(),
+            "the failed claim consumed the WAL path"
+        );
+        rustix::fs::removexattr(config, GENERATION).unwrap();
+        prepare(held, own, config, false).unwrap()
+    });
+}
+
+#[test]
+fn a_start_short_of_threads_can_be_repeated() {
+    let script = Arc::new(Script::default());
+    let fake = Arc::clone(&script);
+    let rpc = backend(Arc::new(move |m, p| fake.answer(m, p)));
+    let federation = Federation::prepared_with(rpc, 1, SLACK, |held, own, config| {
+        FAIL_THREAD.set(true);
+        let (status, reason) = prepare(held, own, config, false).err().unwrap();
+        assert_eq!((status, reason.as_str()), (143, "scripted thread shortage"));
+        assert_eq!(
+            rustix::fs::getxattr_query(config, GENERATION),
+            Err(rustix::io::Errno::NODATA),
+            "the generation was used before all required threads existed"
+        );
+        assert!(!own.join("policy.wal").exists());
+        let ready = prepare(held, own, config, false).unwrap();
+        assert_eq!(
+            script.count("getblockchaininfo"),
+            1,
+            "only MAN-36 preflight may call"
+        );
+        assert_eq!(script.count("scan"), 0);
+        ready
+    });
+    federation.serve();
+    federation.until_ready(10);
+}
+
 /// No failed `accept` ends a guardian. It goes on serving, and its duties go on.
 #[test]
 fn a_failing_listener_ends_no_guardian() {
     let script = Arc::new(Script::default());
     let federation = script.federation(SLACK);
-    let (runtime, listener) = &federation.members[0];
+    let (runtime, listener, _) = &federation.members[0];
     // Every `accept` that finds nobody waiting fails from now on. The open one ends first.
     listener.set_nonblocking(true).unwrap();
     federation.health(0);
@@ -660,7 +740,7 @@ fn an_escape_that_the_network_loses_is_sent_again_inside_its_window() {
         until(8, "coins at the new tip", || {
             let mut members = federation.members.iter();
             members
-                .all(|(runtime, _)| runtime.vault_at(&hash).is_some())
+                .all(|(runtime, ..)| runtime.vault_at(&hash).is_some())
                 .then_some(())
         });
     };

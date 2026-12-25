@@ -54,6 +54,15 @@ def run_control(
 # Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
 RUST_CONTROLS = [
     (
+        "claim-precedes-worker-start",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "    let workers = Workers::prepare(&manifest, local).map_err(|err| fail(143, err))?;",
+        '    let _ = rustix::fs::fsetxattr(&generation, GENERATION, b"1", rustix::fs::XattrFlags::CREATE);\n'
+        "    let workers = Workers::prepare(&manifest, local).map_err(|err| fail(143, err))?;",
+        "rev5::runtime::drills::a_start_short_of_threads_can_be_repeated",
+    ),
+    (
         "lockdown-delayed-by-persistence",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",

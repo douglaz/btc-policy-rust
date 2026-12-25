@@ -123,12 +123,7 @@ fn derive_subkey(master: &[u8; 32], domain: &[u8]) -> [u8; 32] {
     out
 }
 
-fn chain_hash(
-    seq: u64,
-    prev_hash: &[u8; 32],
-    nonce: &[u8; 16],
-    tag: &[u8; 32],
-) -> [u8; 32] {
+fn chain_hash(seq: u64, prev_hash: &[u8; 32], nonce: &[u8; 16], tag: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"btc-policy-rust-wal-chain-v1");
     h.update(seq.to_le_bytes());
@@ -193,7 +188,9 @@ pub enum WalEntry {
         tx_class: TxClass,
         hot_charge: u64,
     },
-    Revision5 { command: policy_ffi::rev5::Command },
+    Revision5 {
+        command: policy_ffi::rev5::Command,
+    },
     Poison,
 }
 
@@ -261,7 +258,9 @@ impl WalEntry {
                 now: *now,
             }),
             WalEntry::Freeze { .. } => None,
-            WalEntry::Carrier { .. } | WalEntry::Authority { .. } | WalEntry::Revision5 { .. } => None,
+            WalEntry::Carrier { .. } | WalEntry::Authority { .. } | WalEntry::Revision5 { .. } => {
+                None
+            }
             WalEntry::Poison => Some(Action::Poison),
         }
     }
@@ -361,16 +360,27 @@ impl EncryptedWal {
         ))
     }
 
+    /// Publish a staged log at its final path without replacing another file. The caller owns
+    /// removal of the staging link.
+    pub fn publish(&mut self, path: &Path) -> Result<(), WalError> {
+        std::fs::hard_link(&self.path, path).map_err(wal_io)?;
+        self.path = path.to_path_buf();
+        Ok(())
+    }
+
     /// Encrypt, authenticate, append, and `fsync` a single WAL entry.
     pub fn append(&mut self, entry: &WalEntry) -> Result<u64, WalError> {
         if self.append_failed {
-            return Err(WalError::Io("append disabled after a failed WAL write".into()));
+            return Err(WalError::Io(
+                "append disabled after a failed WAL write".into(),
+            ));
         }
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(entry).map_err(|e| WalError::Codec(e.to_string()))?,
-        );
+        let plaintext =
+            Zeroizing::new(serde_json::to_vec(entry).map_err(|e| WalError::Codec(e.to_string()))?);
         if plaintext.len() > MAX_RECORD_PLAINTEXT {
-            return Err(WalError::Codec("record exceeds MAX_RECORD_PLAINTEXT".into()));
+            return Err(WalError::Codec(
+                "record exceeds MAX_RECORD_PLAINTEXT".into(),
+            ));
         }
 
         let seq = self.next_seq;
@@ -379,7 +389,9 @@ impl EncryptedWal {
             .ok_or(WalError::CorruptOrTampered("sequence overflow"))?;
         let nonce = derive_nonce(&self.key, seq, &self.tip_hash);
         let ciphertext = self.key.xor_stream(&nonce, &plaintext);
-        let tag = self.key.compute_mac(seq, &self.tip_hash, &nonce, &ciphertext);
+        let tag = self
+            .key
+            .compute_mac(seq, &self.tip_hash, &nonce, &ciphertext);
 
         let mut frame = Vec::with_capacity(RECORD_HEADER_LEN + ciphertext.len() + MAC_LEN);
         frame.extend_from_slice(&WAL_MAGIC);
@@ -486,10 +498,17 @@ mod tests {
     fn roundtrip_and_tamper_detection() {
         let path = tmp_wal_path("roundtrip");
         let master = [0x5Au8; 32];
-        let (mut wal, entries) = EncryptedWal::open(&path, WalKey::from_master_bytes(master)).unwrap();
+        let (mut wal, entries) =
+            EncryptedWal::open(&path, WalKey::from_master_bytes(master)).unwrap();
         assert!(entries.is_empty());
 
-        assert_eq!(wal.append(&WalEntry::Genesis { policy: sample_cfg() }).unwrap(), 0);
+        assert_eq!(
+            wal.append(&WalEntry::Genesis {
+                policy: sample_cfg()
+            })
+            .unwrap(),
+            0
+        );
         assert_eq!(wal.append(&WalEntry::Tick { now: 1234 }).unwrap(), 1);
         assert_eq!(wal.append(&WalEntry::Poison).unwrap(), 2);
 

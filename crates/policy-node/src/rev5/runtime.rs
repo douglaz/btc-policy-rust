@@ -29,7 +29,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -45,8 +45,8 @@ type Result<T> = std::result::Result<T, String>;
 const RETRY: Duration = Duration::from_millis(300);
 /// How long a peer's copy may wait for its ruling. The peer allows its whole exchange 5 seconds.
 const RECEIPT: Duration = Duration::from_secs(4);
-/// How long a start waits for each thread it needs.
-const START_PATIENCE: Duration = Duration::from_secs(60);
+/// Total time allowed to start all required workers.
+pub(super) const START_PATIENCE: Duration = Duration::from_secs(60);
 
 pub(super) struct Ready {
     listener: TcpListener,
@@ -60,6 +60,8 @@ pub(super) struct Ready {
     salt: [u8; 32],
     sign_timeout: Duration,
     limits: Limits,
+    staged: StagedWal,
+    workers: Workers,
 }
 
 struct Operator {
@@ -229,6 +231,47 @@ fn open_generation(
     Ok((file, text, locked))
 }
 
+/// Start work can fail even after a fresh WAL has been opened. Only publish its usual name after
+/// claiming the configuration. Each attempt owns a different staging directory.
+struct StagedWal {
+    dir: PathBuf,
+    target: PathBuf,
+}
+
+impl Drop for StagedWal {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join("policy.wal"));
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+impl Ready {
+    pub(super) fn claim(&self) -> StartResult<()> {
+        use rustix::fs::{fsetxattr, XattrFlags};
+        #[cfg(test)]
+        drills::before_claim(&self.state.generation);
+        match fsetxattr(&self.state.generation, GENERATION, b"1", XattrFlags::CREATE) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::EXIST) => {
+                Err(fail(123, "configuration generation has already run"))
+            }
+            Err(err) => Err(fail(122, err)),
+        }
+    }
+
+    /// Once the create-only claim succeeds, this generation cannot try another start.
+    pub(super) fn finish_claim(&mut self) -> StartResult<()> {
+        self.state
+            .generation
+            .sync_all()
+            .map_err(|err| fail(122, err))?;
+        self.state
+            .wal
+            .publish(&self.staged.target)
+            .map_err(|err| fail(123, err))
+    }
+}
+
 pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> StartResult<Ready> {
     if !path.is_absolute() {
         return Err(fail(101, "configuration requires an absolute path"));
@@ -263,13 +306,15 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
     let local = config.channel.node_id;
     let rpc = rpc_from_auth(&config.chain_backend.rpc_addr, &config.chain_backend.auth)
         .map_err(|err| fail(64, err))?;
+    let listener = transport::bind(addr).map_err(|err| fail(121, err))?;
+    let workers = Workers::prepare(&manifest, local).map_err(|err| fail(143, err))?;
+    // MAN-36 requires this preflight. The workers cannot talk to the backend until claimed.
     let info = rpc
         .get_blockchain_info()
         .map_err(|_| fail(120, "backend check failed"))?;
     if !info.follows(&manifest.network) {
         return Err(fail(120, "backend check failed: wrong network"));
     }
-    let listener = transport::bind(addr).map_err(|err| fail(121, err))?;
     let backoff = config
         .pin_attempt_budget
         .backoff_schedule
@@ -301,16 +346,20 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
     };
     let engine = Engine::new(&limits).map_err(|err| fail(128, err))?;
     let salt = random().map_err(|err| fail(128, err))?;
-    let wal_path = folder.join("policy.wal");
-    if wal_path.symlink_metadata().is_ok() {
-        return Err(fail(123, "configuration generation has already run"));
-    }
-    let wal_key = WalKey::from_master_bytes(random().map_err(|err| fail(128, err))?);
-    let (mut wal, prior) = EncryptedWal::open(wal_path, wal_key).map_err(|err| fail(123, err))?;
-    if !prior.is_empty() {
-        return Err(fail(123, "configuration generation has already run"));
-    }
     let latch = Arc::new(AtomicBool::new(locked));
+    let target = folder.join("policy.wal");
+    match target.symlink_metadata() {
+        Ok(_) => return Err(fail(123, "configuration generation has already run")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(fail(123, err)),
+    }
+    let suffix = hex::encode(random::<16>().map_err(|err| fail(128, err))?);
+    let dir = folder.join(format!(".start-{suffix}"));
+    std::fs::create_dir(&dir).map_err(|err| fail(123, err))?;
+    let staged = StagedWal { dir, target };
+    let wal_key = WalKey::from_master_bytes(random().map_err(|err| fail(128, err))?);
+    let (mut wal, _) =
+        EncryptedWal::open(staged.dir.join("policy.wal"), wal_key).map_err(|err| fail(123, err))?;
     if locked {
         let command = Command {
             kind: "latch".into(),
@@ -320,14 +369,6 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         engine.step(&command, true).map_err(|err| fail(123, err))?;
         wal.append(&WalEntry::Revision5 { command })
             .map_err(|err| fail(123, err))?;
-    }
-    use rustix::fs::{fsetxattr, XattrFlags};
-    match fsetxattr(&generation, GENERATION, b"1", XattrFlags::CREATE) {
-        Ok(()) => generation.sync_all().map_err(|err| fail(122, err))?,
-        Err(rustix::io::Errno::EXIST) => {
-            return Err(fail(123, "configuration generation has already run"))
-        }
-        Err(err) => return Err(fail(122, err)),
     }
     let state = State {
         engine,
@@ -360,6 +401,8 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         salt,
         sign_timeout,
         limits: Limits::FIXED,
+        staged,
+        workers,
     })
 }
 
@@ -1976,7 +2019,7 @@ fn converse<S: Read + Write, Guard>(
     )))
 }
 
-fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener) {
+fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
     let Ready {
         listener,
         rpc,
@@ -1989,6 +2032,8 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener) {
         salt,
         sign_timeout,
         limits,
+        workers,
+        staged: _,
     } = ready;
     let links = manifest.nodes.iter().map(|_| Link::default()).collect();
     let runtime = Arc::new(Runtime {
@@ -2017,60 +2062,92 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener) {
         started: Instant::now(),
         salt,
     });
-    (runtime, listener)
+    (runtime, listener, workers)
 }
 
 pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
-    let (runtime, listener) = assembled(held, ready);
+    let (runtime, listener, workers) = assembled(held, ready);
+    workers.release(&runtime);
     run(runtime, &listener)
 }
 
-/// Start one of the threads that a guardian must not serve without. This guardian has already used
-/// its only start, so a passing shortage is waited out. One that lasts is fatal (`STO-13`).
-fn start(name: &str, work: impl Fn() + Clone + std::marker::Send + 'static) -> Result<()> {
-    let end = Instant::now() + START_PATIENCE;
-    let mut trouble = Trouble::default();
-    loop {
-        match thread::Builder::new().name(name.into()).spawn(work.clone()) {
-            Ok(_) => return Ok(()),
-            Err(err) if Instant::now() >= end => {
-                return Err(format!("the {name} thread did not start: {err}"));
+/// A start owns every worker's gate. Dropping a failed attempt disconnects them all.
+struct Workers(Vec<mpsc::SyncSender<Arc<Runtime>>>);
+
+impl Workers {
+    fn prepare(manifest: &Manifest, local: u16) -> Result<Self> {
+        let mut workers = Self(Vec::new());
+        let end = Instant::now() + START_PATIENCE;
+        // A guardian that lacks one of these, the deadline driver above all, must not serve.
+        let duties: [(&str, fn(&Runtime)); 4] = [
+            ("deadline", Runtime::drive_deadline),
+            ("vault-coins", Runtime::refresh),
+            ("watchtower", Runtime::watch),
+            ("release", Runtime::release),
+        ];
+        for (name, duty) in duties {
+            workers.add(name, end, duty)?;
+        }
+        for peer in manifest
+            .nodes
+            .iter()
+            .map(|member| member.node_id)
+            .filter(|id| *id != local)
+        {
+            workers.add("peer", end, move |runtime| loop {
+                if runtime.send_pass(peer) {
+                    runtime.await_work(peer);
+                } else {
+                    thread::sleep(RETRY);
+                }
+            })?;
+        }
+        Ok(workers)
+    }
+
+    fn add(
+        &mut self,
+        name: &str,
+        end: Instant,
+        work: impl Fn(&Runtime) + Clone + std::marker::Send + 'static,
+    ) -> Result<()> {
+        #[cfg(test)]
+        drills::before_thread(name)?;
+        let mut trouble = Trouble::default();
+        loop {
+            let (send, gate) = mpsc::sync_channel::<Arc<Runtime>>(1);
+            let work = work.clone();
+            match thread::Builder::new().name(name.into()).spawn(move || {
+                if let Ok(runtime) = gate.recv() {
+                    work(&runtime);
+                }
+            }) {
+                Ok(_) => {
+                    self.0.push(send);
+                    return Ok(());
+                }
+                Err(err) if Instant::now() >= end => {
+                    return Err(format!("the {name} thread did not start: {err}"));
+                }
+                Err(err) => trouble.wait("starting a thread", &err),
             }
-            Err(err) => trouble.wait("starting a thread", &err),
+        }
+    }
+
+    fn release(&self, runtime: &Arc<Runtime>) {
+        for worker in &self.0 {
+            worker.send(Arc::clone(runtime)).expect("waiting worker");
         }
     }
 }
 
-/// Serve until the process dies. Nothing that a peer, the backend or the system does for a moment
-/// may end this function, because no guardian can start again.
+/// Serve until the process dies. Passing listener or handler shortages keep it alive.
 fn run(runtime: Arc<Runtime>, listener: &TcpListener) -> Result<String> {
     let local = runtime.local;
-    // A guardian that lacks one of these, the deadline driver above all, must not serve.
-    let duties: [(&str, fn(&Runtime)); 4] = [
-        ("deadline", Runtime::drive_deadline),
-        ("vault-coins", Runtime::refresh),
-        ("watchtower", Runtime::watch),
-        ("release", Runtime::release),
-    ];
     let _ = writeln!(
         std::io::stderr(),
         "WARNING: Automatic Escape is unavailable until the first full scan of the vault's coins has finished"
     );
-    for (name, duty) in duties {
-        let runtime = Arc::clone(&runtime);
-        start(name, move || duty(&runtime))?;
-    }
-    let members = runtime.manifest.nodes.iter().map(|member| member.node_id);
-    for peer in members.filter(|id| *id != local) {
-        let runtime = Arc::clone(&runtime);
-        start("peer", move || loop {
-            if runtime.send_pass(peer) {
-                runtime.await_work(peer);
-            } else {
-                thread::sleep(RETRY);
-            }
-        })?;
-    }
     // A closed or full standard output costs these lines only.
     let _ = writeln!(
         std::io::stdout(),
