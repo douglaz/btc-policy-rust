@@ -270,7 +270,8 @@ impl BitcoinRpcClient {
         let (sender, reply) = mpsc::sync_channel(1);
         let socket = Arc::new(Mutex::new(Socket::Connecting));
         let (client, slot, method) = (self.clone(), Arc::clone(&socket), method.to_owned());
-        std::thread::spawn(move || {
+        let unstarted = sender.clone();
+        let thread = std::thread::Builder::new().spawn(move || {
             let result = client.connect().and_then(|timed| {
                 let lost = |e: &dyn std::fmt::Display| BtcError::Network(e.to_string());
                 {
@@ -284,6 +285,9 @@ impl BitcoinRpcClient {
             });
             let _ = sender.send(result);
         });
+        if let Err(e) = thread {
+            let _ = unstarted.send(Err(BtcError::Network(format!("no thread: {e}"))));
+        }
         LongCall { socket, reply }
     }
 

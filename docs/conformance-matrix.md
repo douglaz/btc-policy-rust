@@ -53,5 +53,6 @@ live test needs `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core.
 | `WTC-7`, `WTC-8`, `WTC-9` descriptor wallet | Not implemented | None | `vault_wallet_serving` is always false |
 | `WTC-12`, `WTC-13`, `WTC-14` watchtower | `policy-btc::chain::Watchtower` | `scripted`; controls `missing-prevout-skipped`, `verbose-block-read-whole` | |
 | `STO-13`, `STO-14` background loops | `policy-node::rev5::runtime::duties` | `drills`; control `no-deadline-driver` | The cache refresher runs every second |
+| `STO-13`, `ADR-0032` decision 5: a shortage does not end a guardian | `policy-node::rev5`, `rev5::transport::Trouble` | `drills`; `guardian_start.rs` on a real process; control `failed-accept-ends-the-guardian` | A thread that cannot start within a minute of the start is fatal |
 | `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | |
 | `OPR-50`, `OPR-82` Operator scan | `policy-btc::inventory`, `policy-operator::watch` | `scripted`; `policy-operator/tests/watch.rs`; control `operator-skips-the-merkle-root` | `watch` only, without evidence for single coins |

@@ -101,8 +101,10 @@ requirements:
     implementation: crates/policy-node/src/rev5/runtime/duties.rs
     tests:
       - crates/policy-node/src/rev5/runtime/drills.rs
+      - crates/policy-node/tests/guardian_start.rs
     controls:
       - no-deadline-driver
+      - failed-accept-ends-the-guardian
   - id: STO-14
     status: verified
     implementation: crates/policy-node/src/rev5/runtime/duties.rs

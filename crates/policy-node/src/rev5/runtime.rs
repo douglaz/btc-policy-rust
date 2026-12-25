@@ -1,5 +1,5 @@
 use super::http::{self, Reply, Route};
-use super::transport::{self, DeadlineSocket, Permit, Permits, NET_TIMEOUT};
+use super::transport::{self, DeadlineSocket, Permit, Permits, Trouble, NET_TIMEOUT};
 use super::{fail, Held, Result as StartResult};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use policy_btc::chain::{Anchor, Cache, ChainSync, VaultSpend};
@@ -45,6 +45,8 @@ type Result<T> = std::result::Result<T, String>;
 const RETRY: Duration = Duration::from_millis(300);
 /// How long a peer's copy may wait for its ruling. The peer allows its whole exchange 5 seconds.
 const RECEIPT: Duration = Duration::from_secs(4);
+/// How long a start waits for each thread it needs.
+const START_PATIENCE: Duration = Duration::from_secs(60);
 
 pub(super) struct Ready {
     listener: TcpListener,
@@ -1804,7 +1806,8 @@ impl Runtime {
         let Some(delivery) = delivery else {
             return Ok(());
         };
-        println!(
+        let _ = writeln!(
+            std::io::stdout(),
             "escape_export recipient {} txid {txid} {delivery:?}",
             operator.link.recipient
         );
@@ -1991,24 +1994,26 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
     run(runtime, &listener)
 }
 
+/// Start one of the threads that a guardian must not serve without. This guardian has already used
+/// its only start, so a passing shortage is waited out. One that lasts is fatal (`STO-13`).
+fn start(name: &str, work: impl Fn() + Clone + std::marker::Send + 'static) -> Result<()> {
+    let end = Instant::now() + START_PATIENCE;
+    let mut trouble = Trouble::default();
+    loop {
+        match thread::Builder::new().name(name.into()).spawn(work.clone()) {
+            Ok(_) => return Ok(()),
+            Err(err) if Instant::now() >= end => {
+                return Err(format!("the {name} thread did not start: {err}"));
+            }
+            Err(err) => trouble.wait("starting a thread", &err),
+        }
+    }
+}
+
+/// Serve until the process dies. Nothing that a peer, the backend or the system does for a moment
+/// may end this function, because no guardian can start again.
 fn run(runtime: Arc<Runtime>, listener: &TcpListener) -> Result<String> {
     let local = runtime.local;
-    for peer in runtime
-        .manifest
-        .nodes
-        .iter()
-        .map(|member| member.node_id)
-        .filter(|id| *id != local)
-    {
-        let runtime = Arc::clone(&runtime);
-        thread::spawn(move || loop {
-            if runtime.send_pass(peer) {
-                runtime.await_work(peer);
-            } else {
-                thread::sleep(RETRY);
-            }
-        });
-    }
     // A guardian that lacks one of these, the deadline driver above all, must not serve.
     let duties: [(&str, fn(&Runtime)); 4] = [
         ("deadline", Runtime::drive_deadline),
@@ -2022,30 +2027,42 @@ fn run(runtime: Arc<Runtime>, listener: &TcpListener) -> Result<String> {
     );
     for (name, duty) in duties {
         let runtime = Arc::clone(&runtime);
-        thread::Builder::new()
-            .name(name.into())
-            .spawn(move || duty(&runtime))
-            .map_err(|err| format!("the {name} thread did not start: {err}"))?;
+        start(name, move || duty(&runtime))?;
     }
-    println!("node_id {local}");
-    println!(
-        "signing_pubkey {}",
-        hex::encode(runtime.held.signing.public_key())
+    let members = runtime.manifest.nodes.iter().map(|member| member.node_id);
+    for peer in members.filter(|id| *id != local) {
+        let runtime = Arc::clone(&runtime);
+        start("peer", move || loop {
+            if runtime.send_pass(peer) {
+                runtime.await_work(peer);
+            } else {
+                thread::sleep(RETRY);
+            }
+        })?;
+    }
+    // A closed or full standard output costs these lines only.
+    let _ = writeln!(
+        std::io::stdout(),
+        "node_id {local}\nsigning_pubkey {}\nchannel_pubkey {}\nmanifest_hash {}\nserving point reached",
+        hex::encode(runtime.held.signing.public_key()),
+        hex::encode(runtime.held.channel.public_key()),
+        runtime.manifest.manifest_hash
     );
-    println!(
-        "channel_pubkey {}",
-        hex::encode(runtime.held.channel.public_key())
-    );
-    println!("manifest_hash {}", runtime.manifest.manifest_hash);
-    println!("serving point reached");
     let connections = Permits::new(128);
-    for stream in listener.incoming() {
-        let stream = stream.map_err(|err| err.to_string())?;
+    let mut trouble = Trouble::default();
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(err) => {
+                trouble.wait("accepting a connection", &err);
+                continue;
+            }
+        };
         let Some(permit) = connections.try_take() else {
             continue;
         };
         let runtime = Arc::clone(&runtime);
-        thread::spawn(move || {
+        let served = thread::Builder::new().spawn(move || {
             // A handler that panics on a broken policy state gives its place back too.
             let _permit = permit;
             match &runtime.network {
@@ -2087,8 +2104,10 @@ fn run(runtime: Arc<Runtime>, listener: &TcpListener) -> Result<String> {
                 }
             }
         });
+        if let Err(err) = served {
+            trouble.wait("starting a thread", &err);
+        }
     }
-    Err("guardian listener closed".into())
 }
 
 #[cfg(test)]

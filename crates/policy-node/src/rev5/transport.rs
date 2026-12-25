@@ -12,6 +12,32 @@ use socket2::{Domain, SockAddr, Socket, Type};
 /// Bounds one phase of a connection: its headers with any handshake, its body, or its reply.
 pub const NET_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Rides out the failures of a loop that must not end. It waits after each, so that a shortage does
+/// not make the loop spin, and it reports one a minute at most.
+#[derive(Default)]
+pub struct Trouble {
+    reported: Option<Instant>,
+}
+
+impl Trouble {
+    const PAUSE: Duration = Duration::from_millis(100);
+    const QUIET: Duration = Duration::from_secs(60);
+
+    pub fn wait(&mut self, action: &str, error: &io::Error) {
+        if self.reported.is_none_or(|at| at.elapsed() >= Self::QUIET) {
+            self.reported = Some(Instant::now());
+            let _ = writeln!(
+                io::stderr(),
+                "WARNING: {action} failed and is tried again: {error}"
+            );
+        }
+        // A connection that its peer gave up is no shortage, and must not slow down the others.
+        if error.kind() != io::ErrorKind::ConnectionAborted {
+            thread::sleep(Self::PAUSE);
+        }
+    }
+}
+
 /// A fixed number of concurrent uses of one surface or resource.
 pub struct Permits {
     free: Mutex<usize>,

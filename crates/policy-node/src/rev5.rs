@@ -260,8 +260,16 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     publish(folder, &bundle).map_err(|err| fail(128, err))?;
     println!("{bundle}");
     io::stdout().flush().map_err(|err| fail(128, err))?;
-    for stream in listener.incoming() {
-        let mut stream = stream.map_err(|err| fail(141, err))?;
+    let mut trouble = transport::Trouble::default();
+    loop {
+        // The keys exist in this process only, so a failed `accept` must not end it.
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(err) => {
+                trouble.wait("accepting a ceremony request", &err);
+                continue;
+            }
+        };
         let request = receive(&stream, CEREMONY);
         let response = match request.as_ref().map(|bytes| bytes.as_slice()) {
             Ok([b'e', pilot @ (0 | 1), text @ ..]) => held.endorse(text, *pilot == 1),
@@ -288,7 +296,6 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
         };
         let _ = write!(stream, "{status}\n{message}");
     }
-    Err(fail(141, "ceremony listener closed"))
 }
 
 /// `--ceremony` is the pure-Lean guardian's name for `--enroll`.

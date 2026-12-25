@@ -59,6 +59,10 @@ reply.
 | 64 concurrent `/channel` requests | 429 with a one-second retry |
 | 1 concurrent `/pending` request | 429 |
 
+A shortage of file descriptors or threads costs connections, not the guardian: it
+waits a moment, warns at most once a minute and goes on. Lockdown still comes on
+time.
+
 A guardian acknowledges a peer's copy of a spend request only once it has ruled
 on the request and started to relay it. Until then it answers 429, and the peer
 retries. A request refused by policy is not relayed. An over-cap spend and

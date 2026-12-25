@@ -3,11 +3,13 @@
 use policy_btc::PUBLIC_SIGNET_CHALLENGE;
 use policy_crypto::rev5::{random, Key};
 use policy_operator::rev5::{assemble, seal};
+use rustix::process::{getrlimit, prlimit, Pid, Resource, Rlimit};
 use serde_json::{json, Value};
 use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -150,7 +152,7 @@ fn a_new_guardian_takes_the_folder_of_one_that_ended() {
 }
 
 #[test]
-fn a_guardian_refuses_a_noncanonical_start_configuration() {
+fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
     let folder = format!("guardian-start-{}", hex::encode(random::<8>().unwrap()));
     let root = Root(std::env::temp_dir().join(folder));
     fs::create_dir(&root.0).unwrap();
@@ -271,6 +273,26 @@ fn a_guardian_refuses_a_noncanonical_start_configuration() {
         assert_eq!(guardian.start(&text), (120, "backend check failed".into()));
     }
 
+    // It holds its keys in memory only, so a passing lack of descriptors or threads must not end it.
+    let starved = |resource: Resource, visit: &dyn Fn()| {
+        let pid = Some(Pid::from_child(&guardian.process));
+        let full = getrlimit(resource);
+        let none = Rlimit {
+            current: Some(1),
+            maximum: full.maximum,
+        };
+        prlimit(pid, resource, none).unwrap();
+        // The `accept` that already waits still works. The later ones meet the shortage.
+        for _ in 0..3 {
+            visit();
+            sleep(Duration::from_millis(100));
+        }
+        prlimit(pid, resource, full).unwrap();
+    };
+    starved(Resource::Nofile, &|| {
+        let _ = UnixStream::connect(guardian.folder.join("ceremony.sock"));
+    });
+
     // A signet backend must also name the public challenge, in either case.
     let info = Arc::new(Mutex::new(Value::Null));
     backend_at(port, Arc::clone(&info));
@@ -299,4 +321,25 @@ fn a_guardian_refuses_a_noncanonical_start_configuration() {
         start("signet", Some(&public)),
         (0, "serving point reached".into())
     );
+
+    let health = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", ports[0])).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .ok()?;
+        stream.write_all(b"GET /healthz HTTP/1.1\r\n\r\n").ok()?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).ok()?;
+        reply.starts_with("HTTP/1.1 200").then_some(())
+    };
+    for resource in [Resource::Nofile, Resource::Nproc] {
+        starved(resource, &|| {
+            health();
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while health().is_none() {
+            assert!(Instant::now() < until, "{resource:?} ended the guardian");
+            sleep(Duration::from_millis(50));
+        }
+    }
 }

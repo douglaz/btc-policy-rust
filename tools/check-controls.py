@@ -125,6 +125,14 @@ RUST_CONTROLS = [
         '        ("deadline", |_| ()),\n',
         "rev5::runtime::drills::a_silent_backend_holds_up_no_reader_and_no_request",
     ),
+    (
+        "failed-accept-ends-the-guardian",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        'trouble.wait("accepting a connection", &err);\n                continue;',
+        "return Err(err.to_string());",
+        "rev5::runtime::drills::a_failing_listener_ends_no_guardian",
+    ),
 ]
 
 

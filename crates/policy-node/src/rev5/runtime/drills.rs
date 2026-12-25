@@ -20,9 +20,18 @@ const LIMITS: Limits = Limits {
 };
 const HOLD: u64 = 4;
 const DURESS: u64 = 3;
+const SLACK: u64 = 60;
 const HOT_FEE: u64 = 3000;
+const ESCAPE_FEE: u64 = 2000;
 const NORMAL_PIN: &str = "1111";
 const DURESS_PIN: &str = "2222";
+
+/// The vault coin that every scan of a scripted chain finds until a block spends it.
+const COIN: Coin = (
+    "1111111111111111111111111111111111111111111111111111111111111111",
+    0,
+    10_000_000,
+);
 
 /// Answers one call. It may block, and `None` drops the connection.
 type Answer =
@@ -113,6 +122,7 @@ impl Drop for Folder {
 struct Federation {
     ports: Vec<u16>,
     live: usize,
+    members: Vec<(Arc<Runtime>, TcpListener)>,
     user: Key,
     coordinator: Key,
     wallet: [u8; 32],
@@ -127,13 +137,20 @@ type Coin<'a> = (&'a str, u32, u64);
 
 impl Federation {
     fn start(rpc: SocketAddr, live: usize) -> Self {
-        Self::start_with(rpc, live, |held, ready| {
-            thread::spawn(move || serve(held, ready));
-        })
+        let federation = Self::prepared(rpc, live, SLACK);
+        federation.serve();
+        federation
     }
 
-    /// Run a 2-of-3 regtest ceremony and hand over the first `live` guardians.
-    fn start_with(rpc: SocketAddr, live: usize, mut serve: impl FnMut(Held, Ready)) -> Self {
+    fn serve(&self) {
+        for (runtime, listener) in &self.members {
+            let (runtime, listener) = (Arc::clone(runtime), listener.try_clone().unwrap());
+            thread::spawn(move || run(runtime, &listener));
+        }
+    }
+
+    /// Run a 2-of-3 regtest ceremony and prepare the first `live` guardians.
+    fn prepared(rpc: SocketAddr, live: usize, slack: u64) -> Self {
         let folder = Folder::new("federation");
         let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
         let mut held: Vec<_> = (0..3)
@@ -182,7 +199,7 @@ impl Federation {
             ("hold_secs", HOLD),
             ("duress_delay_secs", DURESS),
             ("epsilon_secs", 0),
-            ("combine_slack_secs", 60),
+            ("combine_slack_secs", slack),
             ("delivery_horizon_secs", 1),
             ("escape_feerate_floor", 1),
         ] {
@@ -199,7 +216,7 @@ impl Federation {
         }
         seal(&assembly).unwrap();
 
-        let mut facts = None;
+        let (mut facts, mut members) = (None, Vec::new());
         for (id, held) in held.into_iter().enumerate().take(live) {
             let own = folder.0.join(format!("guardian-{id}"));
             std::fs::create_dir(&own).unwrap();
@@ -221,12 +238,13 @@ impl Federation {
                     first(&checked.escape),
                 )
             });
-            serve(held, ready);
+            members.push(assembled(held, ready));
         }
         let (wallet, vault, hot, escape) = facts.unwrap();
         Self {
             ports,
             live,
+            members,
             user,
             coordinator,
             wallet,
@@ -261,7 +279,7 @@ impl Federation {
     /// Submit a Hot spend of one coin with its Escape. Returns the Escape's txid.
     fn submit(&self, coin: Coin, pin: &str) -> String {
         let (spend, _) = self.psbt(coin, &self.hot, HOT_FEE);
-        let (escape, txid) = self.psbt(coin, &self.escape, 2000);
+        let (escape, txid) = self.psbt(coin, &self.escape, ESCAPE_FEE);
         let nonce = hex::encode(random::<32>().unwrap());
         let mut body = json!({"spend": {"spend": spend, "escape": escape, "pin": pin,
             "nonce": nonce, "expiry": wall() + 100, "policy_version": 1, "coord_sig": ""}});
@@ -285,6 +303,17 @@ impl Federation {
         self.health(member).vault_chain_sync.unwrap()
     }
 
+    /// Wait until no guardian counts a spend as pending any more.
+    #[track_caller]
+    fn until_settled(&self) {
+        for port in &self.ports[..self.live] {
+            until(15, "a settled spend", || {
+                let reply = http(*port, "GET", "/pending", b"", 1)?;
+                (reply["pending"] == json!([])).then_some(())
+            });
+        }
+    }
+
     #[track_caller]
     fn until_ready(&self, secs: u64) {
         for member in 0..self.live {
@@ -295,7 +324,7 @@ impl Federation {
     }
 }
 
-/// A made-up chain whose blocks hold nothing. Every method is counted.
+/// A made-up chain whose blocks hold nothing, but for one spend. Every method is counted.
 #[derive(Default)]
 struct Script {
     tip: AtomicU64,
@@ -303,18 +332,60 @@ struct Script {
     /// Drop the connection of so many `getblockhash` calls.
     drops: AtomicU64,
     calls: Mutex<HashMap<String, u64>>,
-    /// The vault's script, and the txid of the Hot spend that comes next.
+    /// The vault's script, and the txid of the transaction that comes next.
     vault: Mutex<String>,
-    hot: Mutex<String>,
+    next: Mutex<String>,
+    /// Never answer a broadcast.
+    silent: AtomicBool,
+    /// Whether the mempool holds that transaction, and whether the block at height 6 does.
+    pooled: AtomicBool,
+    mined: AtomicBool,
+    /// Changes every block from height 6.
+    fork: AtomicU64,
 }
 
 impl Script {
+    /// Two guardians at the tip of this chain.
+    fn federation(self: &Arc<Self>, slack: u64) -> Federation {
+        self.tip.store(5, Ordering::SeqCst);
+        let fake = Arc::clone(self);
+        let rpc = backend(Arc::new(move |method, params| fake.answer(method, params)));
+        let federation = Federation::prepared(rpc, 2, slack);
+        *self.vault.lock().unwrap() = hex::encode(&federation.vault.script_pubkey);
+        federation.serve();
+        federation.until_ready(10);
+        federation
+    }
+
+    fn hash(&self, height: u64) -> String {
+        let fork = self.fork.load(Ordering::SeqCst);
+        format!("{:048x}{height:016x}", if height > 5 { fork } else { 0 })
+    }
+
+    /// Lose the transaction from the mempool. Returns the broadcasts so far.
+    fn evict(&self) -> u64 {
+        let sent = self.count("sendrawtransaction");
+        assert!(self.pooled.swap(false, Ordering::SeqCst), "nothing to lose");
+        sent
+    }
+
+    #[track_caller]
+    fn until_sent_after(&self, sent: u64) {
+        until(8, "a broadcast", || {
+            (self.count("sendrawtransaction") > sent).then_some(())
+        });
+    }
+
     fn count(&self, method: &str) -> u64 {
         self.calls.lock().unwrap().get(method).copied().unwrap_or(0)
     }
 
     fn answer(&self, method: &str, params: &Value) -> Option<std::result::Result<Value, i64>> {
-        let hash = |height: u64| format!("{height:064x}");
+        let hash = |height: u64| self.hash(height);
+        let mined = self.mined.load(Ordering::SeqCst);
+        let spent = mined || self.pooled.load(Ordering::SeqCst);
+        let next = self.next.lock().unwrap().clone();
+        let ours = params[0] == json!(next);
         let tip = self.tip.load(Ordering::SeqCst);
         let start = params[0] == "start";
         let name = if start { "scan" } else { method };
@@ -338,23 +409,40 @@ impl Script {
                 }
             }
             "getblock" => {
-                let height = u64::from_str_radix(params[0].as_str()?, 16).ok()?;
-                json!({"previousblockhash": height.checked_sub(1).map(hash), "confirmations": 1, "tx": []})
+                let height = u64::from_str_radix(&params[0].as_str()?[48..], 16).ok()?;
+                let script = json!({"scriptPubKey": {"hex": *self.vault.lock().unwrap()}});
+                let spend = json!({"txid": next, "vout": [], "vin": [{"txid": COIN.0,
+                    "vout": COIN.1, "prevout": script, "txinwitness": []}]});
+                let held = Some(spend).filter(|_| mined && height == 6);
+                json!({"previousblockhash": height.checked_sub(1).map(hash), "confirmations": 1,
+                    "tx": held.into_iter().collect::<Vec<_>>()})
             }
             "scantxoutset" if start => {
                 while self.scan_held.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(20));
                 }
-                json!({"success": true, "height": tip, "bestblock": hash(tip), "unspents": []})
+                let coin = json!({"txid": COIN.0, "vout": COIN.1, "amount": 0.1, "height": 1});
+                let coins = Some(coin).filter(|_| !mined);
+                json!({"success": true, "height": tip, "bestblock": hash(tip),
+                    "unspents": coins.into_iter().collect::<Vec<_>>()})
             }
             "scantxoutset" => json!({"progress": 40}),
+            "gettxout" if spent => Value::Null,
             "gettxout" => json!({"value": 0.1, "confirmations": 5,
                 "scriptPubKey": {"hex": *self.vault.lock().unwrap()}}),
-            "testmempoolaccept" => json!([{"txid": *self.hot.lock().unwrap(), "allowed": true}]),
-            // The backend never answers a broadcast.
-            "sendrawtransaction" => loop {
-                thread::sleep(Duration::from_secs(1));
-            },
+            "getbestblockhash" => json!(hash(tip)),
+            "getrawmempool" => json!({"txids": [], "mempool_sequence": 1}),
+            "getmempoolinfo" => json!({"mempoolminfee": 0.00001, "minrelaytxfee": 0.00001}),
+            "getmempoolentry" if ours && self.pooled.load(Ordering::SeqCst) => json!({}),
+            "getrawtransaction" if ours && mined => json!({"confirmations": 1}),
+            "testmempoolaccept" => json!([{"txid": next, "allowed": !spent}]),
+            "sendrawtransaction" => {
+                while self.silent.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_secs(1));
+                }
+                self.pooled.store(true, Ordering::SeqCst);
+                json!(next)
+            }
             _ => return Some(Err(-5)),
         }))
     }
@@ -365,6 +453,7 @@ fn a_silent_backend_holds_up_no_reader_and_no_request() {
     let script = Arc::new(Script::default());
     script.tip.store(5, Ordering::SeqCst);
     script.scan_held.store(true, Ordering::SeqCst);
+    script.silent.store(true, Ordering::SeqCst);
     let fake = Arc::clone(&script);
     let rpc = backend(Arc::new(move |method, params| fake.answer(method, params)));
     let federation = Federation::start(rpc, 2);
@@ -385,7 +474,7 @@ fn a_silent_backend_holds_up_no_reader_and_no_request() {
     let txids = ["11".repeat(32), "22".repeat(32)];
     let coin = |index: usize| (txids[index].as_str(), 0, 10_000_000);
     let (_, hot) = federation.psbt(coin(0), &federation.hot, HOT_FEE);
-    *script.hot.lock().unwrap() = hot;
+    *script.next.lock().unwrap() = hot;
     federation.submit(coin(0), NORMAL_PIN);
     until(20, "a broadcast", || {
         (script.count("sendrawtransaction") > 0).then_some(())
@@ -436,13 +525,10 @@ fn a_broken_policy_state_fails_closed() {
     let rpc = backend(Arc::new(move |method, params| {
         script.answer(method, params)
     }));
-    let mut parts = None;
-    let federation = Federation::start_with(rpc, 1, |held, ready| {
-        parts = Some(assembled(held, ready));
-    });
-    let (runtime, listener) = parts.unwrap();
+    let federation = Federation::prepared(rpc, 1, SLACK);
+    let runtime = &federation.members[0].0;
     assert!(runtime.deadline_tick() && !runtime.health().locked_down);
-    let broken = Arc::clone(&runtime);
+    let broken = Arc::clone(runtime);
     let panicked = thread::spawn(move || {
         let _state = broken.state();
         panic!("planted");
@@ -451,11 +537,41 @@ fn a_broken_policy_state_fails_closed() {
     assert!(runtime.deadline_tick() && runtime.health().locked_down);
     assert!(!runtime.deadline_tick(), "the heartbeat stops");
     // No number of requests that meet the broken state uses up the places of the health report.
-    thread::spawn(move || run(runtime, &listener));
+    federation.serve();
     for _ in 0..130 {
         assert!(http(federation.ports[0], "GET", "/events?since=0", b"", 5).is_none());
     }
     assert!(federation.health(0).locked_down);
+}
+
+/// No failed `accept` ends a guardian. It goes on serving, and its duties go on.
+#[test]
+fn a_failing_listener_ends_no_guardian() {
+    let script = Arc::new(Script::default());
+    let federation = script.federation(SLACK);
+    let (runtime, listener) = &federation.members[0];
+    // Every `accept` that finds nobody waiting fails from now on. The open one ends first.
+    listener.set_nonblocking(true).unwrap();
+    federation.health(0);
+    federation.submit(COIN, DURESS_PIN);
+    script.tip.store(6, Ordering::SeqCst);
+    until(DURESS + 5, "Lockdown and new coins", || {
+        let current = runtime.vault_at(&script.hash(6)).is_some();
+        (federation.health(0).locked_down && current).then_some(())
+    });
+}
+
+#[test]
+fn a_hot_spend_that_the_network_loses_is_not_sent_again() {
+    let script = Arc::new(Script::default());
+    let federation = script.federation(SLACK);
+    *script.next.lock().unwrap() = federation.psbt(COIN, &federation.hot, HOT_FEE).1;
+    federation.submit(COIN, NORMAL_PIN);
+    script.until_sent_after(0);
+    federation.until_settled();
+    let sent = script.evict();
+    thread::sleep(5 * RETRY);
+    assert_eq!(script.count("sendrawtransaction"), sent);
 }
 
 struct Core {
