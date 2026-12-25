@@ -54,6 +54,14 @@ def run_control(
 # Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
 RUST_CONTROLS = [
     (
+        "non-due-escape-gets-backend-work",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "                    due(id)\n",
+        "                    !candidate.settled || due(id)\n",
+        "rev5::runtime::drills::an_escape_that_is_not_due_cannot_delay_a_due_escape",
+    ),
+    (
         "claim-precedes-worker-start",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
@@ -154,8 +162,8 @@ RUST_CONTROLS = [
         "lost-escape-abandoned",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
-        "(!candidate.settled || (candidate.is_escape && due(id)))",
-        "!candidate.settled",
+        "                    due(id)\n",
+        "                    !candidate.settled && due(id)\n",
         "rev5::runtime::drills::an_escape_that_the_network_loses_is_sent_again_inside_its_window",
     ),
 ]

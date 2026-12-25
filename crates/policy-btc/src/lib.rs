@@ -157,7 +157,7 @@ enum Socket {
     Closed,
 }
 
-/// A long call on its own connection. Dropping it closes the connection, which cancels nothing in
+/// A call on its own connection. Dropping it closes the connection, which cancels nothing in
 /// the backend.
 pub struct LongCall {
     socket: Arc<Mutex<Socket>>,
@@ -267,6 +267,15 @@ impl BitcoinRpcClient {
 
     /// Send a long call from a thread of its own, which waits for the reply without a deadline.
     pub fn call_long(&self, method: &str, params: Value, limit: usize) -> LongCall {
+        self.call_background(method, params, limit, false)
+    }
+
+    /// Send a quick call from a thread of its own, with the ordinary deadline.
+    pub fn call_quick(&self, method: &str, params: Value, limit: usize) -> LongCall {
+        self.call_background(method, params, limit, true)
+    }
+
+    fn call_background(&self, method: &str, params: Value, limit: usize, quick: bool) -> LongCall {
         let (sender, reply) = mpsc::sync_channel(1);
         let socket = Arc::new(Mutex::new(Socket::Connecting));
         let (client, slot, method) = (self.clone(), Arc::clone(&socket), method.to_owned());
@@ -281,7 +290,7 @@ impl BitcoinRpcClient {
                     }
                     *slot = Socket::Open(timed.stream.try_clone().map_err(|e| lost(&e))?);
                 }
-                client.exchange(timed, &method, params, limit, false, false)
+                client.exchange(timed, &method, params, limit, quick, false)
             });
             let _ = sender.send(result);
         });

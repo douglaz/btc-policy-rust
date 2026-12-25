@@ -115,8 +115,14 @@ impl Runtime {
     }
 
     pub(super) fn release(&self) {
+        let mut mempool = MempoolRead::default();
+        let mut say = voice();
         while !self.poisoned() {
-            let _ = catch_unwind(AssertUnwindSafe(|| self.release_pass()));
+            if let Ok(Err(error)) =
+                catch_unwind(AssertUnwindSafe(|| self.release_pass(&mut mempool)))
+            {
+                say(format!("release work will be retried: {error}"));
+            }
             thread::sleep(RETRY);
         }
     }

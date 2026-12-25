@@ -7,7 +7,8 @@ use policy_btc::rev5::{
     acceptance, display_prev, hex_bytes, refresh_coins, rpc_from_auth, spend_coins,
     standalone_rate, Acceptance, Item, Role, Rules, Spend,
 };
-use policy_btc::{scan::Limits, tx::BitcoinTx, BitcoinRpcClient};
+use policy_btc::scan::{Limits, Pending};
+use policy_btc::{tx::BitcoinTx, BitcoinRpcClient, LongCall, MAX_RPC_RESPONSE_BYTES};
 use policy_crypto::rev5::{random, tagged_hash, verify, Key};
 use policy_fed::rev5::{
     canonical_der, endpoint,
@@ -74,6 +75,12 @@ struct EscapeView {
     tip: String,
     mempool_sequence: u64,
     standalone_rate: u64,
+}
+
+#[derive(Default)]
+struct MempoolRead {
+    call: Option<LongCall>,
+    sampled: Option<Instant>,
 }
 
 enum Network {
@@ -1634,10 +1641,10 @@ impl Runtime {
                 .is_ok_and(|tx| tx["confirmations"].as_i64().unwrap_or(0) > 0)
     }
 
-    fn release_pass(&self) -> Result<()> {
+    fn release_pass(&self, mempool: &mut MempoolRead) -> Result<()> {
         let spends = std::mem::take(&mut *self.spends.lock().expect("vault spends"));
         self.record(&spends)?;
-        let (locked, work) = {
+        let (locked, work, observe) = {
             let mut state = self.state();
             let now = wall();
             let decision = state.apply(&self.command("tick"), true)?;
@@ -1651,97 +1658,156 @@ impl Runtime {
             state
                 .candidates
                 .retain(|_, candidate| candidate.expires.saturating_add(3600) >= now);
-            // Whether the core still lets a settled Escape go out. No amount is weighed here.
+            // Ask the core before spending any backend time on an Escape. Amounts and the
+            // current view are checked again at assembly and at the final fence.
             let due = |id: &str| {
                 let mut command = self.command("release");
                 command.id = id.into();
                 command.present = true;
-                let answer = state.engine.step(&command, false);
-                answer.is_ok_and(|answer| answer.code == "release")
+                state
+                    .engine
+                    .step(&command, false)
+                    .is_ok_and(|answer| answer.code == "release")
             };
-            let work = state
-                .candidates
-                .iter()
-                .filter(|(id, candidate)| {
-                    (!candidate.settled || (candidate.is_escape && due(id)))
-                        && candidate.is_escape == decision.locked_down
-                        && candidate.release_after <= now
-                        && (candidate.is_escape || now <= candidate.expires)
-                })
-                .map(|(id, candidate)| (id.clone(), candidate.spend.clone()))
-                .collect::<Vec<_>>();
-            (decision.locked_down, work)
+            let (mut work, mut observe) = (Vec::new(), Vec::new());
+            for (id, candidate) in &state.candidates {
+                if candidate.is_escape != decision.locked_down || now < candidate.release_after {
+                    continue;
+                }
+                let ready = if candidate.is_escape {
+                    due(id)
+                } else {
+                    !candidate.settled && now <= candidate.expires
+                };
+                if ready {
+                    work.push((id.clone(), Arc::clone(&candidate.spend)));
+                } else if candidate.is_escape && !candidate.settled && now <= candidate.expires {
+                    observe.push((id.clone(), candidate.spend.tx.txid_display_hex()));
+                }
+            }
+            (decision.locked_down, work, observe)
         };
+        let mut failure = None;
         for (id, spend) in work {
-            if self.visible(&spend) {
-                self.settle(&mut self.state(), &id)?;
-                continue;
+            if self.poisoned() {
+                break;
             }
-            let escape_view = if locked {
-                Some(self.escape_view()?)
-            } else {
-                None
-            };
-            if spend.verify_prevouts(&self.rpc, locked).is_err() {
-                continue;
+            if let Err(error) = self.release_one(&id, &spend, locked) {
+                failure.get_or_insert(error);
             }
-            let mut command = self.command("release");
-            command.id = id.clone();
-            command.present = true;
-            let escape_anchor = if let Some(view) = &escape_view {
-                let vault = &self.checked.vault.script;
-                let fee = u128::from(spend.fee);
-                let rate = u128::from(view.standalone_rate);
-                if (rate * u128::from(spend.lower_vsize(vault))
-                    ..rate * u128::from(spend.upper_vsize(vault)))
-                    .contains(&fee)
-                    || self.escape_view()? != *view
-                {
-                    continue;
-                }
-                // Only a cache at the current tip supplies the denominator (`WTC-5`).
-                let Some(cache) = self.vault_at(&view.tip) else {
-                    continue;
-                };
-                let Some(amount) = self.state().protected_vault_amount(&cache.coins) else {
-                    continue;
-                };
-                command.vault_amount = amount;
-                command.escape_amount = self.escape_amount(&spend);
-                command.fee = spend.fee;
-                command.size = spend.upper_vsize(&self.checked.vault.script);
-                Some(cache.anchor.clone())
-            } else {
-                None
-            };
-            let Some(tx) = self.assemble(&id, &spend, &command, escape_anchor.as_ref())? else {
-                continue;
-            };
-            let raw = hex::encode(tx.serialize_wire());
-            let txid = tx.txid_display_hex();
-            let accepted = acceptance(&self.rpc, &txid, &raw).unwrap_or(Acceptance::Refused);
-            if let Some(view) = &escape_view {
-                if self.escape_view()? != *view {
-                    continue;
-                }
-            }
-            match accepted {
-                Acceptance::Accepted => {
-                    // The answer given under the lock decides (`SPN-39`). The send may take the
-                    // backend a minute, so the lock is free again by then.
-                    let fenced = self.fence(&command, escape_anchor.as_ref(), false)?;
-                    if fenced.map(drop).is_some() && self.rpc.send_raw_transaction(&raw).is_ok() {
-                        self.settle(&mut self.state(), &id)?;
+        }
+        if !self.poisoned() {
+            self.settle_non_due(mempool, observe)?;
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// A non-due Escape can still remove its paired Hot spend from /pending. The watchtower
+    /// records confirmations. Take a separate mempool snapshot for the remaining cases so no
+    /// visibility check for a non-due Escape can hold up the release pass.
+    fn settle_non_due(
+        &self,
+        mempool: &mut MempoolRead,
+        observe: Vec<(String, String)>,
+    ) -> Result<()> {
+        if observe.is_empty() {
+            mempool.call = None;
+        } else if let Some(call) = &mut mempool.call {
+            if let Some(reply) = call.poll() {
+                mempool.call = None;
+                if let Some(txids) = reply.as_ref().ok().and_then(Value::as_array) {
+                    let txids: BTreeSet<_> = txids.iter().filter_map(Value::as_str).collect();
+                    let mut state = self.state();
+                    for (id, txid) in observe {
+                        if txids.contains(txid.as_str()) {
+                            self.settle(&mut state, &id)?;
+                        }
                     }
                 }
-                Acceptance::BelowFee => {
-                    if let (Some(view), Some(anchor)) = (&escape_view, &escape_anchor) {
-                        command.kind = "export".into();
-                        self.export(&id, &tx, raw, &command, anchor, view)?;
-                    }
-                }
-                Acceptance::Refused => {}
             }
+        } else if mempool
+            .sampled
+            .is_none_or(|at| at.elapsed() >= self.limits.sample)
+        {
+            mempool.sampled = Some(Instant::now());
+            mempool.call = Some(self.rpc.call_quick(
+                "getrawmempool",
+                json!([]),
+                MAX_RPC_RESPONSE_BYTES,
+            ));
+        }
+        Ok(())
+    }
+
+    fn release_one(&self, id: &str, spend: &Spend, locked: bool) -> Result<()> {
+        if self.visible(spend) {
+            self.settle(&mut self.state(), id)?;
+            return Ok(());
+        }
+        let escape_view = if locked {
+            Some(self.escape_view()?)
+        } else {
+            None
+        };
+        if spend.verify_prevouts(&self.rpc, locked).is_err() {
+            return Ok(());
+        }
+        let mut command = self.command("release");
+        command.id = id.into();
+        command.present = true;
+        let escape_anchor = if let Some(view) = &escape_view {
+            let vault = &self.checked.vault.script;
+            let fee = u128::from(spend.fee);
+            let rate = u128::from(view.standalone_rate);
+            if (rate * u128::from(spend.lower_vsize(vault))
+                ..rate * u128::from(spend.upper_vsize(vault)))
+                .contains(&fee)
+                || self.escape_view()? != *view
+            {
+                return Ok(());
+            }
+            // Only a cache at the current tip supplies the denominator (`WTC-5`).
+            let Some(cache) = self.vault_at(&view.tip) else {
+                return Ok(());
+            };
+            let Some(amount) = self.state().protected_vault_amount(&cache.coins) else {
+                return Ok(());
+            };
+            command.vault_amount = amount;
+            command.escape_amount = self.escape_amount(spend);
+            command.fee = spend.fee;
+            command.size = spend.upper_vsize(&self.checked.vault.script);
+            Some(cache.anchor.clone())
+        } else {
+            None
+        };
+        let Some(tx) = self.assemble(id, spend, &command, escape_anchor.as_ref())? else {
+            return Ok(());
+        };
+        let raw = hex::encode(tx.serialize_wire());
+        let txid = tx.txid_display_hex();
+        let accepted = acceptance(&self.rpc, &txid, &raw).unwrap_or(Acceptance::Refused);
+        if let Some(view) = &escape_view {
+            if self.escape_view()? != *view {
+                return Ok(());
+            }
+        }
+        match accepted {
+            Acceptance::Accepted => {
+                // The answer given under the lock decides (`SPN-39`). The send may take the
+                // backend a minute, so the lock is free again by then.
+                let fenced = self.fence(&command, escape_anchor.as_ref(), false)?;
+                if fenced.map(drop).is_some() && self.rpc.send_raw_transaction(&raw).is_ok() {
+                    self.settle(&mut self.state(), id)?;
+                }
+            }
+            Acceptance::BelowFee => {
+                if let (Some(view), Some(anchor)) = (&escape_view, &escape_anchor) {
+                    command.kind = "export".into();
+                    self.export(id, &tx, raw, &command, anchor, view)?;
+                }
+            }
+            Acceptance::Refused => {}
         }
         Ok(())
     }

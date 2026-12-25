@@ -720,6 +720,82 @@ fn a_failing_listener_ends_no_guardian() {
     });
 }
 
+fn check_escape_pass(extra_due: bool) {
+    let visible = Arc::new(Mutex::new(String::new()));
+    let checked = Arc::new(Mutex::new(Vec::new()));
+    let (shown, asked) = (Arc::clone(&visible), Arc::clone(&checked));
+    let rpc = backend(Arc::new(move |method, params| {
+        Some(match method {
+            "getblockchaininfo" => {
+                Ok(json!({"chain": "regtest", "blocks": 0, "bestblockhash": ""}))
+            }
+            "getmempoolentry" => {
+                let id = params[0].as_str().unwrap().to_owned();
+                asked.lock().unwrap().push(id.clone());
+                if id == *shown.lock().unwrap() {
+                    Ok(json!({}))
+                } else {
+                    Err(-5)
+                }
+            }
+            _ => Err(-5),
+        })
+    }));
+    let federation = Federation::prepared(rpc, 1, SLACK);
+    let runtime = &federation.members[0].0;
+    let now = wall() - DURESS;
+    let mut state = runtime.state();
+    for (index, id) in ["a", "b"].into_iter().enumerate() {
+        let coin = (COIN.0, index as u32, COIN.2);
+        let (psbt, txid) = federation.psbt(coin, &federation.escape, ESCAPE_FEE);
+        if index == 1 {
+            *visible.lock().unwrap() = txid;
+        }
+        let spend = Spend::decode(&psbt, &federation.vault).unwrap();
+        let admit = Command {
+            now,
+            seen: now,
+            expiry: now + 300,
+            pin: 2,
+            present: true,
+            nonce: id.into(),
+            key: id.into(),
+            id: format!("hot-{id}"),
+            escape: id.into(),
+            ..runtime.command("admit")
+        };
+        assert_eq!(state.apply(&admit, true).unwrap().code, "accepted");
+        if index == 1 || extra_due {
+            let receipt = Command {
+                kind: "receipt".into(),
+                peer: Some(1),
+                ..admit
+            };
+            assert_eq!(state.apply(&receipt, true).unwrap().code, "known");
+        }
+        state
+            .candidates
+            .insert(id.into(), Candidate::new(spend, now + 300, true, 0));
+    }
+    drop(state);
+    let _ = runtime.release_pass(&mut MempoolRead::default());
+    assert!(
+        runtime.state().candidates["b"].settled,
+        "a due Escape must be reached"
+    );
+    assert_eq!(checked.lock().unwrap().len(), if extra_due { 2 } else { 1 });
+}
+
+#[test]
+fn an_escape_that_is_not_due_cannot_delay_a_due_escape() {
+    check_escape_pass(false);
+}
+
+#[test]
+fn one_failed_escape_does_not_end_the_release_pass() {
+    check_escape_pass(true);
+}
+
 /// `SPN-39` and `DUR-31`: an Escape is never done inside its window. Each pass reads the network
 /// again, so an eviction or a reorganization is answered with another broadcast.
 #[test]
