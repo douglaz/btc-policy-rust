@@ -66,6 +66,7 @@ type Fault = Box<dyn FnMut(&str, &Value) -> Option<Result<Value, BtcError>>>;
 
 struct World {
     now: Cell<Duration>,
+    status_delay: Cell<Duration>,
     chain: RefCell<Vec<Block>>,
     plans: RefCell<VecDeque<Plan>>,
     scan: RefCell<Option<Rc<Running>>>,
@@ -83,16 +84,22 @@ struct Call {
     /// Nothing when the backend was busy.
     scan: Option<Rc<Running>>,
     fits: bool,
+    quick: Option<(Duration, Result<Value, BtcError>)>,
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
-        self.world.calls.borrow_mut().push("close".into());
+        if self.quick.is_none() {
+            self.world.calls.borrow_mut().push("close".into());
+        }
     }
 }
 
 impl Pending for Call {
     fn poll(&mut self) -> Option<Result<Value, BtcError>> {
+        if let Some((ready, reply)) = &self.quick {
+            return (self.world.now.get() >= *ready).then(|| reply.clone());
+        }
         let Some(scan) = &self.scan else {
             let message = "Scan already in progress".into();
             return Some(Err(BtcError::Rpc { code: -8, message }));
@@ -123,6 +130,50 @@ impl Backend for Rc<World> {
     }
 
     fn call(&self, method: &str, params: Value, _: usize) -> Result<Value, BtcError> {
+        if method == "scantxoutset" && params[0] == "status" {
+            self.sleep(self.status_delay.get());
+        }
+        self.reply(method, params)
+    }
+
+    fn call_quick(&self, method: &str, params: Value) -> Call {
+        let ready = self.now() + self.status_delay.get();
+        Call {
+            world: Rc::clone(self),
+            scan: None,
+            fits: true,
+            quick: Some((ready, self.reply(method, params))),
+        }
+    }
+
+    fn call_trimmed(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
+        self.cut.set(true);
+        let reply = self.call(method, params, limit);
+        self.cut.set(false);
+        reply
+    }
+
+    fn call_long(&self, method: &str, params: Value, limit: usize) -> Call {
+        assert_eq!((method, &params[0]), ("scantxoutset", &json!("start")));
+        let busy = self.running().is_some();
+        self.calls
+            .borrow_mut()
+            .push(if busy { "busy" } else { "start" }.into());
+        let scan = (!busy).then(|| {
+            let plan = self.plans.borrow_mut().pop_front();
+            self.launch(plan.unwrap_or(plan_default()))
+        });
+        Call {
+            world: Rc::clone(self),
+            scan,
+            fits: self.size.get() <= limit,
+            quick: None,
+        }
+    }
+}
+
+impl World {
+    fn reply(&self, method: &str, params: Value) -> Result<Value, BtcError> {
         self.calls.borrow_mut().push(format!("{method} {params}"));
         if let Some(answer) = (self.fault.borrow_mut())(method, &params) {
             return answer;
@@ -166,30 +217,6 @@ impl Backend for Rc<World> {
             other => panic!("unexpected call {other}"),
         })
     }
-
-    fn call_trimmed(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
-        self.cut.set(true);
-        let reply = self.call(method, params, limit);
-        self.cut.set(false);
-        reply
-    }
-
-    fn call_long(&self, method: &str, params: Value, limit: usize) -> Call {
-        assert_eq!((method, &params[0]), ("scantxoutset", &json!("start")));
-        let busy = self.running().is_some();
-        self.calls
-            .borrow_mut()
-            .push(if busy { "busy" } else { "start" }.into());
-        let scan = (!busy).then(|| {
-            let plan = self.plans.borrow_mut().pop_front();
-            self.launch(plan.unwrap_or(plan_default()))
-        });
-        Call {
-            world: Rc::clone(self),
-            scan,
-            fits: self.size.get() <= limit,
-        }
-    }
 }
 
 fn plan_default() -> Plan {
@@ -199,6 +226,7 @@ fn plan_default() -> Plan {
 impl World {
     fn new(blocks: usize) -> Rc<Self> {
         let world = Rc::new(Self {
+            status_delay: Cell::new(Duration::ZERO),
             now: Cell::new(secs(1_000)),
             chain: RefCell::default(),
             plans: RefCell::default(),
@@ -544,6 +572,59 @@ fn a_failed_walk_starts_a_scan_that_holds_nothing_up() {
         .map(|cache| cache.anchor.height)
         .collect();
     assert_eq!((heights, world.count("start")), (vec![3, 4], 2));
+}
+
+#[test]
+fn a_slow_progress_read_cannot_hold_up_the_walk() {
+    let world = World::new(4);
+    let mut guardian = Guardian::new(&world);
+    guardian.run(102);
+    world
+        .plans
+        .borrow_mut()
+        .push_back(plan(3 * HOUR, 100, End::Reply));
+    world.mine(&VAULT, vec![]);
+    world.fail(|method, _| (method == "getblock").then(|| lost().unwrap()));
+    guardian.pass();
+    world.fail(|_, _| None);
+    world.status_delay.set(secs(60));
+    world.sleep(secs(10));
+    let before = world.now();
+    guardian.pass();
+    assert_eq!(world.now(), before, "a status call blocked the refresher");
+    assert!(guardian.matches_chain());
+}
+
+#[test]
+fn a_progress_read_from_an_earlier_scan_is_discarded() {
+    let world = World::new(4);
+    world
+        .plans
+        .borrow_mut()
+        .push_back(plan(11, 100, End::Drop(11)));
+    let mut scan = crate::scan::Scan::new(&VAULT, usize::MAX, Limits::FIXED);
+    let mut say = |_| ();
+    world.status_delay.set(secs(30));
+    scan.want(&world);
+    world.sleep(secs(10));
+    scan.poll(&world, &mut say);
+    world.sleep(secs(1));
+    assert!(scan.poll(&world, &mut say).unwrap().is_err());
+    world.sleep(secs(1));
+    scan.poll(&world, &mut say);
+    assert_eq!(world.count("start"), 2);
+    world.sleep(secs(28));
+    scan.poll(&world, &mut say);
+    assert_eq!(
+        world.count("scantxoutset"),
+        1,
+        "one outstanding status call"
+    );
+    assert_eq!(scan.percent(), None, "progress belonged to the first scan");
+    world.status_delay.set(Duration::ZERO);
+    scan.poll(&world, &mut say);
+    assert_eq!(world.count("scantxoutset"), 2);
+    assert!(scan.percent().is_some());
 }
 
 #[test]

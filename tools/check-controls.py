@@ -54,6 +54,16 @@ def run_control(
 # Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
 RUST_CONTROLS = [
     (
+        "scan-progress-blocks-the-walk",
+        "policy-btc",
+        "policy-btc/src/scan.rs",
+        '            let status = backend.call_quick("scantxoutset", json!(["status"]));\n'
+        '            self.progress = Some((status, true));',
+        '            let status = backend.quick("scantxoutset", json!(["status"]));\n'
+        '            self.observe(now, status, say);',
+        "scripted::a_slow_progress_read_cannot_hold_up_the_walk",
+    ),
+    (
         "third-bracket-refuses-a-new-tip",
         "policy-btc",
         "policy-btc/src/inventory.rs",

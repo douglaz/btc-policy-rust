@@ -26,6 +26,8 @@ pub trait Backend {
     fn sleep(&self, time: Duration);
     fn call(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError>;
     fn call_long(&self, method: &str, params: Value, limit: usize) -> Self::Call;
+    /// Start a quick call with its own deadline. Polling its result never blocks.
+    fn call_quick(&self, method: &str, params: Value) -> Self::Call;
 
     /// `call` for a reply whose long strings may be cut (`BitcoinRpcClient::call_trimmed`).
     fn call_trimmed(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
@@ -69,6 +71,10 @@ impl Backend for BitcoinRpcClient {
 
     fn call_trimmed(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
         BitcoinRpcClient::call_trimmed(self, method, params, limit)
+    }
+
+    fn call_quick(&self, method: &str, params: Value) -> LongCall {
+        BitcoinRpcClient::call_quick(self, method, params, MAX_RPC_RESPONSE_BYTES)
     }
 
     fn call_long(&self, method: &str, params: Value, limit: usize) -> LongCall {
@@ -143,6 +149,8 @@ pub struct Scan<C> {
     backoff: Backoff,
     window: Duration,
     sampled: Duration,
+    /// A single outstanding progress call. Its result applies only to the phase that sent it.
+    progress: Option<(C, bool)>,
     percent: Option<u8>,
     /// The highest percentage of the open scan.
     reached: Option<u8>,
@@ -160,6 +168,7 @@ impl<C: Pending> Scan<C> {
             backoff: Backoff::new(limits),
             window: limits.stall,
             sampled: Duration::ZERO,
+            progress: None,
             percent: None,
             reached: None,
             still: None,
@@ -208,6 +217,9 @@ impl<C: Pending> Scan<C> {
     }
 
     fn settle_down(&mut self) {
+        if let Some((_, current)) = &mut self.progress {
+            *current = false;
+        }
         self.percent = None;
         self.reached = None;
         self.still = None;
@@ -243,7 +255,10 @@ impl<C: Pending> Scan<C> {
     ) -> Option<Result<Value, BtcError>> {
         let now = backend.now();
         match &mut self.phase {
-            Phase::Idle => return None,
+            Phase::Idle => {
+                self.take_progress();
+                return None;
+            }
             Phase::Waiting { until, .. } if now >= *until => {
                 self.open(backend);
                 return None;
@@ -255,12 +270,22 @@ impl<C: Pending> Scan<C> {
                 }
             }
         }
-        if now.saturating_sub(self.sampled) >= self.limits.sample {
-            let status = backend.quick("scantxoutset", json!(["status"]));
-            self.sampled = backend.now();
-            self.observe(status, say);
+        if self.progress.is_none() && now.saturating_sub(self.sampled) >= self.limits.sample {
+            self.sampled = now;
+            let status = backend.call_quick("scantxoutset", json!(["status"]));
+            self.progress = Some((status, true));
+        }
+        if let Some(status) = self.take_progress() {
+            self.observe(now, status, say);
         }
         None
+    }
+
+    fn take_progress(&mut self) -> Option<Result<Value, BtcError>> {
+        let (call, current) = self.progress.as_mut()?;
+        let (status, current) = (call.poll()?, *current);
+        self.progress = None;
+        current.then_some(status)
     }
 
     fn finish(
@@ -294,7 +319,12 @@ impl<C: Pending> Scan<C> {
     }
 
     /// Judge one progress read. A failed one is no evidence and breaks the run of samples.
-    fn observe(&mut self, status: Result<Value, BtcError>, say: &mut dyn FnMut(String)) {
+    fn observe(
+        &mut self,
+        now: Duration,
+        status: Result<Value, BtcError>,
+        say: &mut dyn FnMut(String),
+    ) {
         let progress = |value: &Value| value["progress"].as_u64().map(|done| done.min(100) as u8);
         let percent = match status {
             Ok(Value::Null) => None,
@@ -309,7 +339,6 @@ impl<C: Pending> Scan<C> {
         if !self.open_now() {
             return;
         }
-        let now = self.sampled;
         let advanced = percent > self.reached;
         if advanced && self.reached.replace(percent.unwrap_or(0)).is_some() {
             self.still = None;
