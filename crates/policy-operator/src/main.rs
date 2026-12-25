@@ -18,6 +18,10 @@ use policy_operator::{
     verify_descriptor_backup_file, CeremonySpec,
 };
 use serde_json::json;
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -30,6 +34,24 @@ fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
             host_port: hp.trim().to_string(),
         })
         .collect()
+}
+
+/// An interrupted `watch` exits 1 and says what it leaves behind (`OPR-50`).
+fn exit_on_interrupt(scanning: Arc<AtomicBool>) -> std::io::Result<()> {
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            eprintln!("interrupted: the vault's coins were not read, nothing was written or sent");
+            if scanning.load(Ordering::Acquire) {
+                eprintln!(
+                    "Bitcoin Core may still be finishing this program's full scan. Its result is \
+                     lost. A later run waits for it to end, then starts its own."
+                );
+            }
+            std::process::exit(1);
+        }
+    });
+    Ok(())
 }
 
 fn load_pin_file(path: &str) -> Result<Zeroizing<String>, Box<dyn std::error::Error>> {
@@ -58,7 +80,7 @@ fn print_usage() {
            recover-plan <descriptor-backup.json> <csv_blocks> <nsequence> <dest_script_hex> <amount_sats> <fee_sats> <max_child_fee>\n  \
            recover-finalize <pkg.json> <user_seed_0600.hex> <prev_txid> <prev_vout> <prev_sats> <nsequence> <dest_script_hex> <amount_sats> <max_child_fee> [rpc_host rpc_cookie]\n  \
            psbt-inspect <psbt_hex_file>\n  \
-           watch <threshold> <peers> <descriptor-backup.json>\n  \
+           watch <threshold> <peers> <descriptor-backup.json> [rpc_host rpc_cookie]\n  \
            status <peers>\n  \
            retire <peers>"
     );
@@ -321,16 +343,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
-        "watch" if args.len() == 4 => {
+        "watch" if args.len() == 4 || args.len() == 6 => {
             let threshold: usize = args[1].parse()?;
             let peers = parse_peers(&args[2]);
             let backup = verify_descriptor_backup_file(&args[3])?;
+            let rpc = match args.get(4..6) {
+                Some([host, cookie]) => Some(BitcoinRpcClient::from_cookie_file(host, cookie, None)?),
+                _ => None,
+            };
+            let scanning = Arc::new(AtomicBool::new(false));
+            exit_on_interrupt(Arc::clone(&scanning))?;
             let snap = snapshot_vault(
                 threshold,
                 &peers,
-                &backup.vault_descriptor,
-                None,
+                &backup,
+                rpc.as_ref(),
                 Duration::from_secs(5),
+                &scanning,
             );
             println!("{}", serde_json::to_string_pretty(&snap)?);
             if !snap.quorum_healthy {
@@ -343,7 +372,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let statuses = federation_status(&peers, Duration::from_secs(5));
             for (id, res) in statuses {
                 match res {
-                    Ok(s) => println!("peer {id}: {}", serde_json::to_string(&s)?),
+                    Ok(s) => {
+                        println!("peer {id}: {}", serde_json::to_string(&s)?);
+                        if let Some(warning) = s.escape_warning() {
+                            eprintln!("WARN: peer {id}: {warning}");
+                        }
+                    }
                     Err(e) => println!("peer {id}: ERROR {e}"),
                 }
             }

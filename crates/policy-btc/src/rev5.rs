@@ -2,21 +2,13 @@ use crate::descriptor::append_descriptor_checksum;
 use crate::psbt::PsbtV0;
 use crate::tx::{BitcoinTx, TxInput, SIGHASH_ALL};
 use crate::vault_script::VaultScript;
-use crate::{BitcoinRpcClient, BtcError, MAX_RPC_RESPONSE_BYTES};
+use crate::{BitcoinRpcClient, BtcError};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use policy_crypto::rev5::{point, tagged_hash, verify};
 use policy_ffi::{rev5::Violation, TxOut};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::time::Duration;
-
-/// Bitcoin Core answers `scantxoutset` only after reading the whole UTXO set, which takes
-/// minutes on a public chain.
-const SCAN_TIMEOUT: Duration = Duration::from_secs(600);
-/// A full public block with its previous outputs is far larger and slower than any other reply.
-const BLOCK_TIMEOUT: Duration = Duration::from_secs(60);
-const BLOCK_LIMIT: usize = 32 * 1024 * 1024;
 
 pub fn hex_bytes<const N: usize>(value: &str) -> Result<[u8; N], String> {
     let mut bytes = [0; N];
@@ -609,7 +601,7 @@ pub fn display_prev(input: &TxInput) -> String {
     hex::encode(bytes)
 }
 
-fn sats(number: &Value) -> Option<u64> {
+pub(crate) fn sats(number: &Value) -> Option<u64> {
     let number = format!("{:.8}", number.as_f64()?);
     let (integer, fraction) = number.split_once('.').unwrap_or((&number, ""));
     let coins = integer.parse::<u64>().ok()?;
@@ -630,135 +622,13 @@ pub fn rpc_from_auth(endpoint: &str, auth: &str) -> Result<BitcoinRpcClient, Str
         .ok()
         .and_then(|value| value.split_once(':'))
         .ok_or("invalid RPC authentication")?;
-    Ok(
-        BitcoinRpcClient::with_credentials(endpoint, user, password, None)
-            .with_timeout(Duration::from_secs(3)),
-    )
+    Ok(BitcoinRpcClient::with_credentials(
+        endpoint, user, password, None,
+    ))
 }
 
 pub fn error(message: &str) -> BtcError {
     BtcError::Protocol(message.into())
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Anchor {
-    pub height: u64,
-    pub hash: String,
-}
-
-pub struct VaultBlock {
-    pub anchor: Anchor,
-    pub spends: Vec<VaultSpend>,
-    pub deposits: Vec<(String, u64)>,
-}
-
-pub struct VaultSpend {
-    pub txid: String,
-    pub outpoint: String,
-    pub recovery: bool,
-}
-
-pub fn vault_snapshot(
-    rpc: &BitcoinRpcClient,
-    script: &[u8],
-) -> Result<(Anchor, std::collections::BTreeMap<String, u64>), String> {
-    let descriptor = format!("raw({})", hex::encode(script));
-    let value = rpc
-        .call_within(
-            "scantxoutset",
-            json!(["start", [descriptor]]),
-            SCAN_TIMEOUT,
-            MAX_RPC_RESPONSE_BYTES,
-        )
-        .map_err(|err| err.to_string())?;
-    if value["success"] != true {
-        return Err("vault snapshot did not finish".into());
-    }
-    let height = value["height"].as_u64().ok_or("snapshot height missing")?;
-    let hash = value["bestblock"]
-        .as_str()
-        .ok_or("snapshot block hash missing")?
-        .to_owned();
-    let mut coins = std::collections::BTreeMap::new();
-    for coin in value["unspents"]
-        .as_array()
-        .ok_or("snapshot coins missing")?
-    {
-        let point = outpoint(&coin).ok_or("invalid snapshot outpoint")?;
-        let amount = sats(&coin["amount"]).ok_or("invalid snapshot amount")?;
-        coins.insert(point, amount);
-    }
-    Ok((Anchor { height, hash }, coins))
-}
-
-pub fn active_block(
-    rpc: &BitcoinRpcClient,
-    previous: &Anchor,
-    script: &[u8],
-) -> Result<VaultBlock, String> {
-    let height = previous
-        .height
-        .checked_add(1)
-        .ok_or("watch height overflow")?;
-    let hash = rpc.get_block_hash(height).map_err(|err| err.to_string())?;
-    let value = rpc
-        .call_within("getblock", json!([hash, 3]), BLOCK_TIMEOUT, BLOCK_LIMIT)
-        .map_err(|err| err.to_string())?;
-    if value["previousblockhash"].as_str() != Some(&previous.hash)
-        || value["confirmations"].as_i64().unwrap_or(0) < 1
-    {
-        return Err("watch block is not on the active chain".into());
-    }
-    let script = hex::encode(script);
-    let mut spends = Vec::new();
-    let mut deposits = Vec::new();
-    for tx in value["tx"].as_array().ok_or("block transactions missing")? {
-        let txid = tx["txid"].as_str().ok_or("block transaction id missing")?;
-        for input in tx["vin"]
-            .as_array()
-            .ok_or("block transaction inputs missing")?
-        {
-            if input
-                .pointer("/prevout/scriptPubKey/hex")
-                .and_then(Value::as_str)
-                != Some(&script)
-            {
-                continue;
-            }
-            let witness = input["txinwitness"]
-                .as_array()
-                .ok_or("vault witness missing")?;
-            let recovery = witness.iter().rev().nth(1).and_then(Value::as_str) == Some("");
-            spends.push(VaultSpend {
-                txid: txid.to_owned(),
-                outpoint: outpoint(input).ok_or("invalid vault spend outpoint")?,
-                recovery,
-            });
-        }
-        for output in tx["vout"]
-            .as_array()
-            .ok_or("block transaction outputs missing")?
-        {
-            if output.pointer("/scriptPubKey/hex").and_then(Value::as_str) == Some(&script) {
-                let index = output["n"].as_u64().ok_or("invalid vault output index")?;
-                let amount = sats(&output["value"]).ok_or("invalid vault output value")?;
-                deposits.push((format!("{txid}:{index}"), amount));
-            }
-        }
-    }
-    Ok(VaultBlock {
-        anchor: Anchor { height, hash },
-        spends,
-        deposits,
-    })
-}
-
-fn outpoint(value: &Value) -> Option<String> {
-    Some(format!(
-        "{}:{}",
-        value["txid"].as_str()?,
-        value["vout"].as_u64()?
-    ))
 }
 
 /// Admission evidence for a Refresh. Each coin is found by its creating transaction and is as old
@@ -808,55 +678,6 @@ pub fn refresh_coins(rpc: &BitcoinRpcClient, inputs: &[TxInput]) -> Result<Vec<C
 mod tests {
     use super::*;
     use policy_crypto::rev5::Key;
-
-    #[test]
-    fn a_scan_and_a_block_outgrow_the_bounds_of_other_calls() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::{Ipv4Addr, TcpListener};
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let (mut line, mut length) = (String::new(), 0);
-                while reader.read_line(&mut line).unwrap_or(0) > 2 {
-                    if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = size.trim().parse().unwrap();
-                    }
-                    line.clear();
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let request: Value = serde_json::from_slice(&body).unwrap();
-                let result = match request["method"].as_str().unwrap() {
-                    "scantxoutset" => {
-                        std::thread::sleep(Duration::from_millis(500));
-                        json!({"success": true, "height": 7, "bestblock": "07", "unspents": []})
-                    }
-                    "getblock" => json!({
-                        "previousblockhash": "07", "confirmations": 1, "tx": [],
-                        "padding": "0".repeat(MAX_RPC_RESPONSE_BYTES),
-                    }),
-                    _ => json!("08"),
-                };
-                let body = json!({"result": result, "error": null}).to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        let rpc = BitcoinRpcClient::with_credentials(address, "u", "p", None)
-            .with_timeout(Duration::from_millis(100));
-        let (anchor, coins) = vault_snapshot(&rpc, &[0x51]).unwrap();
-        assert_eq!((anchor.height, coins.len()), (7, 0));
-        let block = active_block(&rpc, &anchor, &[0x51]).unwrap();
-        assert_eq!((block.anchor.height, block.anchor.hash.as_str()), (8, "08"));
-        assert!(rpc.call("getblock", json!([])).is_err());
-        // Last: the server is still asleep when this call gives up.
-        assert!(rpc.call("scantxoutset", json!([])).is_err());
-    }
 
     const HOT: [u8; 22] = [0x11; 22];
     const ESCAPE: [u8; 22] = [0x22; 22];

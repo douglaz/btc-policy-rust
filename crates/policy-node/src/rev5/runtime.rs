@@ -2,11 +2,12 @@ use super::http::{self, Reply, Route};
 use super::transport::{self, DeadlineSocket, Permit, Permits, NET_TIMEOUT};
 use super::{fail, Held, Result as StartResult};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use policy_btc::chain::{Anchor, Cache, ChainSync, VaultSpend};
 use policy_btc::rev5::{
-    acceptance, active_block, display_prev, hex_bytes, refresh_coins, rpc_from_auth, spend_coins,
-    standalone_rate, vault_snapshot, Acceptance, Anchor, Item, Role, Rules, Spend,
+    acceptance, display_prev, hex_bytes, refresh_coins, rpc_from_auth, spend_coins,
+    standalone_rate, Acceptance, Item, Role, Rules, Spend,
 };
-use policy_btc::{tx::BitcoinTx, BitcoinRpcClient};
+use policy_btc::{scan::Limits, tx::BitcoinTx, BitcoinRpcClient};
 use policy_crypto::rev5::{random, tagged_hash, verify, Key};
 use policy_fed::rev5::{
     canonical_der, endpoint,
@@ -14,7 +15,8 @@ use policy_fed::rev5::{
     routable_listen_addr,
     tls::{self, Caller},
     wire::{carrier_signature, stale_claim, Envelope, Partial, Request},
-    CheckedManifest, GuardianConfig, Manifest, OperatorLink, CONFIG_LIMIT, REVISION,
+    CheckedManifest, GuardianConfig, Health, Manifest, OperatorLink, PeerRow, VaultChainSync,
+    CONFIG_LIMIT, REVISION,
 };
 use policy_ffi::rev5::{Command, Config, Engine, Reply as Decision, Violation};
 use policy_ffi::PinVerdict;
@@ -28,12 +30,14 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
+
+mod duties;
 
 type Result<T> = std::result::Result<T, String>;
 const RETRY: Duration = Duration::from_millis(300);
@@ -51,6 +55,7 @@ pub(super) struct Ready {
     state: State,
     salt: [u8; 32],
     sign_timeout: Duration,
+    limits: Limits,
 }
 
 struct Operator {
@@ -325,11 +330,11 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         engine,
         wal,
         generation,
-        locked,
+        locked: Arc::new(AtomicBool::new(locked)),
         poisoned: Arc::new(AtomicBool::new(false)),
         outbound: BTreeMap::new(),
-        peer_health: vec![PeerHealth::default(); manifest.nodes.len()],
         candidates: BTreeMap::new(),
+        authorized: BTreeSet::new(),
         acceptance_keys: BTreeMap::new(),
         next_acceptance_key: 1,
         sends: VecDeque::new(),
@@ -338,8 +343,6 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         alerts: Vec::new(),
         alert_keys: BTreeSet::new(),
         stale_alerts: BTreeMap::new(),
-        anchor: None,
-        coins: BTreeMap::new(),
         escape_authority: BTreeMap::new(),
     };
     Ok(Ready {
@@ -353,6 +356,7 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         state,
         salt,
         sign_timeout,
+        limits: Limits::FIXED,
     })
 }
 
@@ -402,21 +406,24 @@ struct Send {
     due: Instant,
 }
 
-#[derive(Clone, Default)]
-struct PeerHealth {
-    unanswered: bool,
-    failing_since: Option<u64>,
+/// The delivery report on one peer. Its writers hold the policy state, `/healthz` does not.
+#[derive(Default)]
+struct Link {
+    unanswered: AtomicBool,
+    /// A Unix second, or zero while deliveries are answered.
+    failing_since: AtomicU64,
 }
 
 struct State {
     engine: Engine,
     wal: EncryptedWal,
     generation: File,
-    locked: bool,
+    locked: Arc<AtomicBool>,
     poisoned: Arc<AtomicBool>,
     outbound: BTreeMap<u16, TcpStream>,
-    peer_health: Vec<PeerHealth>,
     candidates: BTreeMap<String, Candidate>,
+    /// The txid of every transaction this guardian accepted (`WTC-18`), for the process lifetime.
+    authorized: BTreeSet<String>,
     acceptance_keys: BTreeMap<[u8; 32], Vec<AcceptanceKey>>,
     next_acceptance_key: u64,
     sends: VecDeque<Send>,
@@ -426,24 +433,23 @@ struct State {
     alerts: Vec<Value>,
     alert_keys: BTreeSet<(String, String)>,
     stale_alerts: BTreeMap<u16, (u64, u64, usize)>,
-    anchor: Option<Anchor>,
-    coins: BTreeMap<String, u64>,
     escape_authority: BTreeMap<String, u64>,
 }
 
 impl State {
-    fn protected_vault_amount(&self) -> Option<u64> {
-        self.coins
+    fn protected_vault_amount(&self, coins: &BTreeMap<String, u64>) -> Option<u64> {
+        coins
             .values()
             .chain(
-                self.escape_authority.iter().filter_map(|(coin, amount)| {
-                    (!self.coins.contains_key(coin)).then_some(amount)
-                }),
+                self.escape_authority
+                    .iter()
+                    .filter_map(|(coin, amount)| (!coins.contains_key(coin)).then_some(amount)),
             )
             .try_fold(0u64, |sum, amount| sum.checked_add(*amount))
     }
 
     fn poison(&mut self, command: &Command) {
+        self.locked.store(true, Ordering::Release);
         self.poisoned.store(true, Ordering::Release);
         self.sends.clear();
         for socket in std::mem::take(&mut self.outbound).into_values() {
@@ -471,7 +477,8 @@ impl State {
         {
             return Ok(expected);
         }
-        if command.kind != "tick" || self.locked != expected.locked_down {
+        let locked = self.locked.load(Ordering::Acquire);
+        if command.kind != "tick" || locked != expected.locked_down {
             if let Err(err) = self.wal.append(&WalEntry::Revision5 {
                 command: command.clone(),
             }) {
@@ -479,7 +486,7 @@ impl State {
                 return Err(err.to_string());
             }
         }
-        if expected.locked_down && !self.locked {
+        if expected.locked_down && !locked {
             use rustix::fs::{fsetxattr, XattrFlags};
             let latch = fsetxattr(&self.generation, LOCKDOWN, b"1", XattrFlags::REPLACE)
                 .map_err(|err| err.to_string())
@@ -493,7 +500,7 @@ impl State {
             self.poison(command);
             reason
         })?;
-        self.locked = decision.locked_down;
+        self.locked.store(decision.locked_down, Ordering::Release);
         Ok(decision)
     }
 }
@@ -511,8 +518,20 @@ struct Runtime {
     network: Network,
     operator: Option<Operator>,
     poisoned: Arc<AtomicBool>,
+    locked: Arc<AtomicBool>,
+    /// The deadline driver's last tick, to 10 seconds. Zero before the first.
+    heartbeat: AtomicU64,
+    /// The cache refresher's packed `ChainSync`.
+    sync: AtomicU32,
+    links: Vec<Link>,
+    limits: Limits,
     local: u16,
     held: Held,
+    /// The vault's coins at one block. Written by the cache refresher alone, and held only to copy
+    /// the pointer.
+    vault: Mutex<Option<Arc<Cache>>>,
+    /// What the cache refresher saw spent and the release pass has yet to record.
+    spends: Mutex<Vec<VaultSpend>>,
     state: Mutex<State>,
     /// Announces new relay work and finished rulings.
     changed: Condvar,
@@ -542,6 +561,12 @@ impl Runtime {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("guardian policy state")
+    }
+
+    /// The cached coins, if the cache is at this block.
+    fn vault_at(&self, anchor: &str) -> Option<Arc<Cache>> {
+        let cache = self.vault.lock().expect("vault cache").clone();
+        cache.filter(|cache| cache.anchor.hash == anchor)
     }
 
     fn command(&self, name: &str) -> Command {
@@ -886,6 +911,9 @@ impl Runtime {
             .and_then(|package| package.faults(&decision.code));
         if decision.code == "accepted" {
             let package = package.expect("policy requires a decoded package");
+            for spend in std::iter::once(&package.primary).chain(&package.escape) {
+                state.authorized.insert(spend.tx.txid_display_hex());
+            }
             if let Some(escape) = package.escape {
                 state.candidates.insert(
                     command.escape.clone(),
@@ -953,9 +981,10 @@ impl Runtime {
                 spend_coins(&self.rpc, &spend.tx.inputs)
             }
         };
-        let (Ok(primary_coins), Ok(escape_coins)) =
-            (coins(primary), escape.as_ref().map(coins).transpose())
-        else {
+        let Ok(primary_coins) = coins(primary) else {
+            return Some(package);
+        };
+        let Ok(escape_coins) = escape.as_ref().map(coins).transpose() else {
             return Some(package);
         };
         command.present = true;
@@ -1169,6 +1198,9 @@ impl Runtime {
     }
 
     fn observe(&self, route: Route) -> Result<Reply> {
+        if route == Route::Health {
+            return Ok(Reply::json(200, json!(self.health())));
+        }
         let mut state = self.state();
         if route == Route::Pending && self.poisoned() {
             return Ok(Reply::error(500, "pending query failed unexpectedly"));
@@ -1176,30 +1208,6 @@ impl Runtime {
         let command = self.command("tick");
         let decision = state.apply(&command, true)?;
         Ok(match route {
-            Route::Health => {
-                let mut health = json!({
-                    "serving": true, "locked_down": decision.locked_down,
-                    "last_deadline_tick": command.now / 10 * 10, "generation_claimed": true,
-                    "vault_wallet_serving": state.anchor.is_some(),
-                });
-                if matches!(self.network, Network::Routable { .. }) {
-                    health["peers"] = Value::Array(
-                        state
-                            .peer_health
-                            .iter()
-                            .enumerate()
-                            .filter(|(member, _)| *member != usize::from(self.local))
-                            .map(|(member, health)| {
-                                json!({
-                                    "member": member, "ok": health.failing_since.is_none(),
-                                    "failing_since": health.failing_since,
-                                })
-                            })
-                            .collect(),
-                    );
-                }
-                Reply::json(200, health)
-            }
             Route::Pending => {
                 let mut pending = decision.pending;
                 pending.sort();
@@ -1350,18 +1358,17 @@ impl Runtime {
         let work = {
             let mut state = self.state();
             let now = wall();
-            let State {
-                sends, peer_health, ..
-            } = &mut *state;
             let mut expired = Vec::new();
-            sends.retain(|job| {
+            state.sends.retain(|job| {
                 if now <= job.until {
                     return true;
                 }
                 expired.push(job.nonce.clone());
-                let health = &mut peer_health[usize::from(job.peer)];
-                if health.unanswered {
-                    health.failing_since.get_or_insert(now);
+                let link = &self.links[usize::from(job.peer)];
+                if link.unanswered.load(Ordering::Relaxed)
+                    && link.failing_since.load(Ordering::Relaxed) == 0
+                {
+                    link.failing_since.store(now, Ordering::Release);
                 }
                 false
             });
@@ -1432,11 +1439,11 @@ impl Runtime {
                 break;
             }
             if matches!(self.network, Network::Routable { .. }) {
-                let health = &mut state.peer_health[usize::from(peer)];
-                if delivered || later.is_some() {
-                    *health = PeerHealth::default();
-                } else {
-                    health.unanswered = true;
+                let link = &self.links[usize::from(peer)];
+                let answered = delivered || later.is_some();
+                link.unanswered.store(!answered, Ordering::Relaxed);
+                if answered {
+                    link.failing_since.store(0, Ordering::Release);
                 }
             }
             if delivered {
@@ -1524,66 +1531,6 @@ impl Runtime {
         None
     }
 
-    fn watch_pass(&self) -> Result<()> {
-        let anchor = self.state().anchor.clone();
-        let tip = self
-            .rpc
-            .get_blockchain_info()
-            .map_err(|err| err.to_string())?;
-        let script = &self.checked.vault.script.script_pubkey;
-        let Some(mut anchor) = anchor
-            .filter(|anchor| self.rpc.get_block_hash(anchor.height).as_ref() == Ok(&anchor.hash))
-        else {
-            self.state().anchor = None;
-            let (anchor, coins) = vault_snapshot(&self.rpc, script)?;
-            let mut state = self.state();
-            state.coins = coins;
-            state.anchor = Some(anchor);
-            return Ok(());
-        };
-        for _ in anchor.height..tip.blocks.min(anchor.height.saturating_add(50)) {
-            let block = active_block(&self.rpc, &anchor, script)?;
-            let mut state = self.state();
-            for spend in block.spends {
-                state.coins.remove(&spend.outpoint);
-                let ids: Vec<_> = state
-                    .candidates
-                    .iter()
-                    .filter(|(_, candidate)| {
-                        candidate.spend.tx.txid_display_hex() == spend.txid && !candidate.settled
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                let known = !ids.is_empty()
-                    || state
-                        .candidates
-                        .values()
-                        .any(|candidate| candidate.spend.tx.txid_display_hex() == spend.txid);
-                for id in ids {
-                    self.settle(&mut state, &id)?;
-                }
-                if (spend.recovery || !known)
-                    && state
-                        .alert_keys
-                        .insert((spend.txid.clone(), spend.outpoint.clone()))
-                {
-                    let kind = if spend.recovery {
-                        "RECOVERY_PATH_SPEND"
-                    } else {
-                        "UNRECOGNIZED_SPEND"
-                    };
-                    state.alerts.push(json!({
-                        "kind": kind, "spend_txid": spend.txid, "outpoint": spend.outpoint, "script": hex::encode(script),
-                    }));
-                }
-            }
-            state.coins.extend(block.deposits);
-            anchor = block.anchor;
-            state.anchor = Some(anchor.clone());
-        }
-        Ok(())
-    }
-
     fn settle(&self, state: &mut State, id: &str) -> Result<()> {
         let mut cmd = self.command("settle");
         cmd.id = id.into();
@@ -1607,7 +1554,19 @@ impl Runtime {
         })
     }
 
+    /// Whether the network already shows this transaction, in the mempool or in a block.
+    fn visible(&self, spend: &Spend) -> bool {
+        let txid = spend.tx.txid_display_hex();
+        self.rpc.call("getmempoolentry", json!([txid])).is_ok()
+            || self
+                .rpc
+                .call("getrawtransaction", json!([txid, true]))
+                .is_ok_and(|tx| tx["confirmations"].as_i64().unwrap_or(0) > 0)
+    }
+
     fn release_pass(&self) -> Result<()> {
+        let spends = std::mem::take(&mut *self.spends.lock().expect("vault spends"));
+        self.record(&spends)?;
         let (locked, work) = {
             let mut state = self.state();
             let now = wall();
@@ -1636,11 +1595,7 @@ impl Runtime {
             (decision.locked_down, work)
         };
         for (id, spend) in work {
-            if self
-                .rpc
-                .call("getmempoolentry", json!([spend.tx.txid_display_hex()]))
-                .is_ok()
-            {
+            if self.visible(&spend) {
                 self.settle(&mut self.state(), &id)?;
                 continue;
             }
@@ -1666,22 +1621,18 @@ impl Runtime {
                 {
                     continue;
                 }
-                let state = self.state();
-                let Some(anchor) = state
-                    .anchor
-                    .as_ref()
-                    .filter(|anchor| view.tip == anchor.hash)
-                else {
+                // Only a cache at the current tip supplies the denominator (`WTC-5`).
+                let Some(cache) = self.vault_at(&view.tip) else {
                     continue;
                 };
-                let Some(amount) = state.protected_vault_amount() else {
+                let Some(amount) = self.state().protected_vault_amount(&cache.coins) else {
                     continue;
                 };
                 command.vault_amount = amount;
                 command.escape_amount = self.escape_amount(&spend);
                 command.fee = spend.fee;
                 command.size = spend.upper_vsize(&self.checked.vault.script);
-                Some(anchor.clone())
+                Some(cache.anchor.clone())
             } else {
                 None
             };
@@ -1698,13 +1649,11 @@ impl Runtime {
             }
             match accepted {
                 Acceptance::Accepted => {
-                    let Some((mut state, _)) =
-                        self.fence(&command, escape_anchor.as_ref(), false)?
-                    else {
-                        continue;
-                    };
-                    if self.rpc.send_raw_transaction(&raw).is_ok() {
-                        self.settle(&mut state, &id)?;
+                    // The answer given under the lock decides (`SPN-39`). The send may take the
+                    // backend a minute, so the lock is free again by then.
+                    let fenced = self.fence(&command, escape_anchor.as_ref(), false)?;
+                    if fenced.map(drop).is_some() && self.rpc.send_raw_transaction(&raw).is_ok() {
+                        self.settle(&mut self.state(), &id)?;
                     }
                 }
                 Acceptance::BelowFee => {
@@ -1738,8 +1687,9 @@ impl Runtime {
         }
         let mut state = self.state();
         if escape_anchor.is_some_and(|anchor| {
-            state.anchor.as_ref() != Some(anchor)
-                || state.protected_vault_amount() != Some(command.vault_amount)
+            self.vault_at(&anchor.hash).is_none_or(|cache| {
+                state.protected_vault_amount(&cache.coins) != Some(command.vault_amount)
+            })
         }) {
             return Ok(None);
         }
@@ -1873,17 +1823,13 @@ impl Runtime {
     ) -> Result<Option<BitcoinTx>> {
         let mut state = self.state();
         if escape_anchor.is_some_and(|anchor| {
-            state.anchor.as_ref() != Some(anchor)
-                || state.protected_vault_amount() != Some(command.vault_amount)
-                || spend
-                    .tx
-                    .inputs
-                    .iter()
-                    .zip(&spend.prevouts)
-                    .any(|(coin, expected)| {
-                        let outpoint = format!("{}:{}", display_prev(coin), coin.prev_vout);
-                        state.coins.get(&outpoint) != Some(&expected.amount)
-                    })
+            self.vault_at(&anchor.hash).is_none_or(|cache| {
+                state.protected_vault_amount(&cache.coins) != Some(command.vault_amount)
+                    || outpoints(spend)
+                        .iter()
+                        .zip(&spend.prevouts)
+                        .any(|(coin, expected)| cache.coins.get(coin) != Some(&expected.amount))
+            })
         }) {
             return Ok(None);
         }
@@ -2006,7 +1952,9 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
         state,
         salt,
         sign_timeout,
+        limits,
     } = ready;
+    let links = manifest.nodes.iter().map(|_| Link::default()).collect();
     let runtime = Arc::new(Runtime {
         sign_permits: Permits::new(2),
         sign_timeout,
@@ -2019,8 +1967,15 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
         network,
         operator,
         poisoned: Arc::clone(&state.poisoned),
+        locked: Arc::clone(&state.locked),
+        heartbeat: AtomicU64::new(0),
+        sync: AtomicU32::new(ChainSync::default().pack()),
+        links,
+        limits,
         local,
         held,
+        vault: Mutex::new(None),
+        spends: Mutex::new(Vec::new()),
         state: Mutex::new(state),
         changed: Condvar::new(),
         started: Instant::now(),
@@ -2042,11 +1997,23 @@ pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
             }
         });
     }
-    let watch = Arc::clone(&runtime);
-    thread::spawn(move || loop {
-        let _ = watch.watch_pass();
-        thread::sleep(Duration::from_secs(1));
-    });
+    // Without this thread no deadline would ever latch, so the guardian must not serve.
+    let duties: [(&str, fn(&Runtime)); 3] = [
+        ("deadline", Runtime::drive_deadline),
+        ("vault-coins", Runtime::refresh),
+        ("watchtower", Runtime::watch),
+    ];
+    let _ = writeln!(
+        std::io::stderr(),
+        "WARNING: Automatic Escape is unavailable until the first full scan of the vault's coins has finished"
+    );
+    for (name, duty) in duties {
+        let runtime = Arc::clone(&runtime);
+        thread::Builder::new()
+            .name(name.into())
+            .spawn(move || duty(&runtime))
+            .map_err(|err| format!("the {name} thread did not start: {err}"))?;
+    }
     let release = Arc::clone(&runtime);
     thread::spawn(move || loop {
         let _ = release.release_pass();

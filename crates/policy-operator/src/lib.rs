@@ -12,6 +12,7 @@ pub mod test_sign;
 pub mod watch;
 pub mod workflow;
 
+use policy_fed::rev5::Health;
 use policy_fed::{PeerEndpoint, QuorumCoordinator, QuorumResult};
 use policy_ffi::{
     dust_threshold, recovery_sequence_matches_lock as lean_recovery_lock_ok, PolicyConfig,
@@ -87,6 +88,12 @@ pub struct DescriptorBackup {
     pub network: String,
 }
 
+fn baseline_descriptor(user: &str, threshold: usize, guardians: &str, csv_blocks: u32) -> String {
+    format!(
+        "wsh(or_d(and_v(v:pk({user}),multi({threshold},{guardians})),and_v(v:pk({user}),older({csv_blocks}))))"
+    )
+}
+
 pub fn seal_ceremony(spec: &CeremonySpec) -> Result<SealedCeremony, OperatorError> {
     let network = validate_non_mainnet(&spec.network)?;
     let n = spec.guardian_pubkeys_hex.len();
@@ -116,14 +123,11 @@ pub fn seal_ceremony(spec: &CeremonySpec) -> Result<SealedCeremony, OperatorErro
     }
     sorted_guardians.sort();
 
-    let guardian_list = sorted_guardians.join(",");
-    let vault_descriptor = format!(
-        "wsh(or_d(and_v(v:pk({}),multi({},{})),and_v(v:pk({}),older({}))))",
-        spec.user_pubkey_hex.to_ascii_lowercase(),
+    let vault_descriptor = baseline_descriptor(
+        &spec.user_pubkey_hex.to_ascii_lowercase(),
         spec.threshold,
-        guardian_list,
-        spec.user_pubkey_hex.to_ascii_lowercase(),
-        spec.recovery_csv_blocks
+        &sorted_guardians.join(","),
+        spec.recovery_csv_blocks,
     );
 
     let mut hasher = Sha256::new();
@@ -311,11 +315,46 @@ pub fn submit_federation_sign(
     Ok(coord.broadcast_json("/sign", &body))
 }
 
+/// What one guardian's `/healthz` reports: a revision-five guardian or a baseline one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GuardianReport {
+    RevisionFive(Health),
+    Baseline(StateSummary),
+}
+
+impl GuardianReport {
+    pub fn locked_down(&self) -> bool {
+        match self {
+            Self::RevisionFive(health) => health.locked_down,
+            Self::Baseline(state) => state.locked_down,
+        }
+    }
+
+    pub fn poisoned(&self) -> bool {
+        matches!(self, Self::Baseline(state) if state.poisoned)
+    }
+
+    /// Why Automatic Escape cannot work on this guardian now, or that it does not say.
+    pub fn escape_warning(&self) -> Option<String> {
+        let Self::RevisionFive(health) = self else {
+            return None;
+        };
+        match &health.vault_chain_sync {
+            Some(sync) => sync.warning(),
+            None => Some(
+                "does not report vault_chain_sync: whether Automatic Escape can work is unknown"
+                    .into(),
+            ),
+        }
+    }
+}
+
 /// Poll `/healthz` across all federation guardians.
 pub fn federation_status(
     peers: &[PeerEndpoint],
     timeout: Duration,
-) -> Vec<(u32, Result<StateSummary, String>)> {
+) -> Vec<(u32, Result<GuardianReport, String>)> {
     peers
         .iter()
         .map(|p| (p.peer_id, fetch_healthz(&p.host_port, timeout)))
@@ -329,7 +368,7 @@ pub fn retire_federation(peers: Vec<PeerEndpoint>, budget: Duration) -> Result<Q
     Ok(coord.broadcast_json("/poison", "{}"))
 }
 
-fn fetch_healthz(host_port: &str, timeout: Duration) -> Result<StateSummary, String> {
+fn fetch_healthz(host_port: &str, timeout: Duration) -> Result<GuardianReport, String> {
     let mut stream = TcpStream::connect(host_port).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -383,16 +422,20 @@ mod tests {
         hex::encode(b)
     }
 
-    #[test]
-    fn ceremony_seal_and_wir43_backup_strict_schema() {
-        let spec = CeremonySpec {
+    pub(crate) fn sample_spec() -> CeremonySpec {
+        CeremonySpec {
             network: "regtest".into(),
             threshold: 2,
             user_pubkey_hex: pk(0x02, 0x10),
             guardian_pubkeys_hex: vec![pk(0x03, 0x30), pk(0x02, 0x20), pk(0x03, 0x40)],
             recovery_csv_blocks: 144,
             policy: sample_policy(),
-        };
+        }
+    }
+
+    #[test]
+    fn ceremony_seal_and_wir43_backup_strict_schema() {
+        let spec = sample_spec();
         let sealed = seal_ceremony(&spec).unwrap();
         assert_eq!(sealed.threshold, 2);
         assert_eq!(sealed.total_guardians, 3);

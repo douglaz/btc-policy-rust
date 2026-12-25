@@ -1,4 +1,5 @@
 mod artifact;
+mod health;
 mod manifest;
 mod object;
 pub mod operator;
@@ -7,6 +8,7 @@ pub mod tls;
 pub mod wire;
 
 pub use artifact::*;
+pub use health::*;
 pub use manifest::*;
 pub use template::check_template;
 

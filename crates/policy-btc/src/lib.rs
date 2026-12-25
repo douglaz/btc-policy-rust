@@ -1,9 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! Pure-std Bitcoin Core JSON-RPC client, watch-only UTXO scanner with `scantxoutset` fallback,
-//! chain-tip reorg tracker, and verified Lean `BtcCodec` dust/BIP-143 bridge.
+//! Pure-std Bitcoin Core JSON-RPC client, supervised full UTXO-set scan with the readers built on
+//! it, chain-tip reorg tracker, and verified Lean `BtcCodec` dust/BIP-143 bridge.
 
+pub mod chain;
+pub mod inventory;
 pub mod psbt;
+pub mod scan;
+#[cfg(test)]
+mod scripted;
 pub mod tx;
 pub mod descriptor;
 pub mod escape;
@@ -14,13 +19,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-/// Default bound on a Bitcoin Core JSON-RPC response body (8 MiB). `call_within` takes another.
+/// Default bound on a Bitcoin Core JSON-RPC response body (8 MiB). `call_bounded` takes another.
 pub const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// The one deadline of a quick call, from before connect to the complete reply (`WTC-4`).
+pub const QUICK_CALL: Duration = Duration::from_secs(60);
 const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +38,18 @@ pub enum BtcError {
     Rpc { code: i64, message: String },
     Protocol(String),
     Ffi(String),
+}
+
+impl BtcError {
+    /// The backend gave no answer: the deadline passed, the connection was lost, or it can serve
+    /// no call at the moment. In Core that is error -28 while it starts and HTTP 503 while its
+    /// work queue is full. Such a call proves nothing and may be repeated (`OPR-82`).
+    pub fn unanswered(&self) -> bool {
+        matches!(
+            self,
+            Self::Network(_) | Self::HttpStatus(503, _) | Self::Rpc { code: -28, .. }
+        )
+    }
 }
 
 impl std::fmt::Display for BtcError {
@@ -86,22 +106,85 @@ impl BlockchainInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultUtxo {
-    pub txid: String,
-    pub vout: u32,
-    pub amount_sats: u64,
-    pub script_pubkey_hex: String,
-    pub confirmations: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TipSnapshot {
     pub height: u64,
     pub block_hash: String,
 }
 
+/// A socket whose every operation is limited to what is left until one deadline, if it has one.
+struct Timed {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Timed {
+    fn left(&self) -> std::io::Result<Option<Duration>> {
+        self.deadline.map(time_left).transpose()
+    }
+}
+
+fn time_left(deadline: Instant) -> std::io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline passed"))
+}
+
+impl Read for Timed {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(self.left()?)?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(self.left()?)?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+enum Socket {
+    Connecting,
+    Open(TcpStream),
+    Closed,
+}
+
+/// A long call on its own connection. Dropping it closes the connection, which cancels nothing in
+/// the backend.
+pub struct LongCall {
+    socket: Arc<Mutex<Socket>>,
+    reply: mpsc::Receiver<Result<Value, BtcError>>,
+}
+
+impl scan::Pending for LongCall {
+    fn poll(&mut self) -> Option<Result<Value, BtcError>> {
+        match self.reply.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(BtcError::Network(
+                "the call ended without a reply".into(),
+            ))),
+        }
+    }
+}
+
+impl Drop for LongCall {
+    fn drop(&mut self) {
+        let mut slot = self.socket.lock().expect("long call socket");
+        if let Socket::Open(stream) = std::mem::replace(&mut *slot, Socket::Closed) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 /// Pure-std HTTP/1.1 Bitcoin Core JSON-RPC 1.0 client with zeroized Basic/cookie auth.
+#[derive(Clone)]
 pub struct BitcoinRpcClient {
     host_port: String,
     wallet_path: String,
@@ -127,7 +210,7 @@ impl BitcoinRpcClient {
             host_port: host_port.into(),
             wallet_path,
             auth_header_value: encoded,
-            timeout: Duration::from_secs(30),
+            timeout: QUICK_CALL,
         }
     }
 
@@ -154,16 +237,71 @@ impl BitcoinRpcClient {
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, BtcError> {
-        self.call_within(method, params, self.timeout, MAX_RPC_RESPONSE_BYTES)
+        self.call_bounded(method, params, MAX_RPC_RESPONSE_BYTES)
     }
 
-    /// `call` with its own socket timeout and response bound.
-    pub fn call_within(
+    /// `call` with its own response bound.
+    pub fn call_bounded(
         &self,
         method: &str,
         params: Value,
-        timeout: Duration,
         limit: usize,
+    ) -> Result<Value, BtcError> {
+        let stream = self.connect()?;
+        self.exchange(stream, method, params, limit, true)
+    }
+
+    /// Send a long call from a thread of its own, which waits for the reply without a deadline.
+    pub fn call_long(&self, method: &str, params: Value, limit: usize) -> LongCall {
+        let (sender, reply) = mpsc::sync_channel(1);
+        let socket = Arc::new(Mutex::new(Socket::Connecting));
+        let (client, slot, method) = (self.clone(), Arc::clone(&socket), method.to_owned());
+        std::thread::spawn(move || {
+            let result = client.connect().and_then(|timed| {
+                let lost = |e: &dyn std::fmt::Display| BtcError::Network(e.to_string());
+                {
+                    let mut slot = slot.lock().expect("long call socket");
+                    if matches!(*slot, Socket::Closed) {
+                        return Err(lost(&"the call was given up"));
+                    }
+                    *slot = Socket::Open(timed.stream.try_clone().map_err(|e| lost(&e))?);
+                }
+                client.exchange(timed, &method, params, limit, false)
+            });
+            let _ = sender.send(result);
+        });
+        LongCall { socket, reply }
+    }
+
+    /// Connect under the deadline that the quick exchange goes on to use.
+    fn connect(&self) -> Result<Timed, BtcError> {
+        let deadline = Instant::now() + self.timeout;
+        let failed = |e: &dyn std::fmt::Display| {
+            BtcError::Network(format!("connect {}: {e}", self.host_port))
+        };
+        let mut last = failed(&"no address");
+        for address in self.host_port.to_socket_addrs().map_err(|e| failed(&e))? {
+            let left = time_left(deadline).map_err(|e| failed(&e))?;
+            match TcpStream::connect_timeout(&address, left) {
+                Ok(stream) => {
+                    return Ok(Timed {
+                        stream,
+                        deadline: Some(deadline),
+                    })
+                }
+                Err(e) => last = failed(&e),
+            }
+        }
+        Err(last)
+    }
+
+    fn exchange(
+        &self,
+        mut stream: Timed,
+        method: &str,
+        params: Value,
+        limit: usize,
+        quick: bool,
     ) -> Result<Value, BtcError> {
         let payload = serde_json::to_string(&json!({
             "jsonrpc": "1.0",
@@ -172,11 +310,6 @@ impl BitcoinRpcClient {
             "params": params
         }))
         .map_err(|e| BtcError::Protocol(e.to_string()))?;
-
-        let mut stream = TcpStream::connect(&self.host_port)
-            .map_err(|e| BtcError::Network(format!("connect {}: {e}", self.host_port)))?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
 
         let req = Zeroizing::new(format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -189,7 +322,12 @@ impl BitcoinRpcClient {
         stream
             .write_all(req.as_bytes())
             .map_err(|e| BtcError::Network(e.to_string()))?;
-        stream.flush().map_err(|e| BtcError::Network(e.to_string()))?;
+        stream
+            .flush()
+            .map_err(|e| BtcError::Network(e.to_string()))?;
+        if !quick {
+            stream.deadline = None;
+        }
 
         let mut reader = BufReader::new(stream);
         let mut header_budget = MAX_RPC_HEADER_BYTES;
@@ -252,8 +390,13 @@ impl BitcoinRpcClient {
             buf
         };
 
-        let parsed: Value = serde_json::from_slice(&body_bytes)
-            .map_err(|e| BtcError::Protocol(format!("invalid JSON-RPC response: {e}")))?;
+        let refused =
+            || BtcError::HttpStatus(status, String::from_utf8_lossy(&body_bytes).into_owned());
+        // Core answers some refusals, such as a full work queue, in plain text.
+        let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|e| match status {
+            400.. => refused(),
+            _ => BtcError::Protocol(format!("invalid JSON-RPC response: {e}")),
+        })?;
 
         if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
             let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -265,10 +408,7 @@ impl BitcoinRpcClient {
             return Err(BtcError::Rpc { code, message });
         }
         if status >= 400 {
-            return Err(BtcError::HttpStatus(
-                status,
-                String::from_utf8_lossy(&body_bytes).into_owned(),
-            ));
+            return Err(refused());
         }
         parsed
             .get("result")
@@ -312,60 +452,6 @@ impl BitcoinRpcClient {
             .map(ToOwned::to_owned)
             .ok_or_else(|| BtcError::Protocol("sendrawtransaction non-string".into()))
     }
-
-    /// Query watch-only wallet `listunspent` first; fall back transparently to `scantxoutset`
-    /// if the watch-only wallet is unavailable or unloaded (matching `btc-policy-lean` parity).
-    pub fn find_vault_utxos(&self, descriptor: &str) -> Result<Vec<VaultUtxo>, BtcError> {
-        if let Ok(v) = self.call("listunspent", json!([0, 9_999_999])) {
-            if let Some(arr) = v.as_array() {
-                let mut utxos = Vec::new();
-                for item in arr {
-                    if let Some(u) = parse_utxo_entry(item) {
-                        utxos.push(u);
-                    }
-                }
-                return Ok(utxos);
-            }
-        }
-        let scan = self.call("scantxoutset", json!(["start", [descriptor]]))?;
-        let arr = scan
-            .get("unspents")
-            .and_then(|u| u.as_array())
-            .ok_or_else(|| BtcError::Protocol("missing scantxoutset.unspents".into()))?;
-        let mut utxos = Vec::new();
-        for item in arr {
-            if let Some(u) = parse_utxo_entry(item) {
-                utxos.push(u);
-            }
-        }
-        Ok(utxos)
-    }
-}
-
-fn parse_utxo_entry(item: &Value) -> Option<VaultUtxo> {
-    let txid = item.get("txid")?.as_str()?.to_string();
-    let vout = item.get("vout")?.as_u64()? as u32;
-    let amount_btc = item.get("amount")?.as_f64()?;
-    if amount_btc < 0.0 || !amount_btc.is_finite() {
-        return None;
-    }
-    let amount_sats = (amount_btc * 100_000_000.0).round() as u64;
-    let script_pubkey_hex = item
-        .get("scriptPubKey")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
-    let confirmations = item
-        .get("confirmations")
-        .and_then(|c| c.as_u64())
-        .unwrap_or(0);
-    Some(VaultUtxo {
-        txid,
-        vout,
-        amount_sats,
-        script_pubkey_hex,
-        confirmations,
-    })
 }
 
 /// Tracks observed chain tips and emits `Action::ChainReorg` whenever a stored ancestor
@@ -445,6 +531,11 @@ fn read_rpc_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<String
         .read_line(&mut line)
         .map_err(|err| BtcError::Network(err.to_string()))?;
     *budget -= length;
+    if !line.ends_with("\r\n") && *budget > 0 {
+        return Err(BtcError::Network(
+            "connection lost inside the RPC header".into(),
+        ));
+    }
     if !line.ends_with("\r\n") {
         return Err(BtcError::Protocol("incomplete or oversized RPC header".into()));
     }
@@ -588,76 +679,76 @@ mod tests {
         assert!(serde_json::from_value::<BlockchainInfo>(malformed).is_err());
     }
 
-    #[test]
-    fn mock_rpc_blockchain_info_and_scantxoutset_fallback() {
+    /// Answer every connection with `reply`, which gets the socket after the request was read.
+    fn server(reply: impl Fn(&mut TcpStream) + Send + 'static) -> BitcoinRpcClient {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let address = listener.local_addr().unwrap().to_string();
         thread::spawn(move || {
-            for stream in listener.incoming().take(3).flatten() {
-                let mut s = stream;
-                let mut reader = BufReader::new(s.try_clone().unwrap());
-                let mut content_len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.trim().split_once(':') {
-                        if k.eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                let mut body = vec![0u8; content_len];
-                reader.read_exact(&mut body).unwrap();
-                let req: Value = serde_json::from_slice(&body).unwrap();
-                let method = req["method"].as_str().unwrap_or("");
-                let resp_json = match method {
-                    "getblockchaininfo" => json!({
-                        "result": {"chain": "regtest", "blocks": 150, "bestblockhash": "00ff"},
-                        "error": null,
-                        "id": "btc-policy-rust"
-                    }),
-                    "listunspent" => json!({
-                        "result": null,
-                        "error": {"code": -18, "message": "Requested wallet does not exist"},
-                        "id": "btc-policy-rust"
-                    }),
-                    "scantxoutset" => json!({
-                        "result": {
-                            "success": true,
-                            "unspents": [{
-                                "txid": "11".repeat(32),
-                                "vout": 0,
-                                "amount": 0.5,
-                                "scriptPubKey": "0020" ,
-                                "height": 140
-                            }]
-                        },
-                        "error": null,
-                        "id": "btc-policy-rust"
-                    }),
-                    _ => json!({"result": null, "error": {"code": -32601, "message": "unknown"}}),
-                }
-                .to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    resp_json.len(),
-                    resp_json
-                );
-                s.write_all(resp.as_bytes()).unwrap();
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 4096]).unwrap();
+                reply(&mut stream);
             }
         });
+        BitcoinRpcClient::with_credentials(address, "u", "p", None)
+    }
 
-        let client = BitcoinRpcClient::with_credentials(addr.to_string(), "u", "p", None);
-        let info = client.get_blockchain_info().unwrap();
-        assert_eq!(info.chain, "regtest");
-        assert_eq!(info.blocks, 150);
+    #[test]
+    fn one_deadline_covers_a_reply_that_drips() {
+        let rpc = server(|stream| {
+            let body = "{\"result\":true,\"error\":null}";
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            let _ = stream.write_all(head.as_bytes());
+            for byte in body.bytes() {
+                thread::sleep(Duration::from_millis(40));
+                if stream.write_all(&[byte]).is_err() {
+                    return;
+                }
+            }
+        });
+        assert_eq!(rpc.timeout, Duration::from_secs(60));
+        let start = Instant::now();
+        let quick = rpc.clone().with_timeout(Duration::from_millis(200));
+        assert!(quick
+            .call("getblockcount", json!([]))
+            .unwrap_err()
+            .unanswered());
+        assert!(
+            start.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            start.elapsed()
+        );
+        // The same bytes complete a long call, which outlives the quick deadline.
+        let mut long = quick.call_long("scantxoutset", json!([]), 64);
+        let reply = loop {
+            thread::sleep(Duration::from_millis(10));
+            if let Some(reply) = scan::Pending::poll(&mut long) {
+                break reply;
+            }
+        };
+        assert_eq!(reply, Ok(json!(true)));
+    }
 
-        let utxos = client.find_vault_utxos("wsh(sortedmulti(2,...))").unwrap();
-        assert_eq!(utxos.len(), 1);
-        assert_eq!(utxos[0].amount_sats, 50_000_000);
+    #[test]
+    fn a_lost_or_overloaded_backend_gives_no_answer() {
+        let error = |code| format!("{{\"error\":{{\"code\":{code},\"message\":\"\"}}}}");
+        for (status, body, cut, unanswered) in [
+            (503, "Work queue depth exceeded".into(), 0, true),
+            (200, error(-28), 0, true),
+            (200, error(-8), 0, false),
+            (200, error(-8), 1, true),
+            (200, error(-8), 40, true),
+            (401, String::new(), 0, false),
+        ] {
+            let mut reply = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            reply.truncate(reply.len() - cut);
+            let shown = reply.clone();
+            let rpc = server(move |stream| stream.write_all(reply.as_bytes()).unwrap());
+            let error = rpc.call("getblockcount", json!([])).unwrap_err();
+            assert_eq!(error.unanswered(), unanswered, "{shown}: {error}");
+        }
     }
 }
 

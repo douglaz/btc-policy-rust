@@ -1,0 +1,178 @@
+//! The guardian's background duties (`STO-13`): the Lockdown deadline driver, the refresher of the
+//! vault-coin cache and the watchtower. Each has its own thread, so none waits for another, and
+//! none makes a backend call while it holds the policy state.
+
+use super::*;
+use policy_btc::chain::{Refresher, Watchtower};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+const REFRESH: Duration = Duration::from_secs(1);
+const WATCH: Duration = Duration::from_secs(10);
+
+/// Print each message once until another one comes, so a lasting fault does not fill the log.
+fn voice() -> impl FnMut(String) {
+    let mut last = String::new();
+    move |text| {
+        if text != last {
+            let _ = writeln!(std::io::stderr(), "{text}");
+            last = text;
+        }
+    }
+}
+
+impl Runtime {
+    /// Latch Lockdown at its deadline whatever the backend does. Ends once the guardian is
+    /// poisoned, which leaves a stale heartbeat beside the latch.
+    pub(super) fn drive_deadline(&self) {
+        let mut next = Instant::now();
+        while self.deadline_tick() {
+            next = (next + Duration::from_secs(1)).max(Instant::now());
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn deadline_tick(&self) -> bool {
+        if self.poisoned() {
+            return false;
+        }
+        self.heartbeat.fetch_max(wall() / 10 * 10, Ordering::AcqRel);
+        match self.state.lock() {
+            // A failed write or sync poisons the guardian, so the next tick ends the driver.
+            Ok(mut state) => drop(state.apply(&self.command("tick"), true)),
+            Err(broken) => broken.into_inner().poison(&self.command("tick")),
+        }
+        true
+    }
+
+    pub(super) fn refresh(&self) {
+        let script = &self.checked.vault.script.script_pubkey;
+        let mut say = voice();
+        let mut refresher = Refresher::new(script, self.limits);
+        let mut shown = None;
+        loop {
+            let mut publish = |sync: ChainSync, cache: Option<&Arc<Cache>>| {
+                *self.vault.lock().expect("vault cache") = cache.cloned();
+                self.sync.store(sync.pack(), Ordering::Release);
+            };
+            let pass = catch_unwind(AssertUnwindSafe(|| {
+                refresher.pass(&self.rpc, &mut publish, &mut say)
+            }));
+            let behind = match pass {
+                Ok((spends, behind)) => {
+                    self.spends.lock().expect("vault spends").extend(spends);
+                    behind
+                }
+                Err(_) => {
+                    refresher = Refresher::new(script, self.limits);
+                    publish(refresher.sync(), None);
+                    false
+                }
+            };
+            let sync = refresher.sync();
+            if shown.replace(sync.state) != Some(sync.state) {
+                say(match VaultChainSync::from(sync).warning() {
+                    Some(warning) => format!("WARNING: {warning}"),
+                    None => "the vault's coins are at the chain tip".into(),
+                });
+            }
+            if !behind {
+                thread::sleep(REFRESH);
+            }
+        }
+    }
+
+    pub(super) fn watch(&self) {
+        let script = &self.checked.vault.script.script_pubkey;
+        let mut say = voice();
+        let mut tower = Watchtower::new(script);
+        loop {
+            let pass = catch_unwind(AssertUnwindSafe(|| {
+                let (spends, behind) = tower
+                    .pass(&self.rpc, &mut say)
+                    .map_err(|err| err.to_string())?;
+                self.record(&spends).map(|()| behind)
+            }));
+            let behind = match pass {
+                Ok(Ok(behind)) => behind,
+                Ok(Err(err)) => {
+                    say(format!("the watchtower retries its unfinished pass: {err}"));
+                    false
+                }
+                Err(_) => {
+                    tower = Watchtower::new(script);
+                    false
+                }
+            };
+            if !behind {
+                thread::sleep(WATCH);
+            }
+        }
+    }
+
+    /// Alert on vault spends this guardian never accepted (`WTC-17`, `WTC-18`), then settle the
+    /// candidates that confirmed.
+    pub(super) fn record(&self, spends: &[VaultSpend]) -> Result<()> {
+        if spends.is_empty() {
+            return Ok(());
+        }
+        let script = hex::encode(&self.checked.vault.script.script_pubkey);
+        let mut state = self.state();
+        for spend in spends {
+            let kind = if spend.recovery {
+                "RECOVERY_PATH_SPEND"
+            } else if !state.authorized.contains(&spend.txid) {
+                "UNRECOGNIZED_SPEND"
+            } else {
+                continue;
+            };
+            let key = (spend.txid.clone(), spend.outpoint.clone());
+            if state.alert_keys.insert(key) {
+                state.alerts.push(json!({"kind": kind, "spend_txid": spend.txid,
+                    "outpoint": spend.outpoint, "script": script}));
+            }
+        }
+        let settled: Vec<_> = state
+            .candidates
+            .iter()
+            .filter(|(_, candidate)| !candidate.settled)
+            .filter(|(_, candidate)| {
+                let txid = candidate.spend.tx.txid_display_hex();
+                spends.iter().any(|spend| spend.txid == txid)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in settled {
+            self.settle(&mut state, &id)?;
+        }
+        Ok(())
+    }
+
+    /// `/healthz` reads published values only. It takes no lock and makes no backend call.
+    pub(super) fn health(&self) -> Health {
+        let tick = self.heartbeat.load(Ordering::Acquire);
+        let row = |(member, link): (usize, &Link)| {
+            let failing = link.failing_since.load(Ordering::Acquire);
+            PeerRow {
+                member: member as u16,
+                ok: failing == 0,
+                failing_since: (failing > 0).then_some(failing),
+            }
+        };
+        Health {
+            serving: true,
+            locked_down: self.locked.load(Ordering::Acquire),
+            last_deadline_tick: (tick > 0).then_some(tick),
+            generation_claimed: true,
+            // This guardian has no descriptor wallet, so its cache always comes from scans.
+            vault_wallet_serving: false,
+            vault_chain_sync: Some(ChainSync::unpack(self.sync.load(Ordering::Acquire)).into()),
+            peers: matches!(self.network, Network::Routable { .. }).then(|| {
+                let links = self.links.iter().enumerate();
+                links
+                    .filter(|(member, _)| *member != usize::from(self.local))
+                    .map(row)
+                    .collect()
+            }),
+        }
+    }
+}

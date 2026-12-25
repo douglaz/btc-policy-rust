@@ -1,0 +1,1017 @@
+//! A scripted backend with its own clock, so that a scan of hours takes milliseconds. It serves
+//! real serialized blocks and runs one full scan at a time, as Bitcoin Core does.
+
+use crate::chain::{Cache, ChainSync, Refresher, SyncState, VaultSpend, Watchtower};
+use crate::inventory::{Inventory, Reader};
+use crate::scan::{Backend, Limits, Pending};
+use crate::tx::{push_compact_size, BitcoinTx, TxInput};
+use crate::BtcError;
+use policy_ffi::TxOut;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+const VAULT: [u8; 34] = [0x20; 34];
+const OTHER: [u8; 22] = [0x14; 22];
+const HOUR: u64 = 3600;
+
+fn sha256d(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(Sha256::digest(bytes)).into()
+}
+
+fn secs(count: u64) -> Duration {
+    Duration::from_secs(count)
+}
+
+#[derive(Clone)]
+struct Block {
+    hash: String,
+    raw: Vec<u8>,
+    txs: Vec<BitcoinTx>,
+}
+
+/// How one scan of ours goes. Its percentage stops at `stuck` until it ends.
+#[derive(Clone, Copy)]
+struct Plan {
+    secs: u64,
+    stuck: u64,
+    end: End,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Reply,
+    /// The connection drops after so many seconds and the scan goes on.
+    Drop(u64),
+    /// The scan ends and the connection stays open and silent.
+    Silent,
+    Fail,
+}
+
+const fn plan(secs: u64, stuck: u64, end: End) -> Plan {
+    Plan { secs, stuck, end }
+}
+
+struct Running {
+    start: Duration,
+    plan: Plan,
+    result: Value,
+}
+
+type Fault = Box<dyn FnMut(&str, &Value) -> Option<Result<Value, BtcError>>>;
+
+struct World {
+    now: Cell<Duration>,
+    chain: RefCell<Vec<Block>>,
+    plans: RefCell<VecDeque<Plan>>,
+    scan: RefCell<Option<Rc<Running>>>,
+    fault: RefCell<Fault>,
+    calls: RefCell<Vec<String>>,
+    salt: Cell<u32>,
+}
+
+struct Call {
+    world: Rc<World>,
+    /// Nothing when the backend was busy.
+    scan: Option<Rc<Running>>,
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.world.calls.borrow_mut().push("close".into());
+    }
+}
+
+impl Pending for Call {
+    fn poll(&mut self) -> Option<Result<Value, BtcError>> {
+        let Some(scan) = &self.scan else {
+            let message = "Scan already in progress".into();
+            return Some(Err(BtcError::Rpc { code: -8, message }));
+        };
+        let age = self.world.now.get() - scan.start;
+        let done = age >= secs(scan.plan.secs);
+        match scan.plan.end {
+            End::Drop(at) if age >= secs(at) => Some(Err(BtcError::Network("lost".into()))),
+            End::Reply if done => Some(Ok(scan.result.clone())),
+            End::Fail if done => Some(Ok(json!({"success": false}))),
+            _ => None,
+        }
+    }
+}
+
+impl Backend for Rc<World> {
+    type Call = Call;
+
+    fn now(&self) -> Duration {
+        self.now.get()
+    }
+
+    fn sleep(&self, time: Duration) {
+        self.now.set(self.now.get() + time);
+    }
+
+    fn call(&self, method: &str, params: Value, _: usize) -> Result<Value, BtcError> {
+        self.calls.borrow_mut().push(format!("{method} {params}"));
+        if let Some(answer) = (self.fault.borrow_mut())(method, &params) {
+            return answer;
+        }
+        let chain = self.chain.borrow();
+        let tip = chain.last().unwrap();
+        Ok(match method {
+            "getblockchaininfo" => json!({"chain": "regtest", "blocks": chain.len() - 1,
+                "bestblockhash": tip.hash, "initialblockdownload": false}),
+            "getbestblockhash" => json!(tip.hash),
+            "getblockhash" => match chain.get(params[0].as_u64().unwrap() as usize) {
+                Some(block) => json!(block.hash),
+                None => {
+                    let message = "Block height out of range".into();
+                    return Err(BtcError::Rpc { code: -8, message });
+                }
+            },
+            "getblock" => {
+                let height = chain
+                    .iter()
+                    .position(|block| block.hash == params[0])
+                    .unwrap();
+                match params[1].as_u64().unwrap() {
+                    0 => json!(hex::encode(&chain[height].raw)),
+                    _ => self.verbose(height),
+                }
+            }
+            "scantxoutset" => {
+                assert_eq!(params[0], "status", "only a long call may start a scan");
+                match self.running() {
+                    None => Value::Null,
+                    Some(scan) => {
+                        let age = (self.now.get() - scan.start).as_secs();
+                        json!({"progress": (age * 100 / scan.plan.secs).min(scan.plan.stuck)})
+                    }
+                }
+            }
+            other => panic!("unexpected call {other}"),
+        })
+    }
+
+    fn call_long(&self, method: &str, params: Value, _: usize) -> Call {
+        assert_eq!((method, &params[0]), ("scantxoutset", &json!("start")));
+        let busy = self.running().is_some();
+        self.calls
+            .borrow_mut()
+            .push(if busy { "busy" } else { "start" }.into());
+        let scan = (!busy).then(|| {
+            let plan = self.plans.borrow_mut().pop_front();
+            self.launch(plan.unwrap_or(plan_default()))
+        });
+        Call {
+            world: Rc::clone(self),
+            scan,
+        }
+    }
+}
+
+fn plan_default() -> Plan {
+    plan(100, 100, End::Reply)
+}
+
+impl World {
+    fn new(blocks: usize) -> Rc<Self> {
+        let world = Rc::new(Self {
+            now: Cell::new(secs(1_000)),
+            chain: RefCell::default(),
+            plans: RefCell::default(),
+            scan: RefCell::default(),
+            fault: RefCell::new(Box::new(|_, _| None)),
+            calls: RefCell::default(),
+            salt: Cell::new(0),
+        });
+        for _ in 0..blocks {
+            world.mine(&OTHER, vec![]);
+        }
+        world
+    }
+
+    fn launch(&self, plan: Plan) -> Rc<Running> {
+        let (chain, coins) = (self.chain.borrow(), self.coins());
+        let unspents: Vec<_> = coins
+            .iter()
+            .map(|(point, (height, amount))| {
+                let (txid, vout) = point.split_once(':').unwrap();
+                json!({"txid": txid, "vout": vout.parse::<u32>().unwrap(), "height": height,
+                    "amount": *amount as f64 / 1e8})
+            })
+            .collect();
+        let result = json!({"success": true, "height": chain.len() - 1,
+            "bestblock": chain.last().unwrap().hash, "unspents": unspents});
+        let start = self.now.get();
+        let scan = Rc::new(Running {
+            start,
+            plan,
+            result,
+        });
+        *self.scan.borrow_mut() = Some(Rc::clone(&scan));
+        scan
+    }
+
+    fn running(&self) -> Option<Rc<Running>> {
+        let scan = self.scan.borrow().clone();
+        scan.filter(|scan| self.now.get() - scan.start < secs(scan.plan.secs))
+    }
+
+    /// Mine one block whose coinbase pays `script`. Returns the coinbase outpoint.
+    fn mine(&self, script: &[u8], txs: Vec<BitcoinTx>) -> String {
+        self.salt.set(self.salt.get() + 1);
+        let mut coinbase = pay(&format!("{}:{}", "00".repeat(32), u32::MAX), script);
+        coinbase.inputs[0].script_sig = self.salt.get().to_le_bytes().to_vec();
+        coinbase.inputs[0].witness = vec![vec![0; 32]];
+        let point = format!("{}:0", coinbase.txid_display_hex());
+        let txs: Vec<_> = std::iter::once(coinbase).chain(txs).collect();
+        let mut chain = self.chain.borrow_mut();
+        let mut previous = chain
+            .last()
+            .map_or(vec![0; 32], |block| hex::decode(&block.hash).unwrap());
+        previous.reverse();
+        let mut level: Vec<_> = txs.iter().map(BitcoinTx::txid_le).collect();
+        while level.len() > 1 {
+            let pairs = level.chunks(2);
+            level = pairs
+                .map(|pair| sha256d(&[pair[0], pair[pair.len() - 1]].concat()))
+                .collect();
+        }
+        let header = [&[4, 0, 0, 0], previous.as_slice(), &level[0], &[0; 12]].concat();
+        let mut hash = sha256d(&header);
+        hash.reverse();
+        let mut raw = header;
+        push_compact_size(&mut raw, txs.len() as u64);
+        for tx in &txs {
+            raw.extend(tx.serialize_wire());
+        }
+        let hash = hex::encode(hash);
+        chain.push(Block { hash, raw, txs });
+        point
+    }
+
+    /// Replace the top `depth` blocks by `with` new ones.
+    fn reorg(&self, depth: usize, with: usize) {
+        let kept = self.chain.borrow().len() - depth;
+        self.chain.borrow_mut().truncate(kept);
+        for _ in 0..with {
+            self.mine(&OTHER, vec![]);
+        }
+    }
+
+    /// The vault's coins as the whole chain leaves them.
+    fn coins(&self) -> BTreeMap<String, (u64, u64)> {
+        let mut coins = BTreeMap::new();
+        for (height, block) in self.chain.borrow().iter().enumerate() {
+            for tx in &block.txs {
+                for input in &tx.inputs {
+                    coins.remove(&point(input));
+                }
+                for (index, output) in tx.outputs.iter().enumerate() {
+                    if output.script_pubkey == VAULT {
+                        let coin = (height as u64, output.amount);
+                        coins.insert(format!("{}:{index}", tx.txid_display_hex()), coin);
+                    }
+                }
+            }
+        }
+        coins
+    }
+
+    fn verbose(&self, height: usize) -> Value {
+        let chain = self.chain.borrow();
+        let paid = |input: &TxInput| {
+            let name = point(input);
+            let (txid, vout) = name.split_once(':').unwrap();
+            let mut txs = chain.iter().flat_map(|block| &block.txs);
+            let tx = txs.find(|tx| tx.txid_display_hex() == txid).unwrap();
+            hex::encode(&tx.outputs[vout.parse::<usize>().unwrap()].script_pubkey)
+        };
+        let txs = chain[height].txs.iter().enumerate().map(|(index, tx)| {
+            let vin = tx.inputs.iter().map(|input| match index {
+                0 => json!({"coinbase": "00"}),
+                _ => json!({"txid": input_txid(input), "vout": input.prev_vout,
+                    "prevout": {"scriptPubKey": {"hex": paid(input)}},
+                    "txinwitness": input.witness.iter().map(hex::encode).collect::<Vec<_>>()}),
+            });
+            let vout = tx.outputs.iter().enumerate().map(|(n, output)| {
+                json!({"n": n, "value": output.amount as f64 / 1e8,
+                    "scriptPubKey": {"hex": hex::encode(&output.script_pubkey)}})
+            });
+            json!({"txid": tx.txid_display_hex(), "vin": vin.collect::<Vec<_>>(),
+                "vout": vout.collect::<Vec<_>>()})
+        });
+        let mut block = json!({"confirmations": 1, "tx": txs.collect::<Vec<_>>()});
+        if height > 0 {
+            block["previousblockhash"] = json!(chain[height - 1].hash);
+        }
+        block
+    }
+
+    fn tip(&self) -> String {
+        self.chain.borrow().last().unwrap().hash.clone()
+    }
+
+    fn count(&self, prefix: &str) -> usize {
+        let calls = self.calls.borrow();
+        calls.iter().filter(|call| call.starts_with(prefix)).count()
+    }
+
+    fn fail(&self, fault: impl FnMut(&str, &Value) -> Option<Result<Value, BtcError>> + 'static) {
+        *self.fault.borrow_mut() = Box::new(fault);
+    }
+}
+
+fn input_txid(input: &TxInput) -> String {
+    point(input).split_once(':').unwrap().0.into()
+}
+
+fn point(input: &TxInput) -> String {
+    format!("{}:{}", crate::rev5::display_prev(input), input.prev_vout)
+}
+
+/// Spend one outpoint to one script.
+fn pay(from: &str, script: &[u8]) -> BitcoinTx {
+    let (txid, vout) = from.split_once(':').unwrap();
+    let mut input = TxInput::from_display_txid_hex(txid, vout.parse().unwrap(), 0).unwrap();
+    input.witness = vec![vec![1], vec![1], vec![2]];
+    let output = TxOut {
+        amount: 5_000,
+        script_pubkey: script.to_vec(),
+    };
+    BitcoinTx::new_v2(vec![input], vec![output], 0)
+}
+
+fn lost<T>() -> Option<Result<T, BtcError>> {
+    Some(Err(BtcError::Network("timed out".into())))
+}
+
+/// A refresher on a scripted backend, with every report it published.
+struct Guardian {
+    world: Rc<World>,
+    refresher: Refresher<Call>,
+    caches: Vec<Arc<Cache>>,
+    states: Vec<ChainSync>,
+    said: Vec<String>,
+}
+
+impl Guardian {
+    fn new(world: &Rc<World>) -> Self {
+        Self {
+            world: Rc::clone(world),
+            refresher: Refresher::new(&VAULT, Limits::FIXED),
+            caches: vec![],
+            states: vec![],
+            said: vec![],
+        }
+    }
+
+    fn pass(&mut self) -> Vec<VaultSpend> {
+        let (caches, states) = (&mut self.caches, &mut self.states);
+        let mut publish = |sync: ChainSync, cache: Option<&Arc<Cache>>| {
+            if states.last() != Some(&sync) {
+                states.push(sync);
+            }
+            if let Some(cache) = cache.filter(|cache| caches.last() != Some(cache)) {
+                caches.push(Arc::clone(cache));
+            }
+        };
+        let said = &mut self.said;
+        let mut say = |line| said.push(line);
+        self.refresher.pass(&self.world, &mut publish, &mut say).0
+    }
+
+    /// Refresh once per second for so long.
+    fn run(&mut self, time: u64) -> Vec<VaultSpend> {
+        let mut spends = vec![];
+        for _ in 0..time {
+            spends.extend(self.pass());
+            self.world.sleep(secs(1));
+        }
+        spends
+    }
+
+    fn state(&self) -> SyncState {
+        self.refresher.sync().state
+    }
+
+    fn matches_chain(&self) -> bool {
+        let truth = self
+            .world
+            .coins()
+            .into_iter()
+            .map(|(point, coin)| (point, coin.1));
+        self.caches.last().is_some_and(|cache| {
+            cache.anchor.hash == self.world.tip() && cache.coins == truth.collect()
+        })
+    }
+}
+
+#[test]
+fn a_scan_of_hours_is_published_at_its_own_block_and_then_caught_up() {
+    let world = World::new(3);
+    let held = world.mine(&VAULT, vec![]);
+    world
+        .plans
+        .borrow_mut()
+        .push_back(plan(9 * HOUR, 100, End::Reply));
+    let mut guardian = Guardian::new(&world);
+    guardian.run(9 * HOUR - 1);
+    assert_eq!((world.count("start"), world.count("close")), (1, 0));
+    assert!(guardian.caches.is_empty());
+    let percents: Vec<_> = guardian
+        .states
+        .iter()
+        .filter_map(|sync| sync.percent)
+        .collect();
+    assert_eq!(percents, (0..100).collect::<Vec<_>>());
+    assert_eq!(guardian.state(), SyncState::Scanning);
+
+    // More blocks than two walks cover: a deposit, spends, an immature coinbase, and a coin that
+    // is created and spent in one block.
+    let deposit = world.mine(&VAULT, vec![]);
+    let spend = pay(&held, &VAULT);
+    let change = format!("{}:0", spend.txid_display_hex());
+    world.mine(&OTHER, vec![spend, pay(&change, &OTHER)]);
+    for _ in 0..66 {
+        world.mine(&OTHER, vec![]);
+    }
+    world.mine(&VAULT, vec![]);
+    let spends = guardian.run(8);
+    let heights: Vec<_> = guardian
+        .caches
+        .iter()
+        .map(|cache| cache.anchor.height)
+        .collect();
+    assert_eq!(heights, [3, 35, 67, 72]);
+    assert!(guardian.matches_chain() && guardian.caches[3].coins.contains_key(&deposit));
+    assert_eq!(guardian.caches[3].coins.len(), 2);
+    let outpoints: Vec<_> = spends.iter().map(|spend| &spend.outpoint).collect();
+    assert_eq!(outpoints, [&held, &change]);
+    assert_eq!(
+        (guardian.state(), world.count("start")),
+        (SyncState::Ready, 1)
+    );
+
+    // Each new block is walked, and a failed tip read clears readiness.
+    world.mine(&VAULT, vec![]);
+    guardian.pass();
+    assert!(guardian.matches_chain());
+    world.fail(|method, _| (method == "getblockchaininfo").then(|| lost().unwrap()));
+    guardian.pass();
+    assert_eq!(guardian.state(), SyncState::CatchingUp);
+    assert_eq!(world.count("scantxoutset [\"abort"), 0);
+}
+
+#[test]
+fn only_an_inactive_block_discards_a_scan() {
+    // The scan's block is replaced, or the chain ends below it.
+    for (depth, with) in [(1, 2), (2, 1)] {
+        let world = World::new(6);
+        let mut guardian = Guardian::new(&world);
+        guardian.run(50);
+        world.reorg(depth, with);
+        guardian.run(52);
+        assert!(guardian.caches.is_empty());
+        assert_eq!(world.count("start"), 2);
+        guardian.run(101);
+        assert!(guardian.matches_chain());
+    }
+    // An unanswered check proves nothing: the scan is kept until it is answered.
+    let world = World::new(6);
+    let mut guardian = Guardian::new(&world);
+    guardian.run(50);
+    world.fail(|method, _| (method == "getblockhash").then(|| lost().unwrap()));
+    guardian.run(60);
+    assert!(guardian.caches.is_empty());
+    world.fail(|_, _| None);
+    guardian.pass();
+    assert!(guardian.matches_chain() && world.count("start") == 1);
+}
+
+#[test]
+fn a_failed_walk_starts_a_scan_that_holds_nothing_up() {
+    let world = World::new(4);
+    let mut guardian = Guardian::new(&world);
+    guardian.run(102);
+    assert_eq!(guardian.state(), SyncState::Ready);
+    world
+        .plans
+        .borrow_mut()
+        .push_back(plan(3 * HOUR, 100, End::Reply));
+    world.mine(&VAULT, vec![]);
+    world.fail(|method, _| (method == "getblock").then(|| lost().unwrap()));
+    guardian.run(200);
+    // A stale cache with a running scan reports the scan and its percentage.
+    assert_eq!(guardian.state(), SyncState::Scanning);
+    assert_eq!(guardian.refresher.sync().percent, Some(1));
+    world.fail(|_, _| None);
+    guardian.pass();
+    assert!(guardian.matches_chain() && guardian.state() == SyncState::Ready);
+    // The scan's older block does not roll the cache back.
+    guardian.run(3 * HOUR);
+    let heights: Vec<_> = guardian
+        .caches
+        .iter()
+        .map(|cache| cache.anchor.height)
+        .collect();
+    assert_eq!((heights, world.count("start")), (vec![3, 4], 2));
+}
+
+#[test]
+fn a_lost_connection_waits_for_the_backend_and_scans_again() {
+    let world = World::new(4);
+    world
+        .plans
+        .borrow_mut()
+        .push_back(plan(300, 100, End::Drop(100)));
+    let mut guardian = Guardian::new(&world);
+    guardian.run(101);
+    assert_eq!(guardian.state(), SyncState::Stalled);
+    // The lost scan still runs: its status is shown, and nothing is installed from it.
+    guardian.run(150);
+    assert_eq!(guardian.state(), SyncState::Scanning);
+    assert!(guardian.refresher.sync().percent.is_some() && world.count("busy") > 2);
+    guardian.run(110);
+    assert_eq!((world.count("start"), guardian.caches.len()), (2, 0));
+    guardian.run(101);
+    assert!(guardian.matches_chain());
+}
+
+#[test]
+fn another_programs_scan_is_waited_for() {
+    let world = World::new(4);
+    world.launch(plan(2 * HOUR, 0, End::Reply));
+    let mut guardian = Guardian::new(&world);
+    guardian.run(2 * HOUR);
+    let states: Vec<_> = guardian.states.iter().map(|sync| sync.state).collect();
+    assert!(states
+        .iter()
+        .all(|state| matches!(state, SyncState::NeverSynced | SyncState::Scanning)));
+    // The retry delay doubles up to one minute.
+    let busy = world.count("busy");
+    assert!(
+        (120..=128).contains(&busy) && world.count("start") == 0,
+        "{busy}"
+    );
+    guardian.run(160);
+    assert!(guardian.matches_chain() && world.count("start") == 1);
+}
+
+#[test]
+fn a_stall_is_reported_and_never_abandoned() {
+    let warned = |guardian: &Guardian| {
+        let lines = guardian.said.iter();
+        lines.filter(|line| line.contains("not advanced")).count()
+    };
+    let world = World::new(4);
+    // Stuck at 5% after 30 minutes. It ends without a result after 2 hours.
+    world
+        .plans
+        .borrow_mut()
+        .extend([plan(2 * HOUR, 5, End::Fail), plan(2 * HOUR, 15, End::Reply)]);
+    let mut guardian = Guardian::new(&world);
+    guardian.run(900);
+    assert_eq!(
+        (guardian.state(), warned(&guardian)),
+        (SyncState::Scanning, 0)
+    );
+    guardian.run(100);
+    assert_eq!(
+        (guardian.state(), warned(&guardian)),
+        (SyncState::Stalled, 1)
+    );
+    guardian.run(2 * HOUR - 1_000);
+    assert_eq!((world.count("start"), world.count("close")), (1, 0));
+    // The next attempt has twice the window, and its valid completion is still taken.
+    guardian.run(1_080 + 1_100);
+    assert_eq!(
+        (guardian.state(), warned(&guardian)),
+        (SyncState::Scanning, 1)
+    );
+    guardian.run(200);
+    assert_eq!(
+        (guardian.state(), warned(&guardian)),
+        (SyncState::Stalled, 2)
+    );
+    guardian.run(2 * HOUR);
+    assert!(guardian.matches_chain() && world.count("start") == 2);
+
+    // Reads that fail now and then break every interval, so they never make a stall.
+    let world = World::new(4);
+    world
+        .plans
+        .borrow_mut()
+        .push_back(plan(3 * HOUR, 0, End::Reply));
+    let mut reads = 0;
+    world.fail(move |method, _| {
+        reads += u32::from(method == "scantxoutset");
+        (method == "scantxoutset" && reads % 50 == 0).then(|| lost().unwrap())
+    });
+    let mut guardian = Guardian::new(&world);
+    guardian.run(3 * HOUR + 2);
+    assert_eq!((warned(&guardian), world.count("start")), (0, 1));
+    assert!(guardian.matches_chain());
+}
+
+#[test]
+fn a_scan_that_ends_in_silence_is_started_again() {
+    let world = World::new(4);
+    world
+        .plans
+        .borrow_mut()
+        .push_back(plan(100, 100, End::Silent));
+    let mut guardian = Guardian::new(&world);
+    guardian.run(400);
+    // Somebody else's scan shows as running and restarts the window.
+    world.launch(plan(60, 100, End::Reply));
+    guardian.run(600);
+    assert_eq!((world.count("start"), world.count("close")), (1, 0));
+    guardian.run(90);
+    assert_eq!((world.count("start"), world.count("close")), (2, 1));
+    assert!(guardian.caches.is_empty());
+    guardian.run(100);
+    assert!(guardian.matches_chain());
+}
+
+/// Run watchtower passes until one that is not behind succeeds.
+fn watch(world: &Rc<World>, tower: &mut Watchtower) -> Vec<(usize, Vec<VaultSpend>)> {
+    let mut found = vec![];
+    for attempt in 0..100 {
+        match tower.pass(world, &mut |_| ()) {
+            Ok((spends, behind)) => {
+                found.push((attempt, spends));
+                if !behind {
+                    return found;
+                }
+            }
+            Err(error) => assert!(error.unanswered(), "{error}"),
+        }
+    }
+    panic!("the watchtower did not reach the tip");
+}
+
+#[test]
+fn the_watchtower_commits_each_pass_from_genesis() {
+    let world = World::new(20);
+    let coin = world.mine(&VAULT, vec![]);
+    let theft = pay(&coin, &OTHER);
+    world.mine(&OTHER, vec![theft.clone()]);
+    for _ in 0..1_000 {
+        world.mine(&OTHER, vec![]);
+    }
+    let mut reads = 0;
+    world.fail(move |method, _| {
+        reads += u32::from(method == "getblock");
+        (method == "getblock" && reads % 300 == 0).then(|| lost().unwrap())
+    });
+    let mut tower = Watchtower::new(&VAULT);
+    let found = watch(&world, &mut tower);
+    // 1022 blocks in passes of 144, with the failed passes repeated and no committed one.
+    assert_eq!(found.len(), 8);
+    assert!(world.count("getblock [") > 1_022 && world.count("getblock [") < 1_022 + 3 * 144);
+    assert_eq!(found[0].1[0].txid, theft.txid_display_hex());
+    assert_eq!(
+        (found[0].1[0].outpoint.as_str(), found[0].1[0].recovery),
+        (coin.as_str(), false)
+    );
+    // With no new block a pass reads none.
+    world.calls.borrow_mut().clear();
+    assert_eq!(watch(&world, &mut tower).len(), 1);
+    assert_eq!(world.count("getblock ["), 0);
+}
+
+#[test]
+fn the_watchtower_goes_back_to_the_fork() {
+    let world = World::new(201);
+    let mut tower = Watchtower::new(&VAULT);
+    watch(&world, &mut tower);
+    world.reorg(4, 0);
+    for _ in 0..5 {
+        world.mine(&OTHER, vec![]);
+    }
+    world.calls.borrow_mut().clear();
+    watch(&world, &mut tower);
+    assert_eq!(world.count("getblock ["), 5);
+    // Deeper than the cursor remembers: from genesis again.
+    world.reorg(120, 121);
+    world.calls.borrow_mut().clear();
+    watch(&world, &mut tower);
+    assert_eq!(world.count("getblock ["), 203);
+
+    // The captured tip is replaced while the pass runs: nothing of the pass counts.
+    let recovery = world.mine(&VAULT, vec![]);
+    let mut spend = pay(&recovery, &OTHER);
+    spend.inputs[0].witness = vec![vec![1], vec![], vec![2]];
+    world.mine(&OTHER, vec![spend]);
+    let (other, mut left) = (Rc::downgrade(&world), 2);
+    world.fail(move |method, _| {
+        left -= i32::from(method == "getblock");
+        if left == 0 && method == "getblockhash" {
+            left = -1;
+            let world = other.upgrade().unwrap();
+            let block = world.chain.borrow_mut().pop().unwrap();
+            world.mine(&OTHER, block.txs[1..].to_vec());
+        }
+        None
+    });
+    assert!(tower.pass(&world, &mut |_| ()).is_err());
+    let found = watch(&world, &mut tower);
+    assert_eq!(found[0].1.len(), 1);
+    assert!(found[0].1[0].recovery && found[0].1[0].outpoint == recovery);
+
+    // A missing previous output is an error, never a silent negative.
+    world.mine(&OTHER, vec![pay(&coin_of(&world), &OTHER)]);
+    let shadow = Rc::downgrade(&world);
+    world.fail(move |method, params| {
+        (method == "getblock").then(|| {
+            let world = shadow.upgrade().unwrap();
+            let chain = world.chain.borrow();
+            let height = chain
+                .iter()
+                .position(|block| block.hash == params[0])
+                .unwrap();
+            drop(chain);
+            let mut block = world.verbose(height);
+            block["tx"][1]["vin"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("prevout");
+            Ok(block)
+        })
+    });
+    assert!(tower.pass(&world, &mut |_| ()).is_err());
+}
+
+/// The first output of the newest coinbase, which pays no vault.
+fn coin_of(world: &World) -> String {
+    let chain = world.chain.borrow();
+    format!("{}:0", chain.last().unwrap().txs[0].txid_display_hex())
+}
+
+/// Run the Operator's real entry point. Returns its lines too.
+fn operate(world: &Rc<World>) -> (Result<Inventory, BtcError>, String) {
+    let mut said = String::new();
+    let result = Reader {
+        backend: world,
+        script: &VAULT,
+        network: "regtest",
+        limits: Limits::FIXED,
+        say: &mut |line| said += &(line + "\n"),
+        stage: &|_| (),
+    }
+    .read();
+    (result, said)
+}
+
+fn assert_whole(world: &World, inventory: &Inventory) {
+    let coins = inventory.coins.iter();
+    let coins = coins.map(|(point, coin)| (point.clone(), (coin.height, coin.amount)));
+    assert_eq!(coins.collect::<BTreeMap<_, _>>(), world.coins());
+    assert_eq!(inventory.anchor.hash, world.tip());
+}
+
+/// Answer calls normally, and once per listed call number run an action before that answer.
+fn before(
+    world: &Rc<World>,
+    method: &'static str,
+    at: &'static [usize],
+    act: impl Fn(&World) + 'static,
+) {
+    let (shared, mut seen) = (Rc::downgrade(world), 0);
+    world.fail(move |called, _| {
+        if called == method {
+            seen += 1;
+            if at.contains(&seen) {
+                act(&shared.upgrade().unwrap());
+            }
+        }
+        None
+    });
+}
+
+#[test]
+fn the_operator_walks_one_scan_to_the_tip() {
+    let world = World::new(3);
+    let held = world.mine(&VAULT, vec![]);
+    world
+        .plans
+        .borrow_mut()
+        .push_back(plan(6 * HOUR, 100, End::Reply));
+    before(&world, "scantxoutset", &[60], move |world| {
+        let spend = pay(&held, &VAULT);
+        let change = format!("{}:0", spend.txid_display_hex());
+        world.mine(&VAULT, vec![spend, pay(&change, &OTHER)]);
+        for _ in 0..40 {
+            world.mine(&OTHER, vec![]);
+        }
+        world.mine(&VAULT, vec![]);
+    });
+    let (result, said) = operate(&world);
+    assert_whole(&world, &result.unwrap());
+    assert_eq!((world.count("start"), world.coins().len()), (1, 2));
+    assert!(
+        said.contains("scanning: 50%") && said.contains("walked to height 45"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_operator_repeats_only_unanswered_calls() {
+    // After a scan every kind of missing answer is repeated in place.
+    let faults = [
+        BtcError::Network("timed out".into()),
+        BtcError::HttpStatus(503, "Work queue depth exceeded".into()),
+        BtcError::Rpc {
+            code: -28,
+            message: "Loading".into(),
+        },
+    ];
+    let stages = [
+        "getbestblockhash",
+        "getblockhash",
+        "getblock",
+        "getblockchaininfo",
+    ];
+    for (method, error) in stages
+        .into_iter()
+        .flat_map(|stage| faults.clone().map(|e| (stage, e)))
+    {
+        let world = World::new(4);
+        let (shared, mut failed) = (Rc::downgrade(&world), 0);
+        world.fail(move |called, _| {
+            let world = shared.upgrade().unwrap();
+            if world.now.get() < secs(1_100) {
+                return None;
+            }
+            if world.chain.borrow().len() == 4 {
+                world.mine(&VAULT, vec![]);
+            }
+            failed += u32::from(called == method);
+            (called == method && failed <= 3).then(|| Err(error.clone()))
+        });
+        let (result, said) = operate(&world);
+        assert_whole(&world, &result.unwrap());
+        assert_eq!(
+            (world.count("start"), said.matches("no answer").count()),
+            (1, 3),
+            "{method}"
+        );
+    }
+    // Any other error refuses, and so does a missing answer before the scan.
+    for (error, after) in [
+        (BtcError::HttpStatus(401, String::new()), 1_100),
+        (BtcError::Network("timed out".into()), 0),
+    ] {
+        let world = World::new(4);
+        let shared = Rc::downgrade(&world);
+        world.fail(move |called, _| {
+            let now = shared.upgrade().unwrap().now.get();
+            (now >= secs(after) && called != "scantxoutset").then(|| Err(error.clone()))
+        });
+        assert!(operate(&world).0.is_err());
+    }
+}
+
+#[test]
+fn the_operator_refuses_bad_blocks() {
+    type Edit = fn(&World) -> Vec<u8>;
+    let edits: [(Edit, &str); 3] = [
+        (
+            |world| world.chain.borrow()[2].raw.clone(),
+            "does not match its hash",
+        ),
+        (
+            |world| {
+                // The deposit is left out and the header stays.
+                let block = world.chain.borrow().last().unwrap().clone();
+                let mut raw = block.raw[..80].to_vec();
+                raw.push(1);
+                raw.extend(block.txs[0].serialize_wire());
+                raw
+            },
+            "does not match its hash",
+        ),
+        (
+            |world| {
+                let raw = world.chain.borrow().last().unwrap().raw.clone();
+                raw[..raw.len() - 1].to_vec()
+            },
+            "does not decode",
+        ),
+    ];
+    for (edit, reason) in edits {
+        let world = World::new(4);
+        let shared = Rc::downgrade(&world);
+        world.fail(move |called, _| {
+            let world = shared.upgrade().unwrap();
+            if world.chain.borrow().len() == 4 && world.scan.borrow().is_some() {
+                let deposit = pay(&coin_of(&world), &VAULT);
+                world.mine(&OTHER, vec![deposit]);
+            }
+            (called == "getblock").then(|| Ok(json!(hex::encode(edit(&world)))))
+        });
+        let (result, _) = operate(&world);
+        assert!(result.unwrap_err().to_string().contains(reason));
+        assert_eq!(world.count("start"), 1);
+    }
+    // A block that follows another parent, while the inventory's own block is still active.
+    let world = World::new(4);
+    let shared = Rc::downgrade(&world);
+    world.fail(move |called, params| {
+        let world = shared.upgrade().unwrap();
+        if world.chain.borrow().len() == 4 && world.scan.borrow().is_some() {
+            world.mine(&OTHER, vec![]);
+            world.mine(&OTHER, vec![]);
+        }
+        let skips = called == "getblockhash" && params[0] == 4;
+        skips.then(|| Ok(json!(world.chain.borrow()[5].hash)))
+    });
+    let error = operate(&world).0.unwrap_err().to_string();
+    assert!(
+        error.contains("does not follow the active inventory"),
+        "{error}"
+    );
+}
+
+#[test]
+fn new_blocks_never_use_up_the_operators_brackets() {
+    // The second best-block read of each bracket sees a new block. Reads: walk, bracket, bracket.
+    let world = World::new(4);
+    before(&world, "getbestblockhash", &[3, 7, 11, 15], |world| {
+        world.mine(&VAULT, vec![]);
+    });
+    let (result, said) = operate(&world);
+    assert_whole(&world, &result.unwrap());
+    assert_eq!(
+        (world.count("start"), said.matches("are discarded").count()),
+        (1, 4)
+    );
+
+    // Movement that is reported three times at one tip refuses.
+    let world = World::new(4);
+    let mut reads = 0;
+    world.fail(move |called, _| {
+        reads += u32::from(called == "getbestblockhash");
+        (called == "getbestblockhash" && reads % 3 == 0).then(|| Ok(json!("ff")))
+    });
+    let (result, said) = operate(&world);
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("three times at one tip"));
+    assert_eq!(
+        (world.count("start"), said.matches("are discarded").count()),
+        (1, 3)
+    );
+}
+
+#[test]
+fn the_operator_scans_again_only_when_its_block_is_gone() {
+    // The scan's own block, a walked block at the same height, and a shorter chain.
+    let cases: [(&'static [usize], usize, usize); 3] = [(&[1], 1, 2), (&[3], 1, 1), (&[3], 2, 0)];
+    for (at, depth, with) in cases {
+        let world = World::new(4);
+        let shared = Rc::downgrade(&world);
+        let (mut mined, mut reads) = (false, 0);
+        world.fail(move |called, _| {
+            let world = shared.upgrade().unwrap();
+            if !mined && at == [3] && world.scan.borrow().is_some() {
+                mined = true;
+                world.mine(&VAULT, vec![]);
+            }
+            reads += usize::from(called == "getbestblockhash");
+            if called == "getbestblockhash" && at.contains(&reads) {
+                world.reorg(depth, with);
+            }
+            None
+        });
+        let (result, said) = operate(&world);
+        assert_whole(&world, &result.unwrap());
+        assert_eq!(
+            (world.count("start"), said.matches("scanning again").count()),
+            (2, 1),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn a_lost_or_capped_operator_scan_supplies_nothing() {
+    let world = World::new(4);
+    world
+        .plans
+        .borrow_mut()
+        .push_back(plan(3_000, 100, End::Drop(500)));
+    let (result, said) = operate(&world);
+    assert_whole(&world, &result.unwrap());
+    assert!(
+        said.contains("waiting for a scan: 9") && world.count("start") == 2,
+        "{said}"
+    );
+    assert_eq!(world.count("scantxoutset [\"abort"), 0);
+}

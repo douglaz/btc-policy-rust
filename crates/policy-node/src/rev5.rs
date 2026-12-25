@@ -10,6 +10,7 @@ use std::net::Shutdown;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 type Failure = (u8, String);
@@ -79,14 +80,16 @@ fn fail(code: u8, error: impl std::fmt::Display) -> Failure {
     (code, error.to_string())
 }
 
-fn configure_stream(stream: &UnixStream) -> io::Result<()> {
-    let timeout = Some(std::time::Duration::from_secs(10));
+const CEREMONY: Duration = Duration::from_secs(10);
+
+fn configure_stream(stream: &UnixStream, patience: Duration) -> io::Result<()> {
+    let timeout = Some(patience);
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)
 }
 
-fn receive(stream: &UnixStream) -> io::Result<Zeroizing<Vec<u8>>> {
-    configure_stream(stream)?;
+fn receive(stream: &UnixStream, patience: Duration) -> io::Result<Zeroizing<Vec<u8>>> {
+    configure_stream(stream, patience)?;
     let mut body = Zeroizing::new(Vec::new());
     stream.take((MAX_BODY + 1) as u64).read_to_end(&mut body)?;
     if body.len() > MAX_BODY {
@@ -99,6 +102,12 @@ fn receive(stream: &UnixStream) -> io::Result<Zeroizing<Vec<u8>>> {
 }
 
 fn client(folder: &Path, path: &Path, start: bool, pilot: bool) -> Result<String> {
+    // A start includes one backend call, which may take its whole deadline.
+    let patience = if start {
+        CEREMONY + policy_btc::QUICK_CALL
+    } else {
+        CEREMONY
+    };
     let mut request = vec![if start { b's' } else { b'e' }, u8::from(pilot)];
     if start {
         let absolute = std::path::absolute(path).map_err(|err| fail(141, err))?;
@@ -117,12 +126,12 @@ fn client(folder: &Path, path: &Path, start: bool, pilot: bool) -> Result<String
     }
     let mut socket =
         UnixStream::connect(folder.join("ceremony.sock")).map_err(|err| fail(141, err))?;
-    configure_stream(&socket).map_err(|err| fail(141, err))?;
+    configure_stream(&socket, CEREMONY).map_err(|err| fail(141, err))?;
     socket
         .write_all(&request)
         .and_then(|()| socket.shutdown(Shutdown::Write))
         .map_err(|err| fail(141, err))?;
-    let bytes = receive(&socket).map_err(|err| fail(141, err))?;
+    let bytes = receive(&socket, patience).map_err(|err| fail(141, err))?;
     let reply = std::str::from_utf8(&bytes).map_err(|err| fail(141, err))?;
     let (status, body) = reply
         .split_once('\n')
@@ -253,7 +262,7 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     io::stdout().flush().map_err(|err| fail(128, err))?;
     for stream in listener.incoming() {
         let mut stream = stream.map_err(|err| fail(141, err))?;
-        let request = receive(&stream);
+        let request = receive(&stream, CEREMONY);
         let response = match request.as_ref().map(|bytes| bytes.as_slice()) {
             Ok([b'e', pilot @ (0 | 1), text @ ..]) => held.endorse(text, *pilot == 1),
             Ok([b's', pilot @ (0 | 1), text @ ..]) => {

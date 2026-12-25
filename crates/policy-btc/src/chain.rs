@@ -1,0 +1,398 @@
+//! What a guardian reads from its own chain: the vault-coin cache (`WTC-5`, `WTC-6`), its sync
+//! report (`API-19`) and the watchtower cursor (`WTC-12` to `WTC-14`).
+
+use crate::rev5::sats;
+use crate::scan::{text, Backend, Limits, Pending, Scan};
+use crate::BtcError;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+/// A full public block with its previous outputs is far larger than any other quick reply.
+const BLOCK_LIMIT: usize = 32 * 1024 * 1024;
+const WALK: u64 = 32;
+const PASS: u64 = 144;
+const ANCHORS: usize = 101;
+
+type Result<T> = std::result::Result<T, BtcError>;
+
+pub(crate) fn bad(message: &str) -> BtcError {
+    BtcError::Protocol(message.into())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Anchor {
+    pub height: u64,
+    pub hash: String,
+}
+
+impl Anchor {
+    /// Whether this block is on the active chain. An error proves nothing either way.
+    pub fn active(&self, backend: &impl Backend) -> Result<bool> {
+        Ok(backend.active_hash(self.height)?.as_ref() == Some(&self.hash))
+    }
+}
+
+fn tip(backend: &impl Backend) -> Result<Anchor> {
+    let info = backend.quick("getblockchaininfo", json!([]))?;
+    Ok(Anchor {
+        height: info["blocks"]
+            .as_u64()
+            .ok_or_else(|| bad("tip height missing"))?,
+        hash: text(&info["bestblockhash"])?,
+    })
+}
+
+/// The vault's confirmed coins at one block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cache {
+    pub anchor: Anchor,
+    pub coins: BTreeMap<String, u64>,
+}
+
+/// The coins of a complete scan with the height each was confirmed at, at the scan's own block.
+pub(crate) fn scan_rows(value: &Value) -> Result<(Anchor, Vec<(String, u64, u64)>)> {
+    let anchor = Anchor {
+        height: value["height"]
+            .as_u64()
+            .ok_or_else(|| bad("scan height missing"))?,
+        hash: text(&value["bestblock"])?,
+    };
+    let rows = value["unspents"]
+        .as_array()
+        .ok_or_else(|| bad("scan coins missing"))?;
+    let rows = rows.iter().map(|coin| {
+        Some((
+            outpoint(coin)?,
+            coin["height"].as_u64()?,
+            sats(&coin["amount"])?,
+        ))
+    });
+    let rows = rows
+        .collect::<Option<_>>()
+        .ok_or_else(|| bad("invalid scan coin"))?;
+    Ok((anchor, rows))
+}
+
+fn outpoint(value: &Value) -> Option<String> {
+    let (txid, vout) = (value["txid"].as_str()?, value["vout"].as_u64()?);
+    Some(format!("{txid}:{vout}"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultSpend {
+    pub txid: String,
+    pub outpoint: String,
+    pub recovery: bool,
+}
+
+fn list(value: &Value) -> Result<&Vec<Value>> {
+    let rows = value.as_array();
+    rows.ok_or_else(|| bad("block transaction field missing"))
+}
+
+struct VaultBlock {
+    anchor: Anchor,
+    spends: Vec<VaultSpend>,
+    deposits: Vec<(String, u64)>,
+}
+
+/// Read the active block at `height`, which must follow `parent`. Genesis has no parent.
+fn vault_block(
+    backend: &impl Backend,
+    height: u64,
+    parent: Option<&str>,
+    script: &str,
+) -> Result<VaultBlock> {
+    let hash = backend
+        .active_hash(height)?
+        .ok_or_else(|| bad("no block at the watched height"))?;
+    let value = backend.call("getblock", json!([hash, 3]), BLOCK_LIMIT)?;
+    if value["previousblockhash"].as_str() != parent
+        || value["confirmations"].as_i64().unwrap_or(0) < 1
+    {
+        return Err(bad("watched block does not follow on the active chain"));
+    }
+    let (mut spends, mut deposits) = (Vec::new(), Vec::new());
+    for tx in list(&value["tx"])? {
+        let txid = text(&tx["txid"])?;
+        for input in list(&tx["vin"])? {
+            if input.get("coinbase").is_some() {
+                continue;
+            }
+            // An input without its previous output could hide a spend of the vault (`WTC-12`).
+            let paid = input.pointer("/prevout/scriptPubKey/hex");
+            let paid = paid.and_then(Value::as_str);
+            if paid.ok_or_else(|| bad("block input lacks its previous output"))? != script {
+                continue;
+            }
+            let witness = list(&input["txinwitness"])?;
+            spends.push(VaultSpend {
+                txid: txid.clone(),
+                outpoint: outpoint(input).ok_or_else(|| bad("invalid vault spend"))?,
+                recovery: witness.iter().rev().nth(1).and_then(Value::as_str) == Some(""),
+            });
+        }
+        for output in list(&tx["vout"])? {
+            if output.pointer("/scriptPubKey/hex").and_then(Value::as_str) == Some(script) {
+                let row = output["n"].as_u64().zip(sats(&output["value"]));
+                let (index, amount) = row.ok_or_else(|| bad("invalid vault output"))?;
+                deposits.push((format!("{txid}:{index}"), amount));
+            }
+        }
+    }
+    Ok(VaultBlock {
+        anchor: Anchor { height, hash },
+        spends,
+        deposits,
+    })
+}
+
+/// Read every block from `first` through `last` and prove that they are one active chain.
+fn vault_blocks(
+    backend: &impl Backend,
+    first: u64,
+    last: u64,
+    mut parent: Option<String>,
+    script: &str,
+) -> Result<Vec<VaultBlock>> {
+    let mut blocks: Vec<VaultBlock> = Vec::new();
+    for height in first..=last {
+        let block = vault_block(backend, height, parent.as_deref(), script)?;
+        parent = Some(block.anchor.hash.clone());
+        blocks.push(block);
+    }
+    match blocks.last() {
+        Some(end) if !end.anchor.active(backend)? => Err(bad("the active chain changed")),
+        _ => Ok(blocks),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    Ready,
+    Stalled,
+    Scanning,
+    CatchingUp,
+    #[default]
+    NeverSynced,
+}
+
+impl SyncState {
+    const ALL: [Self; 5] = [
+        Self::Ready,
+        Self::Stalled,
+        Self::Scanning,
+        Self::CatchingUp,
+        Self::NeverSynced,
+    ];
+}
+
+/// The report behind `vault_chain_sync`. It holds only what the cache refresher observed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChainSync {
+    pub state: SyncState,
+    pub percent: Option<u8>,
+}
+
+impl ChainSync {
+    /// One word, so that a reader needs no lock.
+    pub fn pack(self) -> u32 {
+        self.state as u32 | u32::from(self.percent.map_or(0, |percent| percent + 1)) << 8
+    }
+
+    pub fn unpack(word: u32) -> Self {
+        Self {
+            state: SyncState::ALL[(word & 0xff) as usize],
+            percent: ((word >> 8) as u8).checked_sub(1),
+        }
+    }
+}
+
+/// The owner of the vault-coin cache. It alone runs the full scan.
+pub struct Refresher<C> {
+    script: String,
+    scan: Scan<C>,
+    /// A complete scan whose block has not been checked yet.
+    scanned: Option<Cache>,
+    cache: Option<Arc<Cache>>,
+    /// The cache matches the tip of the last successful tip read.
+    current: bool,
+}
+
+/// Where the refresher puts what it learns.
+pub type Publish<'a> = &'a mut dyn FnMut(ChainSync, Option<&Arc<Cache>>);
+
+impl<C: Pending> Refresher<C> {
+    pub fn new(script: &[u8], limits: Limits) -> Self {
+        Self {
+            script: hex::encode(script),
+            scan: Scan::new(script, limits),
+            scanned: None,
+            cache: None,
+            current: false,
+        }
+    }
+
+    pub fn sync(&self) -> ChainSync {
+        let state = if self.current {
+            SyncState::Ready
+        } else if self.scan.stalled() {
+            SyncState::Stalled
+        } else if self.scan.wanted() {
+            SyncState::Scanning
+        } else if self.cache.is_some() {
+            SyncState::CatchingUp
+        } else {
+            SyncState::NeverSynced
+        };
+        let shown = matches!(state, SyncState::Stalled | SyncState::Scanning);
+        ChainSync {
+            state,
+            percent: self.scan.percent().filter(|_| shown),
+        }
+    }
+
+    /// One refresh: collect a finished scan, look at the tip and walk at most 32 blocks towards
+    /// it. Returns the vault spends of the walked blocks, and whether to go on at once.
+    pub fn pass(
+        &mut self,
+        backend: &impl Backend<Call = C>,
+        publish: Publish<'_>,
+        say: &mut dyn FnMut(String),
+    ) -> (Vec<VaultSpend>, bool) {
+        if let Some(Ok(value)) = self.scan.poll(backend, say) {
+            match scan_rows(&value) {
+                Ok((anchor, rows)) => {
+                    let coins = rows.into_iter().map(|(coin, _, amount)| (coin, amount));
+                    self.scanned = Some(Cache {
+                        anchor,
+                        coins: coins.collect(),
+                    });
+                }
+                Err(error) => say(format!("WARNING: unusable full scan: {error}")),
+            }
+        }
+        if let Err(error) = self.collect(backend) {
+            say(format!(
+                "the scan's block could not be checked yet: {error}"
+            ));
+        }
+        let tip = tip(backend);
+        let at = self.cache.as_ref().map(|cache| &cache.anchor);
+        self.current = tip.as_ref().is_ok_and(|tip| at == Some(tip));
+        publish(self.sync(), self.cache.as_ref());
+        let Ok(tip) = tip else {
+            return (vec![], false);
+        };
+        if self.current {
+            self.scan.forgo_retry();
+            return (vec![], false);
+        }
+        let walked = self.walk(backend, &tip);
+        // Without a cache to walk from, or after a walk that was discarded whole, only a scan
+        // helps for certain. The next refresh tries the walk again while it runs.
+        if walked.is_err() && self.scanned.is_none() {
+            self.scan.want(backend);
+        }
+        publish(self.sync(), self.cache.as_ref());
+        let behind = walked.is_ok() && !self.current;
+        (walked.unwrap_or_default(), behind)
+    }
+
+    /// Install a finished scan at its own block. Only proof that the block is not active discards
+    /// it, and a cache that walked further on the same chain stays.
+    fn collect(&mut self, backend: &impl Backend) -> Result<()> {
+        let Some(scanned) = &self.scanned else {
+            return Ok(());
+        };
+        let wins = scanned.anchor.active(backend)?
+            && match self.cache.as_deref().map(|cache| &cache.anchor) {
+                Some(held) if held.height > scanned.anchor.height => !held.active(backend)?,
+                _ => true,
+            };
+        let scanned = self.scanned.take().filter(|_| wins);
+        self.cache = scanned.map(Arc::new).or(self.cache.take());
+        Ok(())
+    }
+
+    fn walk(&mut self, backend: &impl Backend, tip: &Anchor) -> Result<Vec<VaultSpend>> {
+        let cache = self.cache.as_deref().ok_or_else(|| bad("no cache"))?;
+        let from = cache.anchor.height;
+        if tip.height <= from {
+            return Err(bad("the cached block left the active chain"));
+        }
+        let parent = Some(cache.anchor.hash.clone());
+        let last = tip.height.min(from + WALK);
+        let blocks = vault_blocks(backend, from + 1, last, parent, &self.script)?;
+        let (mut next, mut spends) = (cache.clone(), Vec::new());
+        for block in blocks {
+            // A block can create a coin and spend it again, so its deposits come first.
+            next.coins.extend(block.deposits);
+            for spend in &block.spends {
+                next.coins.remove(&spend.outpoint);
+            }
+            spends.extend(block.spends);
+            next.anchor = block.anchor;
+        }
+        self.current = next.anchor == *tip;
+        self.cache = Some(Arc::new(next));
+        Ok(spends)
+    }
+}
+
+/// The watchtower's cursor: the blocks at the top of its scanned range, in memory only.
+pub struct Watchtower {
+    script: String,
+    anchors: VecDeque<Anchor>,
+}
+
+impl Watchtower {
+    pub fn new(script: &[u8]) -> Self {
+        Self {
+            script: hex::encode(script),
+            anchors: VecDeque::new(),
+        }
+    }
+
+    /// Scan at most 144 blocks above the cursor and commit them. Returns their vault spends, and
+    /// whether the cursor is still below the tip. A pass that fails leaves its range to the next.
+    pub fn pass(
+        &mut self,
+        backend: &impl Backend,
+        say: &mut dyn FnMut(String),
+    ) -> Result<(Vec<VaultSpend>, bool)> {
+        let tip = tip(backend)?;
+        while let Some(newest) = self.anchors.back() {
+            if newest.active(backend)? {
+                break;
+            }
+            say(format!(
+                "WARNING: block {} at height {} left the active chain: the watchtower goes back",
+                newest.hash, newest.height
+            ));
+            self.anchors.pop_back();
+        }
+        let newest = self.anchors.back();
+        let first = newest.map_or(0, |anchor| anchor.height + 1);
+        if tip.height < first {
+            return Ok((vec![], false));
+        }
+        let last = tip.height.min(first + PASS - 1);
+        let parent = newest.map(|anchor| anchor.hash.clone());
+        let blocks = vault_blocks(backend, first, last, parent, &self.script)?;
+        if !tip.active(backend)? {
+            return Err(bad("the captured tip was replaced"));
+        }
+        let mut spends = Vec::new();
+        for block in blocks {
+            self.anchors.push_back(block.anchor);
+            spends.extend(block.spends);
+        }
+        self.anchors
+            .drain(..self.anchors.len().saturating_sub(ANCHORS));
+        Ok((spends, last < tip.height))
+    }
+}
