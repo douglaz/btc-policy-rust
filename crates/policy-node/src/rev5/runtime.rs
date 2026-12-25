@@ -371,6 +371,8 @@ struct Candidate {
     release_after: u64,
     partials: Vec<BTreeMap<u16, Vec<u8>>>,
     released: bool,
+    /// The policy core knows that the network showed this transaction. That ends a Hot spend or a
+    /// Refresh. An Escape stays due while its window is open (`DUR-31`).
     settled: bool,
     /// No further export before this time, once the escape operator has the parent.
     export_after: u64,
@@ -1536,6 +1538,9 @@ impl Runtime {
     }
 
     fn settle(&self, state: &mut State, id: &str) -> Result<()> {
+        if state.candidates.get(id).is_some_and(|known| known.settled) {
+            return Ok(());
+        }
         let mut cmd = self.command("settle");
         cmd.id = id.into();
         state.apply(&cmd, true)?;
@@ -1585,11 +1590,19 @@ impl Runtime {
             state
                 .candidates
                 .retain(|_, candidate| candidate.expires.saturating_add(3600) >= now);
+            // Whether the core still lets a settled Escape go out. No amount is weighed here.
+            let due = |id: &str| {
+                let mut command = self.command("release");
+                command.id = id.into();
+                command.present = true;
+                let answer = state.engine.step(&command, false);
+                answer.is_ok_and(|answer| answer.code == "release")
+            };
             let work = state
                 .candidates
                 .iter()
-                .filter(|(_, candidate)| {
-                    !candidate.settled
+                .filter(|(id, candidate)| {
+                    (!candidate.settled || (candidate.is_escape && due(id)))
                         && candidate.is_escape == decision.locked_down
                         && candidate.release_after <= now
                         && (candidate.is_escape || now <= candidate.expires)

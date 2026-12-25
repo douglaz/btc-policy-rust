@@ -133,6 +133,14 @@ RUST_CONTROLS = [
         "return Err(err.to_string());",
         "rev5::runtime::drills::a_failing_listener_ends_no_guardian",
     ),
+    (
+        "lost-escape-abandoned",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "(!candidate.settled || (candidate.is_escape && due(id)))",
+        "!candidate.settled",
+        "rev5::runtime::drills::an_escape_that_the_network_loses_is_sent_again_inside_its_window",
+    ),
 ]
 
 
@@ -283,6 +291,14 @@ def main() -> int:
             "PolicyCore/Revision5.lean",
             "  else gate.stages || gate == .horizon",
             "  else true",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
+            "settlement-ends-an-escape",
+            "PolicyCore/Revision5.lean",
+            "    if escape then s.locked",
+            "    if escape then !c.settled && s.locked",
             ["lake", "build", "PolicyProofs.Revision5Proofs"],
             "Revision5Proofs",
         ),

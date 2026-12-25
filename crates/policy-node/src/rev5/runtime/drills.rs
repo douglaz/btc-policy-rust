@@ -561,6 +561,49 @@ fn a_failing_listener_ends_no_guardian() {
     });
 }
 
+/// `SPN-39` and `DUR-31`: an Escape is never done inside its window. Each pass reads the network
+/// again, so an eviction or a reorganization is answered with another broadcast.
+#[test]
+fn an_escape_that_the_network_loses_is_sent_again_inside_its_window() {
+    const WINDOW: u64 = 20;
+    let script = Arc::new(Script::default());
+    let federation = script.federation(WINDOW);
+    *script.next.lock().unwrap() = federation.psbt(COIN, &federation.escape, ESCAPE_FEE).1;
+    federation.submit(COIN, DURESS_PIN);
+    let closed = wall() + DURESS + WINDOW + 1;
+    script.until_sent_after(0);
+    federation.until_settled();
+    script.until_sent_after(script.evict());
+
+    script.mined.store(true, Ordering::SeqCst);
+    script.tip.store(6, Ordering::SeqCst);
+    let coins_at = |hash: String| {
+        until(8, "coins at the new tip", || {
+            let mut members = federation.members.iter();
+            members
+                .all(|(runtime, _)| runtime.vault_at(&hash).is_some())
+                .then_some(())
+        });
+    };
+    coins_at(script.hash(6));
+    let sent = script.evict();
+    thread::sleep(3 * RETRY);
+    assert_eq!(script.count("sendrawtransaction"), sent, "it is confirmed");
+    script.fork.store(1, Ordering::SeqCst);
+    script.mined.store(false, Ordering::SeqCst);
+    script.until_sent_after(sent);
+    assert!(wall() < closed, "too slow to tell");
+
+    until(WINDOW + 5, "the end of the window", || {
+        (wall() > closed).then_some(())
+    });
+    let sent = script.evict();
+    thread::sleep(5 * RETRY);
+    assert_eq!(script.count("sendrawtransaction"), sent, "it is closed");
+    let events = http(federation.ports[0], "GET", "/events?since=0", b"", 1).unwrap();
+    assert_eq!(events["alerts"], json!([]));
+}
+
 #[test]
 fn a_hot_spend_that_the_network_loses_is_not_sent_again() {
     let script = Arc::new(Script::default());

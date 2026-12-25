@@ -105,6 +105,27 @@ requirements:
     controls:
       - no-deadline-driver
       - failed-accept-ends-the-guardian
+  - id: SPN-39
+    status: partial
+    limits: conflicting candidates get no terminal mark
+    implementation: crates/policy-node/src/rev5/runtime.rs
+    theorems:
+      - PolicyProofs.revision5_settled_blocks_hot
+    tests:
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - lost-escape-abandoned
+  - id: DUR-31
+    status: partial
+    limits: after a reorganization the next broadcast waits for a new full scan
+    implementation: lean/PolicyCore/Revision5.lean
+    theorems:
+      - PolicyProofs.revision5_only_the_window_ends_an_escape
+    tests:
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - settlement-ends-an-escape
+      - lost-escape-abandoned
   - id: STO-14
     status: verified
     implementation: crates/policy-node/src/rev5/runtime/duties.rs

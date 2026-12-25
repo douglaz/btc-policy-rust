@@ -42,7 +42,7 @@ The clause numbers refer to specification commit
 
 ## Chain reading
 
-No theorem covers these rules. Scripted tests run hours of scanning on a controlled
+No theorem covers these rules, except where one is named. Scripted tests run hours of scanning on a controlled
 clock. `drills` runs whole guardians on a backend that holds and drops calls. Its
 live test needs `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core.
 
@@ -54,5 +54,6 @@ live test needs `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core.
 | `WTC-12`, `WTC-13`, `WTC-14` watchtower | `policy-btc::chain::Watchtower` | `scripted`; controls `missing-prevout-skipped`, `verbose-block-read-whole` | |
 | `STO-13`, `STO-14` background loops | `policy-node::rev5::runtime::duties` | `drills`; control `no-deadline-driver` | The cache refresher runs every second |
 | `STO-13`, `ADR-0032` decision 5: a shortage does not end a guardian | `policy-node::rev5`, `rev5::transport::Trouble` | `drills`; `guardian_start.rs` on a real process; control `failed-accept-ends-the-guardian` | A thread that cannot start within a minute of the start is fatal |
+| `SPN-39`, `DUR-31` repeated Escape broadcast | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_only_the_window_ends_an_escape`, `revision5_settled_blocks_hot`; `drills`; controls `settlement-ends-an-escape`, `lost-escape-abandoned` | After a reorganization the broadcast waits for a new full scan. No terminal mark on conflicting candidates |
 | `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | |
 | `OPR-50`, `OPR-82` Operator scan | `policy-btc::inventory`, `policy-operator::watch` | `scripted`; `policy-operator/tests/watch.rs`; control `operator-skips-the-merkle-root` | `watch` only, without evidence for single coins |

@@ -431,10 +431,12 @@ def State.admit (s : State) (input : Command) : State × Reply :=
 def State.deadline (s : State) (c : Candidate) (escape : Bool) : Nat :=
   if escape then s.cutoff.getD 0 + s.config.slack else c.close s.config
 
+/-- A settled pair releases no Hot spend and no Refresh again. Its Escape stays due until the window
+closes, so an eviction or a reorganization is answered with another send (`SPN-39`, `DUR-31`). -/
 def State.eligible (s : State) (c : Candidate) (escape : Bool) (elapsed : Nat) : Bool :=
-  c.admitted && c.opened && !c.settled && !s.poisoned && s.wall ≤ s.deadline c escape &&
+  c.admitted && c.opened && !s.poisoned && s.wall ≤ s.deadline c escape &&
     if escape then s.locked && c.duress && s.cutoff.isSome
-    else !s.locked && s.cutoff.isNone && c.fireAt ≤ s.wall &&
+    else !c.settled && !s.locked && s.cutoff.isNone && c.fireAt ≤ s.wall &&
       (if c.refresh then !s.refreshBlocked else c.holdAt ≤ elapsed)
 
 def Candidate.inputs (c : Candidate) (escape : Bool) : List String :=

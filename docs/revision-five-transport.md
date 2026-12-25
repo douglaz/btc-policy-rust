@@ -131,6 +131,20 @@ only: an Escape also needs its quorum, its coverage and its time window. Guardia
 of an older build do not serve `vault_chain_sync`. That is no error, but their
 state is then unknown.
 
+## Escape broadcast
+
+A broadcast does not end an Escape. While its window is open, that is until
+`combine_slack_secs` after Lockdown, the guardian looks for the transaction in the
+mempool and in the chain, and sends it again when it is in neither. Every check of
+the first broadcast applies again. After the window nothing is sent.
+
+After a reorganization of its last block a guardian needs a new full scan before
+it can send again. On a public chain that scan is likely to outlast the window.
+Bitcoin Core usually returns the transactions of a removed block to its mempool,
+and then no second broadcast is needed.
+
+A Hot spend or a refresh that has been broadcast is not sent again.
+
 ## Escape operator
 
 A guardian can hand an Escape that pays less than the current relay fee to an

@@ -71,6 +71,8 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_open_intent_covers_refresh
   , ``PolicyProofs.revision5_armed_blocks_hot
   , ``PolicyProofs.revision5_escape_requires_lockdown
+  , ``PolicyProofs.revision5_settled_blocks_hot
+  , ``PolicyProofs.revision5_only_the_window_ends_an_escape
   , ``PolicyProofs.revision5_conflicting_authority_rejected
   , ``PolicyProofs.revision5_spend_relay_gates
   , ``PolicyProofs.revision5_staged_gates_relay

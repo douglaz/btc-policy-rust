@@ -33,6 +33,18 @@ theorem revision5_escape_requires_lockdown (s : State) (c : Candidate) (elapsed 
     s.eligible c true elapsed = false := by
   simp [State.eligible, openState]
 
+theorem revision5_settled_blocks_hot (s : State) (c : Candidate) (elapsed : Nat)
+    (settled : c.settled = true) : s.eligible c false elapsed = false := by
+  simp [State.eligible, settled]
+
+/-- Settlement never ends an Escape. Its window does. -/
+theorem revision5_only_the_window_ends_an_escape (s : State) (c : Candidate) (elapsed : Nat) :
+    s.eligible { c with settled := true } true elapsed = s.eligible c true elapsed ∧
+      (s.eligible c true elapsed = true → s.wall ≤ s.cutoff.getD 0 + s.config.slack) := by
+  refine ⟨rfl, fun due => ?_⟩
+  simp only [State.eligible, State.deadline, Bool.and_eq_true, decide_eq_true_eq] at due
+  exact due.1.2
+
 theorem revision5_conflicting_authority_rejected (s : State) (c : Candidate)
     (branch : Bool) (point prior id : String) (different : prior ≠ id)
     (spends : point ∈ c.inputs branch) (released : (point, branch, prior) ∈ s.released) :
