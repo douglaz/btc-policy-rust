@@ -153,7 +153,7 @@ fn vault_block(
     })
 }
 
-/// Read every block from `first` through `last` and prove that they are one active chain.
+/// Read every block from `first` through `last` and prove that they form a contiguous chain.
 fn vault_blocks(
     backend: &impl Backend,
     first: u64,
@@ -167,9 +167,13 @@ fn vault_blocks(
         parent = Some(block.anchor.hash.clone());
         blocks.push(block);
     }
+    Ok(blocks)
+}
+
+fn prove_active_end(backend: &impl Backend, blocks: &[VaultBlock]) -> Result<()> {
     match blocks.last() {
         Some(end) if !end.anchor.active(backend)? => Err(bad("the active chain changed")),
-        _ => Ok(blocks),
+        _ => Ok(()),
     }
 }
 
@@ -331,6 +335,7 @@ impl<C: Pending> Refresher<C> {
         let parent = Some(cache.anchor.hash.clone());
         let last = tip.height.min(from + WALK);
         let blocks = vault_blocks(backend, from + 1, last, parent, &self.script)?;
+        prove_active_end(backend, &blocks)?;
         let (mut next, mut spends) = (cache.clone(), Vec::new());
         for block in blocks {
             // A block can create a coin and spend it again, so its deposits come first.
@@ -387,8 +392,18 @@ impl Watchtower {
         let last = tip.height.min(first + PASS - 1);
         let parent = newest.map(|anchor| anchor.hash.clone());
         let blocks = vault_blocks(backend, first, last, parent, &self.script)?;
+        if last == tip.height {
+            prove_active_end(backend, &blocks)?;
+        }
         if !tip.active(backend)? {
             return Err(bad("the captured tip was replaced"));
+        }
+        if last == tip.height {
+            if blocks.last().map(|block| &block.anchor) != Some(&tip) {
+                return Err(bad("the scanned range did not end at the captured tip"));
+            }
+        } else {
+            prove_active_end(backend, &blocks)?;
         }
         let mut spends = Vec::new();
         for block in blocks {

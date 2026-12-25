@@ -846,6 +846,69 @@ fn the_watchtower_goes_back_to_the_fork() {
     assert!(found[0].1[0].recovery && found[0].1[0].outpoint == recovery);
 }
 
+/// CNF-89: the captured tip is A, the pass reads B, and A returns before the tip comparison.
+fn returning_fork(blocks: usize) {
+    let world = World::new(2);
+    let coin = world.mine(&VAULT, vec![]);
+    let common = world.chain.borrow().clone();
+    for _ in common.len()..blocks {
+        world.mine(&OTHER, vec![]);
+    }
+    let a = world.chain.borrow().clone();
+    *world.chain.borrow_mut() = common;
+    world.mine(&OTHER, vec![pay(&coin, &OTHER)]);
+    while world.chain.borrow().len() < blocks {
+        world.mine(&OTHER, vec![]);
+    }
+    let b = world.chain.replace(a);
+    let mut b = Some(b);
+    let mut original = None;
+    let (shared, mut tip_reads, mut scanned_tip) = (Rc::downgrade(&world), 0, false);
+    world.fail(move |method, params| {
+        let world = shared.upgrade().unwrap();
+        if method == "getblockhash" {
+            if let Some(b) = b.take() {
+                original = Some(world.chain.replace(b));
+            } else if params[0] == blocks - 1 {
+                tip_reads += 1;
+                if blocks > 144 || (scanned_tip && tip_reads == 3) {
+                    if let Some(a) = original.take() {
+                        world.chain.replace(a);
+                    }
+                }
+            }
+        }
+        if method == "getblock" && params[0] == world.tip() {
+            scanned_tip = true;
+        }
+        None
+    });
+    let mut tower = Watchtower::new(&VAULT);
+    let mut say = |_| ();
+    assert!(
+        tower.pass(&world, &mut say).is_err(),
+        "the fork would publish a spend"
+    );
+    let count = world.count("getblock [");
+    let (spends, _) = tower.pass(&world, &mut say).unwrap();
+    assert!(spends.is_empty());
+    assert_eq!(
+        world.count("getblock [") - count,
+        blocks.min(144),
+        "the cursor had advanced"
+    );
+}
+
+#[test]
+fn a_returning_fork_is_discarded_at_the_captured_tip() {
+    returning_fork(8);
+}
+
+#[test]
+fn a_returning_fork_is_discarded_below_the_captured_tip() {
+    returning_fork(150);
+}
+
 /// The first output of the newest coinbase, which pays no vault.
 fn coin_of(world: &World) -> String {
     let chain = world.chain.borrow();
