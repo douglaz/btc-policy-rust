@@ -1,4 +1,5 @@
 schema_revision: 5
+spec_commit: 19121818fc75e62ecd8ecb52693b9bbbbf15588b
 target: btc-policy-node-rs
 requirements:
   - id: DUR-1
@@ -49,3 +50,71 @@ requirements:
     implementation: crates/policy-crypto/src/lib.rs
     tests:
       - crates/policy-node/tests/integration.rs
+  - id: WTC-4
+    status: partial
+    limits: the full UTXO-set scan is the only long operation of this guardian
+    implementation: crates/policy-btc/src/scan.rs
+    tests:
+      - crates/policy-btc/src/lib.rs
+      - crates/policy-btc/src/scripted.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - scan-with-a-deadline
+      - stalled-scan-abandoned
+      - broadcast-under-the-state-lock
+  - id: WTC-6
+    status: partial
+    limits: no descriptor wallet, so the cache comes from delta walks and full scans only
+    implementation: crates/policy-btc/src/chain.rs
+    tests:
+      - crates/policy-btc/src/scripted.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - scan-published-off-the-chain
+  - id: WTC-7
+    status: not_implemented
+  - id: WTC-8
+    status: not_implemented
+  - id: WTC-9
+    status: not_implemented
+  - id: WTC-12
+    status: verified
+    implementation: crates/policy-btc/src/chain.rs
+    tests:
+      - crates/policy-btc/src/scripted.rs
+    controls:
+      - missing-prevout-skipped
+  - id: WTC-13
+    status: verified
+    implementation: crates/policy-btc/src/chain.rs
+    tests:
+      - crates/policy-btc/src/scripted.rs
+  - id: WTC-14
+    status: verified
+    implementation: crates/policy-btc/src/chain.rs
+    tests:
+      - crates/policy-btc/src/scripted.rs
+  - id: STO-13
+    status: partial
+    limits: the deadline driver has its own thread and heartbeat; the cache refresher runs every second, not every ten
+    implementation: crates/policy-node/src/rev5/runtime/duties.rs
+    tests:
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - no-deadline-driver
+  - id: STO-14
+    status: verified
+    implementation: crates/policy-node/src/rev5/runtime/duties.rs
+    tests:
+      - crates/policy-node/src/rev5/runtime/drills.rs
+  - id: API-19
+    status: verified
+    limits: vault_wallet_serving is always false
+    implementation: crates/policy-fed/src/rev5/health.rs
+    tests:
+      - crates/policy-fed/src/rev5/health.rs
+      - crates/policy-btc/src/scripted.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+      - tests/regtest/mixed_federation.py
+    controls:
+      - stale-cache-called-ready

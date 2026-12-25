@@ -40,6 +40,39 @@ TIMING = {
 }
 
 
+base_check = node.check_health
+SYNC_STATES = {"ready", "stalled", "scanning", "catching_up", "never_synced"}
+
+
+def check_health(health, locked, wallet=None):
+    """The reference kit's check, with `vault_chain_sync` optional: not every build serves it."""
+    health = dict(health)
+    sync = health.pop("vault_chain_sync", None)
+    base_check(health, locked, wallet=wallet)
+    if sync is not None:
+        assert set(sync) == {"state", "percent", "automatic_escape_chain_ready"}, sync
+        assert sync["state"] in SYNC_STATES, sync
+        assert sync["percent"] is None or type(sync["percent"]) is int and 0 <= sync["percent"] <= 100, sync
+        assert sync["automatic_escape_chain_ready"] is (sync["state"] == "ready"), sync
+
+
+node.check_health = check_health
+
+
+def chain_sync(ports, rust):
+    """Wait for every guardian that reports its cache, and name those that do not."""
+    for index, port in enumerate(ports):
+        sync = node.read_surface(port, "/healthz").get("vault_chain_sync")
+        if sync is None:
+            assert index not in rust, "a Rust guardian does not serve vault_chain_sync"
+            journey.log(f"Guardian {index} does not serve vault_chain_sync: its cache state is unknown")
+            continue
+        journey.until(
+            lambda: node.read_surface(port, "/healthz")["vault_chain_sync"]["automatic_escape_chain_ready"],
+            20, f"guardian {index} to read the vault's coins")
+        journey.log(f"Guardian {index} reports a cache at the tip")
+
+
 class Core(journey.Core):
     def command(self):
         return [str(BITCOIND), f"-datadir={self.path}", "-nosettings"]
@@ -255,6 +288,7 @@ def loopback(core, inventory):
         for guardian, config in zip(vault.guardians, vault.configs, strict=True):
             guardian.start(config)
         journey.health(ports, False)
+        chain_sync(ports, rust)
         for index in rust:
             route_checks(ports[index])
         hot(core, vault, coins[0], ports, rust + lean[:1], rust[0])

@@ -1,4 +1,5 @@
 schema_revision: 5
+spec_commit: 19121818fc75e62ecd8ecb52693b9bbbbf15588b
 target: btc-policy-verify-rs
 requirements:
   - id: SPN-26

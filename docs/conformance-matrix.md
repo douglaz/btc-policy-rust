@@ -3,7 +3,11 @@
 Traceability for the baseline guardian, operator, and verifier. For revision five,
 see the [formal core](formal-core.md), [transport guide](revision-five-transport.md),
 and [ceremony files](revision-five-ceremony.md). Revision-five wire and ceremony rules
-are listed after the baseline table.
+are listed after the baseline table, and the chain-reading rules after them.
+
+The clause numbers refer to specification commit
+`19121818fc75e62ecd8ecb52693b9bbbbf15588b`. A clause without an entry here or in
+`conformance/` is not claimed.
 
 | Requirement / Law | Lean 4 Verification (`PolicyAudit` + `leanchecker --fresh`) | Rust Implementation | Live / Unit Test & Negative Control |
 | --- | --- | --- | --- |
@@ -35,3 +39,19 @@ are listed after the baseline table.
 | `WIR-38`, `WIR-39`, `WIR-42` certificates | `policy-fed::rev5::tls` | `tls` tests over the published vectors |
 | `API-2`, `API-3`, `API-5` query strings and reads with a body | `policy-node::rev5::http` | `http` tests |
 | `SPN-5`, `SPN-8` witness script and finalized inputs | `policy-btc::rev5` | `rev5` tests |
+
+## Chain reading
+
+No theorem covers these rules. Scripted tests run hours of scanning on a controlled
+clock. `drills` runs whole guardians on a backend that holds and drops calls. Its
+live test needs `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core.
+
+| Requirement | Rust implementation | Test | Limits |
+| --- | --- | --- | --- |
+| `WTC-4` long scans and quick calls | `policy-btc::{scan,BitcoinRpcClient}` | `policy-btc` `tests`, `scripted`; `drills`; controls `scan-with-a-deadline`, `stalled-scan-abandoned`, `broadcast-under-the-state-lock` | The full scan is the only long operation |
+| `WTC-5`, `WTC-6` vault-coin cache | `policy-btc::chain::Refresher`, `policy-node::rev5::runtime` | `scripted`; `drills`; controls `scan-published-off-the-chain`, `stale-cache-called-ready` | Delta walks and full scans only |
+| `WTC-7`, `WTC-8`, `WTC-9` descriptor wallet | Not implemented | None | `vault_wallet_serving` is always false |
+| `WTC-12`, `WTC-13`, `WTC-14` watchtower | `policy-btc::chain::Watchtower` | `scripted`; control `missing-prevout-skipped` | |
+| `STO-13`, `STO-14` background loops | `policy-node::rev5::runtime::duties` | `drills`; control `no-deadline-driver` | The cache refresher runs every second |
+| `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | |
+| `OPR-50`, `OPR-82` Operator scan | `policy-btc::inventory`, `policy-operator::watch` | `scripted`; `policy-operator/tests/watch.rs`; control `operator-skips-the-merkle-root` | `watch` only, without evidence for single coins |

@@ -70,12 +70,62 @@ A start exits 120 with `backend check failed` unless the guardian's own Bitcoin
 Core answers and reports the chain the manifest seals. On `signet` it must also
 report the BIP-325 challenge of the public default signet, in either letter case.
 A missing challenge or a custom signet is refused. The guardian then waits for a
-corrected start.
+corrected start. `--start` allows this one check up to a minute.
 
 Start Bitcoin Core with `txindex=1` and let it finish syncing first: a start does
-not check either. The guardian reads the vault's coins with one `scantxoutset`,
-which may take up to ten minutes on a public chain. `/healthz` reports
-`vault_wallet_serving` as true once it has them.
+not check either.
+
+The guardian serves at once and reads the vault's coins in the background with a
+full UTXO-set scan, which can take hours on a public chain. Until that scan has
+finished, **Automatic Escape does not work on this guardian**. Lockdown still
+comes on time. The guardian prints a warning at the start and whenever the state
+below changes.
+
+- A scan has no time limit, and blocks that arrive meanwhile are read afterwards.
+  A guardian that has its coins reads new blocks only. It scans again after a
+  reorganization of its last block or a failed block read, and keeps trying to
+  catch up without that scan.
+- A scan without progress for ten minutes is reported as stalled. The guardian
+  keeps waiting for it. If the connection is lost or the scan ends without a
+  reply, it starts another one after 1 to 60 seconds.
+- Bitcoin Core runs one full scan at a time. Guardians that share a backend, or
+  a scan started by hand, take turns. The guardian never aborts a scan. Neither
+  should you: an aborted scan starts from zero.
+- Every other backend call has 60 seconds in total. A failed one is retried.
+
+The watchtower reads the chain separately, from the genesis block, in steps of at
+most 144 blocks. A restart begins again at genesis. On a long chain it reaches
+recent blocks late, but a guardian also raises alerts for the blocks it reads
+while it keeps its coins current.
+
+## Health
+
+`GET /healthz` answers from published values, so it answers while the backend or
+any other work hangs.
+
+| Member | Meaning |
+| --- | --- |
+| `locked_down` | Lockdown is latched |
+| `last_deadline_tick` | Last second, in steps of 10, at which the Lockdown deadline was checked. If it stops, the guardian has failed closed |
+| `vault_wallet_serving` | Always false: this guardian has no descriptor wallet and reads its coins with scans |
+| `vault_chain_sync` | The state of the coins, below |
+| `peers` | Delivery report for each other member. Routable endpoints only |
+
+`vault_chain_sync.state` is the first of these that applies:
+
+| State | Meaning |
+| --- | --- |
+| `ready` | The coins match the current tip |
+| `stalled` | The full scan does not advance, or failed and waits for its retry |
+| `scanning` | A full scan runs, or waits for another program's scan to end |
+| `catching_up` | The guardian has its coins and reads newer blocks |
+| `never_synced` | No scan has started yet |
+
+`percent` is the scan's reported progress or `null`.
+`automatic_escape_chain_ready` is true only in `ready`. It covers the chain part
+only: an Escape also needs its quorum, its coverage and its time window. Guardians
+of an older build do not serve `vault_chain_sync`. That is no error, but their
+state is then unknown.
 
 ## Escape operator
 

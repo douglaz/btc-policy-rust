@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Planted negative controls proving Lean proofs and axiom audit reject broken semantics."""
+"""Planted negative controls: the Lean proofs, the axiom audit and the chain-scan tests each reject
+broken semantics."""
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +49,119 @@ def run_control(
                 f"[{name}] failed with unexpected error (expected {expected_substr!r}):\n{res.stdout}"
             )
         print(f"CONTROL PASS (rejected as expected): {name}")
+
+
+# Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
+RUST_CONTROLS = [
+    (
+        "scan-with-a-deadline",
+        "policy-btc",
+        "policy-btc/src/lib.rs",
+        "        if !quick {\n            stream.deadline = None;\n        }\n",
+        "        let _ = quick;\n",
+        "tests::one_deadline_covers_a_reply_that_drips",
+    ),
+    (
+        "stalled-scan-abandoned",
+        "policy-btc",
+        "policy-btc/src/scan.rs",
+        "        if !running {",
+        "        if !running || !self.stalled {",
+        "scripted::a_stall_is_reported_and_never_abandoned",
+    ),
+    (
+        "scan-published-off-the-chain",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        "let wins = scanned.anchor.active(backend)?",
+        "let wins = (scanned.anchor.active(backend)? || true)",
+        "scripted::only_an_inactive_block_discards_a_scan",
+    ),
+    (
+        "stale-cache-called-ready",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        "        self.current = next.anchor == *tip;",
+        "        self.current = true;",
+        "scripted::a_scan_of_hours_is_published_at_its_own_block_and_then_caught_up",
+    ),
+    (
+        "missing-prevout-skipped",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        "if paid.ok_or_else(|| bad(\"block input lacks its previous output\"))? != script {",
+        "if paid.unwrap_or_default() != script {",
+        "scripted::the_watchtower_commits_each_pass_from_genesis",
+    ),
+    (
+        "operator-skips-the-merkle-root",
+        "policy-btc",
+        "policy-btc/src/inventory.rs",
+        "if block.hash != hash || !block.merkle {",
+        "if block.hash != hash {",
+        "scripted::the_operator_refuses_bad_blocks",
+    ),
+    (
+        "broadcast-under-the-state-lock",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "if fenced.map(drop).is_some() &&",
+        "if fenced.is_some() &&",
+        "rev5::runtime::drills::a_silent_backend_holds_up_no_reader_and_no_request",
+    ),
+    (
+        "no-deadline-driver",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        '        ("deadline", Runtime::drive_deadline),\n',
+        '        ("deadline", |_| ()),\n',
+        "rev5::runtime::drills::a_silent_backend_holds_up_no_reader_and_no_request",
+    ),
+]
+
+
+def run_rust_controls() -> None:
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT
+    )
+    build = Path(json.loads(metadata)["target_directory"]) / "controls"
+    crates = sorted({row[1] for row in RUST_CONTROLS})
+    with ThreadPoolExecutor() as pool:
+        for passed in pool.map(lambda crate: plant_faults(crate, build / crate), crates):
+            print("\n".join(passed))
+
+
+def plant_faults(crate: str, build: Path) -> list[str]:
+    """Plant each fault of one crate in a copy of them all. The copy shares the Lean build. Its
+    build folder is its own, so that no faulty program can pass for a real one, and its files are
+    new to it."""
+    env = os.environ | {"CARGO_TARGET_DIR": str(build)}
+    passed = []
+    with tempfile.TemporaryDirectory(prefix=f"ctrl-{crate}-") as td:
+        work = Path(td)
+        shutil.copytree(ROOT / "crates", work / "crates", copy_function=shutil.copy)
+        for name in ("Cargo.toml", "Cargo.lock"):
+            shutil.copy(ROOT / name, work / name)
+        (work / "lean").symlink_to(LEAN_DIR)
+        for name, _, rel_file, old, new, test in (row for row in RUST_CONTROLS if row[1] == crate):
+            target = work / "crates" / rel_file
+            src = target.read_text()
+            if src.count(old) != 1:
+                raise RuntimeError(f"[{name}] mutation anchor is not unique in {rel_file}")
+            target.write_text(src.replace(old, new))
+            res = subprocess.run(
+                ["cargo", "test", "--locked", "-p", crate, "--lib", "--", "--exact", test],
+                cwd=work,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            target.write_text(src)
+            if res.returncode == 0 or f"test {test} ... FAILED" not in res.stdout:
+                raise RuntimeError(f"[{name}] NEGATIVE CONTROL FAILED:\n{res.stdout}")
+            passed.append(f"CONTROL PASS (rejected as expected): {name}")
+    return passed
 
 
 def main() -> int:
@@ -232,7 +349,8 @@ def main() -> int:
                 "  sorry"
             )
         run_control(name, rel_file, old, new, cmd, expected)
-    print(f"All {len(controls)} planted negative controls passed.")
+    run_rust_controls()
+    print(f"All {len(controls) + len(RUST_CONTROLS)} planted negative controls passed.")
     return 0
 
 

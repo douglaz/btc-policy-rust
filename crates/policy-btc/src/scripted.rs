@@ -372,7 +372,11 @@ impl Guardian {
 
     fn pass(&mut self) -> Vec<VaultSpend> {
         let (caches, states) = (&mut self.caches, &mut self.states);
+        let world = Rc::clone(&self.world);
         let mut publish = |sync: ChainSync, cache: Option<&Arc<Cache>>| {
+            if sync.state == SyncState::Ready {
+                assert_eq!(cache.unwrap().anchor.hash, world.tip());
+            }
             if states.last() != Some(&sync) {
                 states.push(sync);
             }
@@ -683,6 +687,22 @@ fn the_watchtower_commits_each_pass_from_genesis() {
     world.calls.borrow_mut().clear();
     assert_eq!(watch(&world, &mut tower).len(), 1);
     assert_eq!(world.count("getblock ["), 0);
+
+    // An input without its previous output is an error, and the block is read again.
+    let coin = world.mine(&VAULT, vec![]);
+    world.mine(&OTHER, vec![pay(&coin, &OTHER)]);
+    let height = world.chain.borrow().len() - 1;
+    let mut bare = world.verbose(height);
+    for input in bare["tx"][1]["vin"].as_array_mut().unwrap() {
+        assert!(input.as_object_mut().unwrap().remove("prevout").is_some());
+    }
+    let hash = world.tip();
+    world.fail(move |method, params| {
+        (method == "getblock" && params[0] == hash).then(|| Ok(bare.clone()))
+    });
+    assert!(tower.pass(&world, &mut |_| ()).is_err());
+    world.fail(|_, _| None);
+    assert_eq!(watch(&world, &mut tower)[0].1.len(), 1);
 }
 
 #[test]

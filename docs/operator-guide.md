@@ -59,8 +59,19 @@ btc-policy-node-rs \
 
 ```bash
 btc-policy-operator-rs status 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783
+btc-policy-operator-rs watch 2 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783 descriptor-backup.json 127.0.0.1:18443 ~/.bitcoin/regtest/.cookie
 btc-policy-operator-rs retire 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783
 ```
+
+`status` and `watch` read baseline guardians and revision-five guardians on plaintext loopback endpoints. For a revision-five guardian they warn when Automatic Escape cannot work, and say so when the guardian does not report `vault_chain_sync`.
+
+With a Bitcoin Core address and cookie file, `watch` also counts the vault's confirmed coins:
+
+- It runs one full scan inside the command, which can take hours on a public chain. Progress goes to stderr. If another program's scan is running, it waits for that scan first.
+- Blocks that arrive during the scan are read afterwards and checked against their hash, parent and merkle root. Only a reorganization of the scanned block makes it scan again.
+- An unanswered call is repeated. Any other refusal ends the read with a warning in the report.
+- Ctrl-C ends the command with exit code 1. Bitcoin Core may then still be finishing the scan. Its result is lost, and a later run waits for it to end.
+- The guardians are asked after the scan, so their reports are fresh. Run `watch` without the last two arguments for an immediate answer.
 
 ## 7. Timelocked BIP-68 CSV Recovery (`recover-plan`)
 
