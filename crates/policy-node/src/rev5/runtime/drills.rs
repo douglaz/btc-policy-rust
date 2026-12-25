@@ -1,0 +1,568 @@
+//! Whole guardians in one process, on a backend that can hold, drop and refuse single calls.
+
+use super::*;
+use policy_btc::chain::SyncState;
+use policy_btc::psbt::PsbtV0;
+use policy_btc::tx::TxInput;
+use policy_btc::vault_script::VaultScript;
+use policy_crypto::rev5::Pins;
+use policy_ffi::TxOut;
+use policy_operator::rev5::{assemble, seal};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+
+const LIMITS: Limits = Limits {
+    sample: Duration::from_millis(100),
+    stall: Duration::from_secs(2),
+    retry: Duration::from_millis(100),
+    retry_max: Duration::from_millis(400),
+};
+const HOLD: u64 = 4;
+const DURESS: u64 = 3;
+const HOT_FEE: u64 = 3000;
+const NORMAL_PIN: &str = "1111";
+const DURESS_PIN: &str = "2222";
+
+/// Answers one call. It may block, and `None` drops the connection.
+type Answer =
+    dyn Fn(&str, &Value) -> Option<std::result::Result<Value, i64>> + std::marker::Send + Sync;
+
+fn backend(answer: Arc<Answer>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let answer = Arc::clone(&answer);
+            thread::spawn(move || answer_one(stream, &*answer));
+        }
+    });
+    address
+}
+
+fn answer_one(mut stream: TcpStream, answer: &Answer) -> Option<()> {
+    let body = read_body(&mut BufReader::new(stream.try_clone().ok()?))?;
+    let ask: Value = serde_json::from_slice(&body).ok()?;
+    let reply = match answer(ask["method"].as_str()?, &ask["params"])? {
+        Ok(result) => json!({"result": result, "error": null}),
+        Err(code) => json!({"result": null, "error": {"code": code, "message": "refused"}}),
+    }
+    .to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
+        reply.len()
+    )
+    .ok()
+}
+
+fn read_body(reader: &mut impl BufRead) -> Option<Vec<u8>> {
+    let (mut line, mut length) = (String::new(), 0);
+    while reader.read_line(&mut line).ok()? > 2 {
+        if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = size.trim().parse().ok()?;
+        }
+        line.clear();
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).ok()?;
+    Some(body)
+}
+
+/// One guardian call. A guardian that is stuck answers nothing within the second allowed here.
+fn http(port: u16, method: &str, path: &str, body: &[u8], secs: u64) -> Option<Value> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(secs)))
+        .ok()?;
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    stream.write_all(&[head.as_bytes(), body].concat()).ok()?;
+    serde_json::from_slice(&read_body(&mut BufReader::new(stream))?).ok()
+}
+
+#[track_caller]
+fn until<T>(secs: u64, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < end, "timed out: {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let name = format!("bpr-{name}-{}", hex::encode(random::<8>().unwrap()));
+        let path = std::env::temp_dir().join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Federation {
+    ports: Vec<u16>,
+    live: usize,
+    user: Key,
+    coordinator: Key,
+    wallet: [u8; 32],
+    vault: VaultScript,
+    hot: Vec<u8>,
+    escape: Vec<u8>,
+    _folder: Folder,
+}
+
+/// A confirmed vault coin.
+type Coin<'a> = (&'a str, u32, u64);
+
+impl Federation {
+    /// Run a 2-of-3 regtest ceremony and serve the first `live` guardians.
+    fn start(rpc: SocketAddr, live: usize) -> Self {
+        let folder = Folder::new("federation");
+        let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
+        let mut held: Vec<_> = (0..3)
+            .map(|_| {
+                let signing = Key::generate().unwrap();
+                Held {
+                    channel: signing.channel_key().unwrap(),
+                    signing,
+                    pins: Pins::enroll(NORMAL_PIN.as_bytes(), DURESS_PIN.as_bytes(), true).unwrap(),
+                    allow_durable: true,
+                }
+            })
+            .collect();
+        held.sort_by_key(|held| held.signing.public_key());
+        let free: Vec<_> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let ports: Vec<_> = free
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect();
+        drop(free);
+        let key = || hex::encode(Key::generate().unwrap().public_key());
+        let sample = include_str!("../../../../policy-operator/tests/data/ceremony.json");
+        let mut spec: Value = serde_json::from_str(sample).unwrap();
+        spec["network"] = json!("regtest");
+        spec["guardians"] = held
+            .iter()
+            .zip(&ports)
+            .map(|(held, port)| {
+                json!({
+                    "signing_pubkey": hex::encode(held.signing.public_key()),
+                    "channel_pubkey": hex::encode(held.channel.public_key()),
+                    "endpoints": [format!("127.0.0.1:{port}")],
+                    "chain_backend": rpc.to_string(),
+                })
+            })
+            .collect();
+        spec["user_pubkey"] = json!(hex::encode(user.public_key()));
+        spec["coordinator_auth_pubkey"] = json!(hex::encode(coordinator.public_key()));
+        spec["recovery_pubkeys"] = json!([key(), key(), key()]);
+        spec["read_auth"] = json!(false);
+        spec.as_object_mut().unwrap().remove("escape_operator");
+        for (name, value) in [
+            ("max_derivation_index", 1),
+            ("hold_secs", HOLD),
+            ("duress_delay_secs", DURESS),
+            ("epsilon_secs", 0),
+            ("combine_slack_secs", 60),
+            ("delivery_horizon_secs", 1),
+            ("escape_feerate_floor", 1),
+        ] {
+            spec["policy"][name] = json!(value);
+        }
+        let (input, assembly) = (folder.0.join("ceremony.json"), folder.0.join("assembly"));
+        std::fs::write(&input, spec.to_string()).unwrap();
+        assemble(&input, &assembly).unwrap();
+        for (id, held) in held.iter().enumerate() {
+            let template =
+                std::fs::read(assembly.join(format!("node-{id}.unsigned.toml"))).unwrap();
+            let signature = held.endorse(&template, false).unwrap();
+            std::fs::write(assembly.join(format!("endorsement-{id}.txt")), signature).unwrap();
+        }
+        seal(&assembly).unwrap();
+
+        let mut facts = None;
+        for (id, held) in held.into_iter().enumerate().take(live) {
+            let own = folder.0.join(format!("guardian-{id}"));
+            std::fs::create_dir(&own).unwrap();
+            let sealed = std::fs::read_to_string(assembly.join(format!("sealed/node-{id}.toml")));
+            let config = own.join("node.toml");
+            let hole = "REPLACE-ON-THE-GUARDIAN:base64-of-rpcuser:rpcpassword";
+            let text = sealed.unwrap().replace(hole, "dXNlcjpwYXNz");
+            std::fs::write(&config, text).unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut ready = prepare(&held, &own, &config, false).unwrap();
+            ready.limits = LIMITS;
+            facts.get_or_insert_with(|| {
+                let checked = &ready.checked;
+                let first = |set: &BTreeSet<Vec<u8>>| set.first().unwrap().clone();
+                (
+                    checked.wallet,
+                    checked.vault.script.clone(),
+                    first(&checked.hot),
+                    first(&checked.escape),
+                )
+            });
+            thread::spawn(move || serve(held, ready));
+        }
+        let (wallet, vault, hot, escape) = facts.unwrap();
+        Self {
+            ports,
+            live,
+            user,
+            coordinator,
+            wallet,
+            vault,
+            hot,
+            escape,
+            _folder: folder,
+        }
+    }
+
+    /// Pay a whole coin less the fee to one script. Returns the signed PSBT and its txid.
+    fn psbt(&self, coin: Coin, script: &[u8], fee: u64) -> (String, String) {
+        let input = TxInput::from_display_txid_hex(coin.0, coin.1, 0xffff_fffd).unwrap();
+        let output = TxOut {
+            amount: coin.2 - fee,
+            script_pubkey: script.to_vec(),
+        };
+        let tx = BitcoinTx::new_v2(vec![input], vec![output], 0);
+        let digest = tx.bip143_sighash(0, &self.vault.witness_script, coin.2, 1);
+        let mut signature = self.user.sign(&digest.unwrap()).unwrap();
+        signature.push(1);
+        let mut psbt = PsbtV0::from_unsigned_tx(&tx);
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            amount: coin.2,
+            script_pubkey: self.vault.script_pubkey.clone(),
+        });
+        let user = self.user.public_key();
+        psbt.inputs[0].partial_sigs.insert(user, signature);
+        (STANDARD.encode(psbt.serialize()), tx.txid_display_hex())
+    }
+
+    /// Submit a Hot spend of one coin with its Escape. Returns the Escape's txid.
+    fn submit(&self, coin: Coin, pin: &str) -> String {
+        let (spend, _) = self.psbt(coin, &self.hot, HOT_FEE);
+        let (escape, txid) = self.psbt(coin, &self.escape, 2000);
+        let nonce = hex::encode(random::<32>().unwrap());
+        let mut body = json!({"spend": {"spend": spend, "escape": escape, "pin": pin,
+            "nonce": nonce, "expiry": wall() + 100, "policy_version": 1, "coord_sig": ""}});
+        let unsigned = Request::parse(body.to_string().as_bytes()).unwrap();
+        let signature = self.coordinator.sign(&unsigned.digest(&self.wallet));
+        body["spend"]["coord_sig"] = json!(hex::encode(signature.unwrap()));
+        let body = body.to_string();
+        let reply = http(self.ports[0], "POST", "/sign", body.as_bytes(), 10);
+        let reply = reply.expect("a ruling");
+        assert!(reply["accepted"].is_object(), "{reply}");
+        txid
+    }
+
+    #[track_caller]
+    fn health(&self, member: usize) -> Health {
+        let reply = http(self.ports[member], "GET", "/healthz", b"", 1);
+        serde_json::from_value(reply.expect("/healthz answers at once")).unwrap()
+    }
+
+    fn sync(&self, member: usize) -> VaultChainSync {
+        self.health(member).vault_chain_sync.unwrap()
+    }
+
+    #[track_caller]
+    fn until_ready(&self, secs: u64) {
+        for member in 0..self.live {
+            until(secs, "a cache at the tip", || {
+                self.sync(member).automatic_escape_chain_ready.then_some(())
+            });
+        }
+    }
+}
+
+/// A made-up chain whose blocks hold nothing. Every method is counted.
+#[derive(Default)]
+struct Script {
+    tip: AtomicU64,
+    scan_held: AtomicBool,
+    /// Drop the connection of so many `getblockhash` calls.
+    drops: AtomicU64,
+    calls: Mutex<HashMap<String, u64>>,
+    /// The vault's script, and the txid of the Hot spend that comes next.
+    vault: Mutex<String>,
+    hot: Mutex<String>,
+}
+
+impl Script {
+    fn count(&self, method: &str) -> u64 {
+        self.calls.lock().unwrap().get(method).copied().unwrap_or(0)
+    }
+
+    fn answer(&self, method: &str, params: &Value) -> Option<std::result::Result<Value, i64>> {
+        let hash = |height: u64| format!("{height:064x}");
+        let tip = self.tip.load(Ordering::SeqCst);
+        let start = params[0] == "start";
+        let name = if start { "scan" } else { method };
+        *self.calls.lock().unwrap().entry(name.into()).or_default() += 1;
+        Some(Ok(match method {
+            "getblockchaininfo" => {
+                json!({"chain": "regtest", "blocks": tip, "bestblockhash": hash(tip)})
+            }
+            "getblockhash" => {
+                let left = |left: u64| left.checked_sub(1);
+                if self
+                    .drops
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+                    .is_ok()
+                {
+                    return None;
+                }
+                match params[0].as_u64()? {
+                    height if height <= tip => json!(hash(height)),
+                    _ => return Some(Err(-8)),
+                }
+            }
+            "getblock" => {
+                let height = u64::from_str_radix(params[0].as_str()?, 16).ok()?;
+                json!({"previousblockhash": height.checked_sub(1).map(hash), "confirmations": 1, "tx": []})
+            }
+            "scantxoutset" if start => {
+                while self.scan_held.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                json!({"success": true, "height": tip, "bestblock": hash(tip), "unspents": []})
+            }
+            "scantxoutset" => json!({"progress": 40}),
+            "gettxout" => json!({"value": 0.1, "confirmations": 5,
+                "scriptPubKey": {"hex": *self.vault.lock().unwrap()}}),
+            "testmempoolaccept" => json!([{"txid": *self.hot.lock().unwrap(), "allowed": true}]),
+            // The backend never answers a broadcast.
+            "sendrawtransaction" => loop {
+                thread::sleep(Duration::from_secs(1));
+            },
+            _ => return Some(Err(-5)),
+        }))
+    }
+}
+
+#[test]
+fn a_silent_backend_holds_up_no_reader_and_no_request() {
+    let script = Arc::new(Script::default());
+    script.tip.store(5, Ordering::SeqCst);
+    script.scan_held.store(true, Ordering::SeqCst);
+    let fake = Arc::clone(&script);
+    let rpc = backend(Arc::new(move |method, params| fake.answer(method, params)));
+    let federation = Federation::start(rpc, 2);
+    *script.vault.lock().unwrap() = hex::encode(&federation.vault.script_pubkey);
+    let first = until(10, "a running scan", || {
+        let health = federation.health(0);
+        let sync = health.vault_chain_sync.clone().unwrap();
+        (sync.percent == Some(40)).then_some(health)
+    });
+    let sync = first.vault_chain_sync.unwrap();
+    assert_eq!(sync.state, SyncState::Scanning);
+    assert!(
+        !sync.automatic_escape_chain_ready && !first.vault_wallet_serving && !first.locked_down
+    );
+    assert!(first.last_deadline_tick.is_some());
+
+    // The quorum hands over a Hot spend, and the backend never answers the broadcast.
+    let txids = ["11".repeat(32), "22".repeat(32)];
+    let coin = |index: usize| (txids[index].as_str(), 0, 10_000_000);
+    let (_, hot) = federation.psbt(coin(0), &federation.hot, HOT_FEE);
+    *script.hot.lock().unwrap() = hot;
+    federation.submit(coin(0), NORMAL_PIN);
+    until(20, "a broadcast", || {
+        (script.count("sendrawtransaction") > 0).then_some(())
+    });
+    federation.health(0);
+    let pending = http(federation.ports[0], "GET", "/pending", b"", 1);
+    assert!(pending.expect("/pending answers at once")["pending"].is_array());
+
+    // Neither is a request. The overdue Hot spend moves the Lockdown deadline to now.
+    federation.submit(coin(1), DURESS_PIN);
+    until(2, "Lockdown", || {
+        federation.health(0).locked_down.then_some(())
+    });
+    // The held scan was reported as stalled and never abandoned.
+    assert_eq!(federation.sync(0).state, SyncState::Stalled);
+    assert_eq!(script.count("scan"), 2, "one scan for each guardian");
+}
+
+#[test]
+fn one_failed_read_discards_no_cache_and_no_deadline() {
+    let script = Arc::new(Script::default());
+    script.tip.store(5, Ordering::SeqCst);
+    let fake = Arc::clone(&script);
+    let rpc = backend(Arc::new(move |method, params| fake.answer(method, params)));
+    let federation = Federation::start(rpc, 2);
+    federation.until_ready(10);
+    let submitted = wall();
+    *script.vault.lock().unwrap() = hex::encode(&federation.vault.script_pubkey);
+    federation.submit((&"11".repeat(32), 0, 10_000_000), DURESS_PIN);
+    script.scan_held.store(true, Ordering::SeqCst);
+    script.drops.store(1, Ordering::SeqCst);
+    script.tip.store(75, Ordering::SeqCst);
+    until(10, "a dropped read", || {
+        (script.drops.load(Ordering::SeqCst) == 0).then_some(())
+    });
+    // No scan can finish any more, so only the walk from the kept cache reaches the new tip.
+    federation.until_ready(10);
+    until(DURESS + 2, "Lockdown", || {
+        federation.health(0).locked_down.then_some(())
+    });
+    assert!(wall() >= submitted + DURESS);
+}
+
+struct Core {
+    process: std::process::Child,
+    folder: Folder,
+    address: String,
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Core {
+    fn start(bitcoind: &str) -> Self {
+        let folder = Folder::new("core");
+        let port = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = port.local_addr().unwrap().to_string();
+        drop(port);
+        let process = std::process::Command::new(bitcoind)
+            .args([
+                "-regtest",
+                "-server",
+                "-listen=0",
+                "-txindex",
+                "-fallbackfee=0.0001",
+            ])
+            .arg(format!("-rpcport={}", address.rsplit(':').next().unwrap()))
+            .arg(format!("-datadir={}", folder.0.display()))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let core = Self {
+            process,
+            folder,
+            address,
+        };
+        until(30, "Bitcoin Core", || {
+            core.rpc("")?.get_blockchain_info().ok()
+        });
+        core.call("", "createwallet", json!(["miner"]));
+        core
+    }
+
+    fn rpc(&self, wallet: &str) -> Option<BitcoinRpcClient> {
+        let cookie = self.folder.0.join("regtest/.cookie");
+        let wallet = Some(wallet).filter(|name| !name.is_empty());
+        BitcoinRpcClient::from_cookie_file(&self.address, &cookie, wallet).ok()
+    }
+
+    #[track_caller]
+    fn call(&self, wallet: &str, method: &str, params: Value) -> Value {
+        self.rpc(wallet).unwrap().call(method, params).unwrap()
+    }
+
+    fn mine(&self, blocks: u64) {
+        let to = self.call("miner", "getnewaddress", json!([]));
+        self.call("miner", "generatetoaddress", json!([blocks, to]));
+    }
+}
+
+/// The journey of `STO-14` and `WTC-4` on a real Bitcoin Core behind a proxy: one scan reply is
+/// lost and the next takes far longer than a stall window, while blocks arrive and Lockdown falls
+/// due. The scan ends in a current cache and the Escape confirms.
+#[test]
+fn live_bitcoind_a_long_scan_ends_in_a_current_cache_and_a_confirmed_escape() {
+    if std::env::var("BTC_POLICY_REGTEST_BITCOIND").as_deref() != Ok("1") {
+        return;
+    }
+    let bitcoind = std::env::var("BITCOIND_BIN").unwrap_or_else(|_| "bitcoind".into());
+    let core = Core::start(&bitcoind);
+    core.mine(101);
+    let direct = core.rpc("").unwrap();
+    let (starts, held) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(true)));
+    let (count, hold) = (Arc::clone(&starts), Arc::clone(&held));
+    let proxy = backend(Arc::new(move |method, params| {
+        if method == "scantxoutset" && params[0] == "status" && hold.load(Ordering::SeqCst) {
+            return Some(Ok(json!({"progress": 40})));
+        }
+        let reply = direct.call(method, params.clone());
+        if method == "scantxoutset" && params[0] == "start" {
+            // Two guardians at one backend: the later one can meet the other's scan.
+            if matches!(reply, Err(policy_btc::BtcError::Rpc { code: -8, .. })) {
+                return Some(Err(-8));
+            }
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return None;
+            }
+            while hold.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Some(reply.map_err(|error| match error {
+            policy_btc::BtcError::Rpc { code, .. } => code,
+            _ => -1,
+        }))
+    }));
+    let federation = Federation::start(proxy, 2);
+    let script = hex::encode(&federation.vault.script_pubkey);
+    let vault = core.call("", "decodescript", json!([script]))["address"].clone();
+    let txid = core.call("miner", "sendtoaddress", json!([vault, 0.1]));
+    let txid = txid.as_str().unwrap();
+    let paid = core.call("", "getrawtransaction", json!([txid, true]));
+    let paid = paid["vout"].as_array().unwrap().iter();
+    let mut paid = paid.filter(|out| out["scriptPubKey"]["hex"] == json!(script));
+    let vout = paid.next().unwrap()["n"].as_u64().unwrap() as u32;
+    // The deposit and more blocks than one walk covers arrive while both scans are open.
+    until(20, "a second scan", || {
+        (starts.load(Ordering::SeqCst) >= 3).then_some(())
+    });
+    core.mine(1);
+    core.mine(70);
+
+    let submitted = wall();
+    let escape = federation.submit((txid, vout, 10_000_000), DURESS_PIN);
+    until(DURESS + 3, "Lockdown", || {
+        federation.health(0).locked_down.then_some(())
+    });
+    assert!(wall() >= submitted + DURESS);
+    for member in 0..2 {
+        until(10, "a reported stall", || {
+            (federation.sync(member).state == SyncState::Stalled).then_some(())
+        });
+    }
+    let pool = core.call("", "getrawmempool", json!([]));
+    assert_eq!(pool, json!([]), "no Escape leaves without a cache");
+
+    held.store(false, Ordering::SeqCst);
+    federation.until_ready(20);
+    until(20, "the Escape", || {
+        let pool = core.call("", "getrawmempool", json!([]));
+        (pool == json!([escape])).then_some(())
+    });
+    core.mine(1);
+    let tx = core.call("", "getrawtransaction", json!([escape, true]));
+    assert_eq!(tx["confirmations"], 1);
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        3,
+        "no finished scan was repeated"
+    );
+    federation.until_ready(20);
+}
