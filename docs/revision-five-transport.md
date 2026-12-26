@@ -74,7 +74,11 @@ A start exits 120 with `backend check failed` unless the guardian's own Bitcoin
 Core answers and reports the chain the manifest seals. On `signet` it must also
 report the BIP-325 challenge of the public default signet, in either letter case.
 A missing challenge or a custom signet is refused. The guardian then waits for a
-corrected start. `--start` allows this one check up to a minute.
+corrected start. `--start` allows this check up to one minute, plus up to one
+minute to reserve all required workers. Those workers wait for the generation
+claim. A worker shortage or a refused claim leaves the ceremony open for another
+start. Once the generation is claimed, the guardian finishes setup before
+reporting that it has reached the serving point.
 
 Start Bitcoin Core with `txindex=1` and let it finish syncing first: a start does
 not check either.
@@ -82,13 +86,16 @@ not check either.
 The guardian serves at once and reads the vault's coins in the background with a
 full UTXO-set scan, which can take hours on a public chain. Until that scan has
 finished, **Automatic Escape does not work on this guardian**. Lockdown still
-comes on time. The guardian prints a warning at the start and whenever the state
+comes on time. Its in-memory latch becomes visible before the guardian writes
+persistent state. A failed write leaves the guardian locked and poisoned. The
+guardian prints a warning at the start and whenever the state
 below changes.
 
 - A scan has no time limit, and blocks that arrive meanwhile are read afterwards.
   A guardian that has its coins reads new blocks only. It scans again after a
   reorganization of its last block or a failed block read, and keeps trying to
-  catch up without that scan.
+  catch up without that scan. Progress reads run separately and each has its own
+  60-second deadline.
 - A scan without progress for ten minutes is reported as stalled. The guardian
   keeps waiting for it. If the connection is lost or the scan ends without a
   reply, it starts another one after 1 to 60 seconds.
@@ -98,7 +105,9 @@ below changes.
 - Every other backend call has 60 seconds in total. A failed one is retried.
 
 The watchtower reads the chain separately, from the genesis block, in steps of at
-most 144 blocks. A restart begins again at genesis. On a long chain it reaches
+most 144 blocks. The guardian checks each pass against the captured tip and
+discards spends and settlements from an abandoned fork even if the original tip
+returns during the pass. A restart begins again at genesis. On a long chain it reaches
 recent blocks late, but a guardian also raises alerts for the blocks it reads
 while it keeps its coins current.
 
@@ -136,7 +145,9 @@ state is then unknown.
 A broadcast does not end an Escape. While its window is open, that is until
 `combine_slack_secs` after Lockdown, the guardian looks for the transaction in the
 mempool and in the chain, and sends it again when it is in neither. Every check of
-the first broadcast applies again. After the window nothing is sent.
+the first broadcast applies again. The guardian checks policy eligibility before
+performing those backend reads. After the window nothing is sent. A separate
+mempool check can still settle a pending pair when the network shows its Escape.
 
 After a reorganization of its last block a guardian needs a new full scan before
 it can send again. On a public chain that scan is likely to outlast the window.

@@ -79,8 +79,8 @@ struct EscapeView {
 
 #[derive(Default)]
 struct MempoolRead {
-    call: Option<LongCall>,
-    sampled: Option<Instant>,
+    call: Option<(String, LongCall)>,
+    last: String,
 }
 
 enum Network {
@@ -1703,37 +1703,29 @@ impl Runtime {
     }
 
     /// A non-due Escape can still remove its paired Hot spend from /pending. The watchtower
-    /// records confirmations. Take a separate mempool snapshot for the remaining cases so no
-    /// visibility check for a non-due Escape can hold up the release pass.
+    /// records confirmations. Check mempool visibility one at a time on a separate connection.
     fn settle_non_due(
         &self,
         mempool: &mut MempoolRead,
         observe: Vec<(String, String)>,
     ) -> Result<()> {
-        if observe.is_empty() {
-            mempool.call = None;
-        } else if let Some(call) = &mut mempool.call {
-            if let Some(reply) = call.poll() {
-                mempool.call = None;
-                if let Some(txids) = reply.as_ref().ok().and_then(Value::as_array) {
-                    let txids: BTreeSet<_> = txids.iter().filter_map(Value::as_str).collect();
-                    let mut state = self.state();
-                    for (id, txid) in observe {
-                        if txids.contains(txid.as_str()) {
-                            self.settle(&mut state, &id)?;
-                        }
-                    }
-                }
+        if let Some((id, call)) = &mut mempool.call {
+            let Some(reply) = call.poll() else {
+                return Ok(());
+            };
+            if reply.is_ok() && observe.binary_search_by(|(key, _)| key.cmp(id)).is_ok() {
+                self.settle(&mut self.state(), id)?;
             }
-        } else if mempool
-            .sampled
-            .is_none_or(|at| at.elapsed() >= self.limits.sample)
-        {
-            mempool.sampled = Some(Instant::now());
-            mempool.call = Some(self.rpc.call_quick(
-                "getrawmempool",
-                json!([]),
-                MAX_RPC_RESPONSE_BYTES,
+            mempool.call = None;
+            return Ok(());
+        }
+        let next = observe.partition_point(|(id, _)| id <= &mempool.last);
+        if let Some((id, txid)) = observe.get(next).or_else(|| observe.first()) {
+            mempool.last.clone_from(id);
+            mempool.call = Some((
+                id.clone(),
+                self.rpc
+                    .call_quick("getmempoolentry", json!([txid]), MAX_RPC_RESPONSE_BYTES),
             ));
         }
         Ok(())

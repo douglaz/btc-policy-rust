@@ -6,7 +6,7 @@ and [ceremony files](revision-five-ceremony.md). Revision-five wire and ceremony
 are listed after the baseline table, and the chain-reading rules after them.
 
 The clause numbers refer to specification commit
-`19121818fc75e62ecd8ecb52693b9bbbbf15588b`. A clause without an entry here or in
+`c2a5807508fefea5fc35bdef16aeb71903466874`. A clause without an entry here or in
 `conformance/` is not claimed.
 
 | Requirement / Law | Lean 4 Verification (`PolicyAudit` + `leanchecker --fresh`) | Rust Implementation | Live / Unit Test & Negative Control |
@@ -49,11 +49,13 @@ live test needs `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core.
 | Requirement | Rust implementation | Test | Limits |
 | --- | --- | --- | --- |
 | `WTC-4` long scans and quick calls | `policy-btc::{scan,BitcoinRpcClient}` | `policy-btc` `tests`, `scripted`; `drills`; controls `scan-with-a-deadline`, `stalled-scan-abandoned`, `broadcast-under-the-state-lock` | The full scan is the only long operation |
-| `WTC-5`, `WTC-6` vault-coin cache | `policy-btc::chain::Refresher`, `policy-node::rev5::runtime` | `scripted`; `drills`; controls `scan-published-off-the-chain`, `stale-cache-called-ready` | Delta walks and full scans only |
+| `WTC-5`, `WTC-6` vault-coin cache | `policy-btc::chain::Refresher`, `policy-node::rev5::runtime` | `scripted`; `drills`; controls `scan-published-off-the-chain`, `stale-cache-called-ready`, `scan-progress-blocks-the-walk` | Delta walks and full scans only |
 | `WTC-7`, `WTC-8`, `WTC-9` descriptor wallet | Not implemented | None | `vault_wallet_serving` is always false |
-| `WTC-12`, `WTC-13`, `WTC-14` watchtower | `policy-btc::chain::Watchtower` | `scripted`; controls `missing-prevout-skipped`, `verbose-block-read-whole` | |
+| `WTC-12`, `WTC-13`, `WTC-14` watchtower | `policy-btc::chain::Watchtower` | `scripted`; controls `missing-prevout-skipped`, `verbose-block-read-whole`, `returned-tip-accepts-the-abandoned-fork` | |
 | `STO-13`, `STO-14` background loops | `policy-node::rev5::runtime::duties` | `drills`; control `no-deadline-driver` | The cache refresher runs every second |
-| `STO-13`, `ADR-0032` decision 5: a shortage does not end a guardian | `policy-node::rev5`, `rev5::transport::Trouble` | `drills`; `guardian_start.rs` on a real process; control `failed-accept-ends-the-guardian` | A thread that cannot start within a minute of the start is fatal |
-| `SPN-39`, `DUR-31` repeated Escape broadcast | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_only_the_window_ends_an_escape`, `revision5_settled_blocks_hot`; `drills`; controls `settlement-ends-an-escape`, `lost-escape-abandoned` | After a reorganization the broadcast waits for a new full scan. No terminal mark on conflicting candidates |
+| `STO-4`, `ADR-0032` decision 5: latch before persistence, claim after reserving workers | `policy-node::rev5::runtime` | `drills`; controls `lockdown-latch-not-published`, `claim-precedes-worker-start` | Crash durability is untested |
+| `STO-13`: a shortage during serving is retried | `policy-node::rev5`, `rev5::transport::Trouble` | `drills`; `guardian_start.rs` on a real process; control `failed-accept-ends-the-guardian` | A connection may be dropped during a thread shortage |
+| `SPN-39`, `DUR-31` repeated Escape broadcast | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_only_the_window_ends_an_escape`, `revision5_settled_blocks_hot`; `drills`; controls `settlement-ends-an-escape`, `lost-escape-abandoned`, `non-due-escape-gets-backend-work` | After a reorganization the broadcast waits for a new full scan. No terminal mark on conflicting candidates |
 | `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | |
-| `OPR-50`, `OPR-82` Operator scan | `policy-btc::inventory`, `policy-operator::watch` | `scripted`; `policy-operator/tests/watch.rs`; control `operator-skips-the-merkle-root` | `watch` only, without evidence for single coins |
+| `OPR-50` Operator backend framing and deadlines | `policy-btc::BitcoinRpcClient`, `policy-btc::scan` | `tests`; live Core `drills`; control `operator-accepts-a-framed-prefix` | Backend exchanges only |
+| `OPR-82` Operator inventory and tip bracket | `policy-btc::inventory`, `policy-operator::watch` | `scripted`; `policy-operator/tests/watch.rs`; controls `operator-skips-the-merkle-root`, `third-bracket-refuses-a-new-tip` | `watch` only, without evidence for single coins |

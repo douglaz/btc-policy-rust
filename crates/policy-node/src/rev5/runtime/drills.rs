@@ -670,8 +670,27 @@ fn a_failed_claim_leaves_no_wal() {
             !own.join("policy.wal").exists(),
             "the failed claim consumed the WAL path"
         );
+        assert_eq!(std::fs::read_dir(own).unwrap().count(), 1);
         rustix::fs::removexattr(config, GENERATION).unwrap();
-        prepare(held, own, config, false).unwrap()
+        rustix::fs::setxattr(config, LOCKDOWN, b"1", rustix::fs::XattrFlags::REPLACE).unwrap();
+        let ready = prepare(held, own, config, false).unwrap();
+        assert!(ready.state.locked.load(Ordering::Acquire));
+        assert!(
+            ready
+                .state
+                .engine
+                .step(
+                    &Command {
+                        kind: "tick".into(),
+                        ..Command::default()
+                    },
+                    false
+                )
+                .unwrap()
+                .locked_down
+        );
+        assert_eq!(ready.state.wal.next_seq(), 1);
+        ready
     });
 }
 
@@ -721,7 +740,7 @@ fn a_failing_listener_ends_no_guardian() {
 }
 
 fn check_escape_pass(extra_due: bool) {
-    let visible = Arc::new(Mutex::new(String::new()));
+    let visible = Arc::new(Mutex::new(BTreeSet::new()));
     let checked = Arc::new(Mutex::new(Vec::new()));
     let (shown, asked) = (Arc::clone(&visible), Arc::clone(&checked));
     let rpc = backend(Arc::new(move |method, params| {
@@ -732,7 +751,7 @@ fn check_escape_pass(extra_due: bool) {
             "getmempoolentry" => {
                 let id = params[0].as_str().unwrap().to_owned();
                 asked.lock().unwrap().push(id.clone());
-                if id == *shown.lock().unwrap() {
+                if shown.lock().unwrap().contains(&id) {
                     Ok(json!({}))
                 } else {
                     Err(-5)
@@ -745,12 +764,14 @@ fn check_escape_pass(extra_due: bool) {
     let runtime = &federation.members[0].0;
     let now = wall() - DURESS;
     let mut state = runtime.state();
+    let mut txids = Vec::new();
     for (index, id) in ["a", "b"].into_iter().enumerate() {
         let coin = (COIN.0, index as u32, COIN.2);
         let (psbt, txid) = federation.psbt(coin, &federation.escape, ESCAPE_FEE);
         if index == 1 {
-            *visible.lock().unwrap() = txid;
+            visible.lock().unwrap().insert(txid.clone());
         }
+        txids.push(txid);
         let spend = Spend::decode(&psbt, &federation.vault).unwrap();
         let admit = Command {
             now,
@@ -778,12 +799,26 @@ fn check_escape_pass(extra_due: bool) {
             .insert(id.into(), Candidate::new(spend, now + 300, true, 0));
     }
     drop(state);
-    let _ = runtime.release_pass(&mut MempoolRead::default());
+    let mut mempool = MempoolRead::default();
+    let _ = runtime.release_pass(&mut mempool);
     assert!(
         runtime.state().candidates["b"].settled,
         "a due Escape must be reached"
     );
-    assert_eq!(checked.lock().unwrap().len(), if extra_due { 2 } else { 1 });
+    if extra_due {
+        assert_eq!(*checked.lock().unwrap(), txids);
+    } else {
+        assert_eq!(checked.lock().unwrap().first(), txids.get(1));
+        visible.lock().unwrap().insert(txids.remove(0));
+        until(2, "a visible Escape that is no longer due settles", || {
+            runtime.release_pass(&mut mempool).unwrap();
+            let tick = runtime
+                .state()
+                .apply(&runtime.command("tick"), false)
+                .unwrap();
+            tick.pending.is_empty().then_some(())
+        });
+    }
 }
 
 #[test]
@@ -1004,7 +1039,9 @@ fn live_bitcoind_a_long_scan_ends_in_a_current_cache_and_a_confirmed_escape() {
         limits: LIMITS,
         say: &mut |_| (),
         stage: &|_| (),
-    }.read().unwrap();
+    }
+    .read()
+    .unwrap();
     assert_eq!(inventory.anchor.height, 173);
     assert!(inventory.coins.is_empty());
 }

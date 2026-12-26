@@ -116,11 +116,11 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::a_start_short_of_threads_can_be_repeated",
     ),
     (
-        "lockdown-delayed-by-persistence",
+        "lockdown-latch-not-published",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
         "            self.locked.store(true, Ordering::Release);",
-        "            // Delay the RAM latch until after persistence.",
+        "            // Omit the published RAM latch.",
         "rev5::runtime::drills::lockdown_is_visible_before_policy_persistence",
     ),
     (
