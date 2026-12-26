@@ -47,7 +47,9 @@ SYNC_STATES = {"ready", "stalled", "scanning", "catching_up", "never_synced"}
 def check_health(health, locked, wallet=None):
     """The reference kit's check, with `vault_chain_sync` optional: not every build serves it."""
     health = dict(health)
-    sync = health.pop("vault_chain_sync", None)
+    sync = health.get("vault_chain_sync")
+    if "vault_chain_sync" not in node.HEALTH:
+        health.pop("vault_chain_sync", None)
     base_check(health, locked, wallet=wallet)
     if sync is not None:
         assert set(sync) == {"state", "percent", "automatic_escape_chain_ready"}, sync
@@ -81,7 +83,7 @@ class Core(journey.Core):
         self("createwallet", "miner")
         self.address = self("getnewaddress", wallet="miner")
         self.mine(101)
-        version = subprocess.check_output([BITCOIND, "-version"], text=True).splitlines()[0]
+        version = subprocess.check_output([*self.command(), "-version"], text=True).splitlines()[0]
         journey.log(version)
 
 
