@@ -816,9 +816,13 @@ fn check_escape_pass(extra_due: bool) {
             };
             assert_eq!(state.apply(&receipt, true).unwrap().code, "known");
         }
-        state
-            .candidates
-            .insert(id.into(), Candidate::new(spend, now + 300, true, 0));
+        let candidate = Candidate::new(spend, now + 300, true, 0);
+        let material = EscapeMaterial {
+            spend: Arc::clone(&candidate.spend),
+            selected: false,
+        };
+        Arc::make_mut(&mut state.escape_history).insert(id.into(), material);
+        state.candidates.insert(id.into(), candidate);
     }
     drop(state);
     let mut mempool = MempoolRead::default();
@@ -827,6 +831,9 @@ fn check_escape_pass(extra_due: bool) {
         runtime.state().candidates["b"].settled,
         "a due Escape must be reached"
     );
+    // "b" is resident and only settles here. "a" is due only with its holder quorum.
+    let selected = |id: &str| runtime.state().escape_history[id].selected;
+    assert_eq!((selected("a"), selected("b")), (extra_due, true));
     if extra_due {
         checked.lock().unwrap().dedup();
         assert_eq!(*checked.lock().unwrap(), txids);
@@ -1180,7 +1187,7 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
             .next()
             .expect("the accepted Escape has a retained slot");
         assert_eq!(slot.spend.tx.txid_display_hex(), txid);
-        assert_eq!(slot.selected, pin == DURESS_PIN);
+        assert!(!slot.selected, "only Lockdown selects");
         assert!(materials.next().is_none());
     }
 }
@@ -1309,6 +1316,10 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
                     "scriptPubKey": {"hex": hex::encode(&*paid.lock().unwrap())}}),
                 )
             }
+            "gettxout" if status.1 && params[2] == false => Ok(
+                json!({"value": 0.0001, "coinbase": false, "confirmations": 2,
+                    "scriptPubKey": {"hex": hex::encode(&*paid.lock().unwrap())}}),
+            ),
             "gettxout" => Ok(Value::Null),
             "gettxspendingprevout" => Ok(
                 json!([{"txid": params[0][0]["txid"], "vout": params[0][0]["vout"],
@@ -1422,6 +1433,11 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
         assert!(!counts.contains_key(&("getmempoolentry".into(), left)));
         assert!(!counts.contains_key(&("getmempoolentry".into(), right.clone())));
         assert!(!counts.keys().any(|(method, _)| method == "getrawmempool"));
+        let deposit = ("getrawtransaction".into(), COIN.0.into());
+        assert!(
+            !counts.contains_key(&deposit),
+            "a deposit has no size bound"
+        );
     }
     let (view, ()) = try_view().ok().unwrap();
     let move_ancestor = || {

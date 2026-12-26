@@ -61,13 +61,13 @@ RUST_CONTROLS = [
         "                    command.escape.clone(),\n"
         "                    EscapeMaterial {\n"
         "                        spend: Arc::clone(&escape.spend),\n"
-        "                        selected: command.pin == 2,\n"
+        "                        selected: false,\n"
         "                    },\n"
         "                );",
         "                if command.pin == 2 {\n"
         "                    Arc::make_mut(&mut state.escape_history).insert(\n"
         "                        command.escape.clone(),\n"
-        "                        EscapeMaterial { spend: Arc::clone(&escape.spend), selected: true },\n"
+        "                        EscapeMaterial { spend: Arc::clone(&escape.spend), selected: false },\n"
         "                    );\n"
         "                }",
         "rev5::runtime::drills::both_pin_paths_retain_the_same_escape_material_slot",
@@ -91,8 +91,8 @@ RUST_CONTROLS = [
         "replacement-treats-an-absent-parent-as-confirmed",
         "policy-node",
         "policy-node/src/rev5/runtime/view.rs",
-        "Presence::Confirmed => continue,",
-        "Presence::Confirmed | Presence::Absent => continue,",
+        "if reads.0.get(&Query::Resident(txid.clone())) != Some(&Fact::Resident(true)) {",
+        "if !reads.0.contains_key(&Query::Resident(txid.clone())) {",
         "rev5::runtime::drills::named_ancestry_reuses_the_diamond_and_proves_refresh_replacement",
     ),
     (

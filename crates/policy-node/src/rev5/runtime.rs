@@ -1017,7 +1017,7 @@ impl Runtime {
                     command.escape.clone(),
                     EscapeMaterial {
                         spend: Arc::clone(&escape.spend),
-                        selected: command.pin == 2,
+                        selected: false,
                     },
                 );
                 state.candidates.insert(command.escape.clone(), escape);
@@ -1715,6 +1715,16 @@ impl Runtime {
                     observe.push((id.clone(), candidate.spend.tx.txid_display_hex()));
                 }
             }
+            if decision.locked_down {
+                // The core selects by holder quorum and by every Carrier of the pair. Take its
+                // whole selection before the first release or settlement of this pass.
+                let materials = Arc::make_mut(&mut state.escape_history);
+                for (id, _) in &work {
+                    if let Some(material) = materials.get_mut(id) {
+                        material.selected = true;
+                    }
+                }
+            }
             (decision.locked_down, work, observe)
         };
         let mut failure = None;
@@ -2078,16 +2088,6 @@ impl Runtime {
                 candidate.partials[input].insert(self.local, der);
             }
             candidate.released = true;
-            if view.pinned.role == Role::Escape {
-                let material = Arc::make_mut(&mut state.escape_history)
-                    .entry(id.into())
-                    .or_insert_with(|| EscapeMaterial {
-                        spend: Arc::clone(&view.pinned.target),
-                        selected: true,
-                    });
-                material.selected = true;
-                view.pinned.escape_history = Arc::clone(&state.escape_history);
-            }
             for body in bodies {
                 self.queue(&mut state, "partial", "", body, decision.release_until);
             }

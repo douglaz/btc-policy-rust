@@ -191,6 +191,7 @@ pub(super) type History = BTreeMap<String, Authorized>;
 #[derive(Clone)]
 pub(super) struct EscapeMaterial {
     pub(super) spend: Arc<Spend>,
+    /// Set from the policy core once Lockdown makes this Escape due.
     pub(super) selected: bool,
 }
 
@@ -293,6 +294,9 @@ impl ReadPlan<'_> {
         Ok(true)
     }
 
+    /// Every parent reached here is unconfirmed, so it must be resident and authorized. An input
+    /// with a confirmed-only prevout ends its branch. That reply holds one output, while the
+    /// deposit that made it can be larger than any reply bound.
     fn ancestry(
         &self,
         reads: &mut Reads,
@@ -300,55 +304,52 @@ impl ReadPlan<'_> {
         mut pending: BTreeSet<String>,
         positive: &BTreeSet<String>,
     ) -> Result<()> {
-        let mut visited = BTreeSet::new();
-        let mut residents = 0;
+        let mut residents = BTreeSet::new();
         while !pending.is_empty() {
+            let named = pending.iter().filter(|txid| !positive.contains(*txid));
             if discover {
-                reads.fetch(
-                    self.rpc,
-                    pending
-                        .iter()
-                        .filter(|txid| !positive.contains(*txid))
-                        .flat_map(|txid| presence(txid)),
-                )?;
+                reads.fetch(self.rpc, named.clone().cloned().map(Query::Resident))?;
             }
-            let level = std::mem::take(&mut pending);
-            for txid in level {
-                if !visited.insert(txid.clone()) {
-                    continue;
+            for txid in named {
+                if reads.0.get(&Query::Resident(txid.clone())) != Some(&Fact::Resident(true)) {
+                    return Err("unconfirmed ancestor is not resident".into());
                 }
-                let status = if positive.contains(&txid) {
-                    Presence::Resident
-                } else {
-                    reads.status(&txid)?
-                };
-                match status {
-                    Presence::Confirmed => continue,
-                    Presence::Absent => {
-                        return Err("ancestor is absent from the active chain and mempool".into())
-                    }
-                    Presence::Resident => {}
-                }
-                residents += 1;
-                if residents > ANCESTORS {
-                    return Err("too many distinct unconfirmed ancestors".into());
-                }
+            }
+            let mut inputs = BTreeSet::new();
+            for txid in std::mem::take(&mut pending) {
                 let parent = self
                     .history
                     .get(&txid)
                     .ok_or("resident ancestor is not authorized")?;
-                for input in &parent.spend.tx.inputs {
-                    let point = Point::input(input);
-                    if self
-                        .history
-                        .get(&point.0)
-                        .is_some_and(|known| known.spend.tx.outputs.get(point.1 as usize).is_none())
-                    {
-                        return Err("ancestor spends an invalid output index".into());
+                inputs.extend(parent.spend.tx.inputs.iter().map(Point::input));
+                residents.insert(txid);
+            }
+            if residents.len() > ANCESTORS {
+                return Err("too many distinct unconfirmed ancestors".into());
+            }
+            if discover {
+                let confirmed = inputs
+                    .iter()
+                    .cloned()
+                    .map(|point| Query::Coin(point, false));
+                reads.fetch(self.rpc, confirmed)?;
+            }
+            for point in inputs {
+                if let Some(coin) = reads.coin(&point, false)? {
+                    if coin.confirmations == 0 {
+                        return Err("confirmed-only output was unconfirmed".into());
                     }
-                    if !visited.contains(&point.0) {
-                        pending.insert(point.0);
-                    }
+                    continue;
+                }
+                if self
+                    .history
+                    .get(&point.0)
+                    .is_some_and(|known| known.spend.tx.outputs.get(point.1 as usize).is_none())
+                {
+                    return Err("ancestor spends an invalid output index".into());
+                }
+                if !residents.contains(&point.0) {
+                    pending.insert(point.0);
                 }
             }
         }
