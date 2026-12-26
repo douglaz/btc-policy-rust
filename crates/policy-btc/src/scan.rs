@@ -299,11 +299,16 @@ impl<C: Pending> Scan<C> {
         say: &mut dyn FnMut(String),
     ) -> Option<Result<Value, BtcError>> {
         let error = match reply {
-            Ok(value) if value["success"] == true => {
-                self.reset();
-                return Some(Ok(value));
-            }
-            Ok(_) => BtcError::Protocol(STOPPED.into()),
+            Ok(value) => match value["success"].as_bool() {
+                Some(true) => {
+                    self.reset();
+                    return Some(Ok(value));
+                }
+                Some(false) => BtcError::Protocol(STOPPED.into()),
+                None => {
+                    BtcError::Protocol("the full scan reply lacks a boolean success field".into())
+                }
+            },
             Err(BtcError::Rpc { code: -8, .. }) => {
                 let delay = self.wait(now, true, false);
                 say(format!(

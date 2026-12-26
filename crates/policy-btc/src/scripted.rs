@@ -50,6 +50,8 @@ enum End {
     /// The scan ends and the connection stays open and silent.
     Silent,
     Fail,
+    Malformed,
+    MissingSuccess,
 }
 
 const fn plan(secs: u64, stuck: u64, end: End) -> Plan {
@@ -113,6 +115,8 @@ impl Pending for Call {
             }
             End::Reply if done => Some(Ok(scan.result.clone())),
             End::Fail if done => Some(Ok(json!({"success": false}))),
+            End::Malformed if done => Some(Ok(json!({"success": "false"}))),
+            End::MissingSuccess if done => Some(Ok(json!({}))),
             _ => None,
         }
     }
@@ -1209,4 +1213,22 @@ fn a_new_tip_after_the_third_bracket_earns_a_bracket() {
         (world.count("start"), said.matches("are discarded").count()),
         (1, 3)
     );
+}
+
+#[test]
+fn a_malformed_scan_reply_is_not_a_stopped_scan() {
+    for end in [End::Malformed, End::MissingSuccess] {
+        let world = World::new(4);
+        world.plans.borrow_mut().push_back(plan(1, 100, end));
+        let (result, _) = operate(&world);
+        assert!(matches!(result, Err(BtcError::Protocol(reason)) if reason.contains("boolean")));
+        assert_eq!(world.count("start"), 1);
+
+        world.plans.borrow_mut().push_back(plan(1, 100, end));
+        let mut guardian = Guardian::new(&world);
+        guardian.run(3);
+        assert!(guardian.said.iter().any(|line| line.contains("boolean")));
+        guardian.run(102);
+        assert!(guardian.matches_chain());
+    }
 }
