@@ -720,6 +720,27 @@ fn a_slow_progress_read_cannot_hold_up_the_walk() {
 }
 
 #[test]
+fn a_second_inactive_scan_does_not_replace_the_held_repair_base() {
+    let world = World::new(6);
+    let mut guardian = Guardian::new(&world);
+    guardian.run(100);
+    let first = world.tip();
+    world.reorg(1, 1);
+    world.fail(move |method, params| {
+        (method == "getblock" && params[0] == first).then(|| lost().unwrap())
+    });
+    guardian.pass();
+    assert_eq!(world.count("start"), 2);
+    world.sleep(secs(101));
+    let second = world.tip();
+    world.reorg(1, 1);
+    world.fail(move |method, params| {
+        (method == "getblock" && params[0] == second).then(|| lost().unwrap())
+    });
+    guardian.pass();
+    assert!(guardian.matches_chain() && world.count("start") == 2);
+}
+#[test]
 fn a_progress_read_from_an_earlier_scan_is_discarded() {
     let world = World::new(4);
     world

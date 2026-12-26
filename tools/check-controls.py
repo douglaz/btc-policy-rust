@@ -80,12 +80,22 @@ RUST_CONTROLS = [
         "escape-view-uses-one-collection",
         "policy-node",
         "policy-node/src/rev5/runtime/view.rs",
-        "if first != second || &after != before {",
-        "if &after != before {",
+        "    let mut first = Reads::default();\n"
+        "    first.fetch(rpc, keys.clone())?;\n"
+        "    let evidence = evidence()?;\n"
+        "    let mut second = Reads::default();\n"
+        "    second.fetch(rpc, keys)?;\n"
+        "    let after = tip(rpc).map_err(|error| error.to_string())?;\n"
+        "    if first != second || &after != before {",
+        "    let evidence = evidence()?;\n"
+        "    let mut second = Reads::default();\n"
+        "    second.fetch(rpc, keys)?;\n"
+        "    let after = tip(rpc).map_err(|error| error.to_string())?;\n"
+        "    if &after != before {",
         "rev5::runtime::drills::changed_observations_or_authority_prevent_egress",
     ),
     (
-        "escape-handoff-accepts-usurped-view",
+        "escape-handoff-accepts-stale-view",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
         "if !view.matches(fresh) || !self.view_matches",
@@ -242,6 +252,14 @@ RUST_CONTROLS = [
         "        if let Some(scan) = &inactive_scan { publish(self.sync(), Some(&Arc::new(scan.clone()))); }\n"
         "        let at = self.cache.as_ref().map(|cache| &cache.anchor);",
         "scripted::a_scan_outside_the_disconnect_limit_is_discarded",
+    ),
+    (
+        "finished-scan-forgets-the-repair-base",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        "let repair_base = self.repair_base.take().or_else(|| inactive_scan.take());",
+        "let repair_base = inactive_scan.take().or_else(|| self.repair_base.take());",
+        "scripted::a_second_inactive_scan_does_not_replace_the_held_repair_base",
     ),
     (
         "disconnect-visits-transactions-forward",

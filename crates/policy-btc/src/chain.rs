@@ -289,6 +289,8 @@ pub struct Refresher<C> {
     scan: Scan<C>,
     /// A complete scan whose block has not been checked yet.
     scanned: Option<Cache>,
+    /// An inactive scan held across an unanswered repair read.
+    repair_base: Option<Cache>,
     cache: Option<Arc<Cache>>,
     /// The cache matches the tip of the last successful tip read.
     current: bool,
@@ -303,6 +305,7 @@ impl<C: Pending> Refresher<C> {
             script: hex::encode(script),
             scan: Scan::new(script, SCAN_LIMIT, limits),
             scanned: None,
+            repair_base: None,
             cache: None,
             current: false,
         }
@@ -352,7 +355,7 @@ impl<C: Pending> Refresher<C> {
             publish(self.sync(), None);
             return (vec![], false);
         };
-        let inactive_scan = match self.collect(backend) {
+        let mut inactive_scan = match self.collect(backend) {
             Ok(scan) => scan,
             Err(error) => {
                 say(format!(
@@ -364,6 +367,7 @@ impl<C: Pending> Refresher<C> {
         let at = self.cache.as_ref().map(|cache| &cache.anchor);
         self.current = at == Some(&tip);
         if self.current {
+            self.repair_base = None;
             publish(self.sync(), self.cache.as_ref());
             self.scan.forgo_retry();
             return (vec![], false);
@@ -371,11 +375,12 @@ impl<C: Pending> Refresher<C> {
         // Remove a disconnected anchor from service before any potentially slow repair work.
         let active = at.is_some_and(|anchor| anchor.active(backend).is_ok_and(|active| active));
         publish(self.sync(), self.cache.as_ref().filter(|_| active));
+        let repair_base = self.repair_base.take().or_else(|| inactive_scan.take());
         let base = self
             .cache
             .as_deref()
             .filter(|_| active)
-            .or(inactive_scan.as_ref())
+            .or(repair_base.as_ref())
             .or(self.cache.as_deref());
         let walked = base
             .ok_or_else(|| bad("no cache"))
@@ -401,8 +406,9 @@ impl<C: Pending> Refresher<C> {
                         BtcError::Protocol(_) | BtcError::Rpc { code: -5, .. }
                     )
                 {
-                    self.scanned = self.scanned.take().or(inactive_scan);
+                    self.repair_base = repair_base;
                 }
+                self.scanned = self.scanned.take().or(inactive_scan);
                 say(format!("the vault cache walk will be retried: {error}"));
                 publish(self.sync(), None);
                 (vec![], false)
