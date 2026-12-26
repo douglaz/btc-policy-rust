@@ -277,6 +277,48 @@ impl BitcoinRpcClient {
         self.call_bounded(method, params, self.response_limit())
     }
 
+    /// Run named calls on one connection, matching replies by id even if reordered.
+    pub fn call_batch(
+        &self,
+        calls: &[(&str, Value)],
+    ) -> Result<Vec<Result<Value, BtcError>>, BtcError> {
+        if calls.is_empty() {
+            return Ok(vec![]);
+        }
+        if self.operator_framing {
+            return Err(BtcError::Protocol(
+                "batch requires guardian RPC framing".into(),
+            ));
+        }
+        let requests: Vec<_> = calls.iter().enumerate().map(|(id, (method, params))| {
+            json!({"jsonrpc": "1.0", "id": id, "method": method, "params": params})
+        }).collect();
+        let reply = self.exchange_payload(
+            self.connect()?,
+            Value::Array(requests),
+            self.response_limit(),
+            true,
+            false,
+        )?;
+        let invalid = || BtcError::Protocol("invalid or incomplete RPC batch".into());
+        let Value::Array(rows) = reply else {
+            return Err(invalid());
+        };
+        let mut results: Vec<_> = (0..calls.len()).map(|_| None).collect();
+        for row in rows {
+            let id = row["id"].as_u64().and_then(|id| usize::try_from(id).ok());
+            let at = id.and_then(|id| results.get_mut(id)).ok_or_else(invalid)?;
+            if at.is_some() {
+                return Err(invalid());
+            }
+            *at = Some(rpc_entry(200, row, invalid));
+        }
+        results
+            .into_iter()
+            .map(|row| row.ok_or_else(invalid))
+            .collect()
+    }
+
     /// `call` with its own response bound.
     pub fn call_bounded(
         &self,
@@ -359,21 +401,32 @@ impl BitcoinRpcClient {
 
     fn exchange(
         &self,
-        mut stream: Timed,
+        stream: Timed,
         method: &str,
         params: Value,
         limit: usize,
         quick: bool,
         trim: bool,
     ) -> Result<Value, BtcError> {
-        let payload = serde_json::to_string(&json!({
+        let request = json!({
             "jsonrpc": "1.0",
             "id": "btc-policy-rust",
             "method": method,
             "params": params
-        }))
-        .map_err(|e| BtcError::Protocol(e.to_string()))?;
+        });
+        self.exchange_payload(stream, request, limit, quick, trim)
+    }
 
+    fn exchange_payload(
+        &self,
+        mut stream: Timed,
+        request: Value,
+        limit: usize,
+        quick: bool,
+        trim: bool,
+    ) -> Result<Value, BtcError> {
+        let batch = request.is_array();
+        let payload = request.to_string();
         let req = Zeroizing::new(format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.wallet_path,
@@ -459,6 +512,10 @@ impl BitcoinRpcClient {
             buf
         };
 
+        if batch && status == 200 {
+            return serde_json::from_slice(&body_bytes)
+                .map_err(|e| BtcError::Protocol(format!("invalid JSON-RPC batch: {e}")));
+        }
         rpc_result(status, &body_bytes)
     }
 
@@ -654,6 +711,14 @@ fn rpc_result(status: u16, body_bytes: &[u8]) -> Result<Value, BtcError> {
         _ => BtcError::Protocol(format!("invalid JSON-RPC response: {e}")),
     })?;
 
+    rpc_entry(status, parsed, refused)
+}
+
+fn rpc_entry(
+    status: u16,
+    mut parsed: Value,
+    refused: impl Fn() -> BtcError,
+) -> Result<Value, BtcError> {
     if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
         let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         let message = err
@@ -667,8 +732,8 @@ fn rpc_result(status: u16, body_bytes: &[u8]) -> Result<Value, BtcError> {
         return Err(refused());
     }
     parsed
-        .get("result")
-        .cloned()
+        .as_object_mut()
+        .and_then(|row| row.remove("result"))
         .ok_or_else(|| BtcError::Protocol("missing result field".into()))
 }
 

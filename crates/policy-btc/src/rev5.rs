@@ -508,7 +508,7 @@ impl Spend {
     }
 }
 
-fn backend_output(value: &Value) -> Result<TxOut, String> {
+pub fn backend_output(value: &Value) -> Result<TxOut, String> {
     Ok(TxOut {
         amount: value
             .get("value")
@@ -549,15 +549,13 @@ pub enum Acceptance {
     Refused,
 }
 
-/// The backend's standalone fee requirement, rounded up to sat/vB.
+/// The backend's standalone fee requirement in sat/kvB.
 pub fn standalone_rate(rpc: &BitcoinRpcClient) -> Result<u64, String> {
     let info = rpc
         .call("getmempoolinfo", json!([]))
         .map_err(|err| err.to_string())?;
     let floor = |field| sats(&info[field]).ok_or("backend did not report a fee floor");
-    Ok(floor("mempoolminfee")?
-        .max(floor("minrelaytxfee")?)
-        .div_ceil(1000))
+    Ok(floor("mempoolminfee")?.max(floor("minrelaytxfee")?))
 }
 
 /// What the backend's mempool would do with a finalized transaction.

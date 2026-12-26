@@ -92,10 +92,11 @@ impl Runtime {
         let mut tower = Watchtower::new(script, self.startup_height);
         while !self.state.is_poisoned() {
             let pass = catch_unwind(AssertUnwindSafe(|| {
+                let authorized = Arc::clone(&self.state().authorized);
                 let (spends, behind) = tower
                     .pass(&self.rpc, &mut say)
                     .map_err(|err| err.to_string())?;
-                self.record(&spends).map(|()| behind)
+                self.record(&spends, Some(&authorized)).map(|()| behind)
             }));
             let behind = match pass {
                 Ok(Ok(behind)) => behind,
@@ -129,16 +130,16 @@ impl Runtime {
 
     /// Alert on vault spends this guardian never accepted (`WTC-17`, `WTC-18`), then settle the
     /// candidates that confirmed.
-    pub(super) fn record(&self, spends: &[VaultSpend]) -> Result<()> {
+    pub(super) fn record(&self, spends: &[VaultSpend], authorized: Option<&History>) -> Result<()> {
         if spends.is_empty() {
             return Ok(());
         }
         let script = hex::encode(&self.checked.vault.script.script_pubkey);
         let mut state = self.state();
-        for spend in spends {
+        for (spend, authorized) in spends.iter().filter_map(|spend| Some((spend, authorized?))) {
             let kind = if spend.recovery {
                 "RECOVERY_PATH_SPEND"
-            } else if !state.authorized.contains(&spend.txid) {
+            } else if !authorized.contains_key(&spend.txid) {
                 "UNRECOGNIZED_SPEND"
             } else {
                 continue;
@@ -154,7 +155,7 @@ impl Runtime {
         let settled: Vec<_> = state
             .candidates
             .iter()
-            .filter(|(_, candidate)| !candidate.settled)
+            .filter(|(_, candidate)| !candidate.settled || candidate.is_escape)
             .filter(|(_, candidate)| {
                 let txid = candidate.spend.tx.txid_display_hex();
                 spends.iter().any(|spend| spend.txid == txid)
@@ -162,7 +163,7 @@ impl Runtime {
             .map(|(id, _)| id.clone())
             .collect();
         for id in settled {
-            self.settle(&mut state, &id)?;
+            self.settle_confirmed(&mut state, &id)?;
         }
         Ok(())
     }

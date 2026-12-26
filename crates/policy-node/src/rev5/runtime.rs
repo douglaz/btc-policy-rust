@@ -41,6 +41,8 @@ use zeroize::Zeroizing;
 #[cfg(test)]
 mod drills;
 mod duties;
+mod view;
+use view::{Authorized, Fresh, History, Pinned, Presence, View};
 
 type Result<T> = std::result::Result<T, String>;
 const RETRY: Duration = Duration::from_millis(300);
@@ -69,13 +71,6 @@ pub(super) struct Ready {
 struct Operator {
     link: OperatorLink,
     tls: Option<Arc<ClientConfig>>,
-}
-
-#[derive(PartialEq, Eq)]
-struct EscapeView {
-    tip: String,
-    mempool_sequence: u64,
-    standalone_rate: u64,
 }
 
 #[derive(Default)]
@@ -389,7 +384,9 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         poisoned: Arc::new(AtomicBool::new(false)),
         outbound: BTreeMap::new(),
         candidates: BTreeMap::new(),
-        authorized: BTreeSet::new(),
+        authorized: Arc::default(),
+        selected: Arc::default(),
+        authority_epoch: 0,
         acceptance_keys: BTreeMap::new(),
         next_acceptance_key: 1,
         sends: VecDeque::new(),
@@ -398,7 +395,6 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         alerts: Vec::new(),
         alert_keys: BTreeSet::new(),
         stale_alerts: BTreeMap::new(),
-        escape_authority: BTreeMap::new(),
     };
     Ok(Ready {
         listener,
@@ -483,7 +479,10 @@ struct State {
     outbound: BTreeMap<u16, TcpStream>,
     candidates: BTreeMap<String, Candidate>,
     /// The txid of every transaction this guardian accepted (`WTC-18`), for the process lifetime.
-    authorized: BTreeSet<String>,
+    authorized: Arc<History>,
+    /// Checked material for Duress selections survives candidate and acceptance expiry.
+    selected: Arc<BTreeMap<String, Arc<Spend>>>,
+    authority_epoch: u64,
     acceptance_keys: BTreeMap<[u8; 32], Vec<AcceptanceKey>>,
     next_acceptance_key: u64,
     sends: VecDeque<Send>,
@@ -493,19 +492,22 @@ struct State {
     alerts: Vec<Value>,
     alert_keys: BTreeSet<(String, String)>,
     stale_alerts: BTreeMap<u16, (u64, u64, usize)>,
-    escape_authority: BTreeMap<String, u64>,
 }
 
 impl State {
-    fn protected_vault_amount(&self, coins: &BTreeMap<String, u64>) -> Option<u64> {
-        coins
-            .values()
-            .chain(
-                self.escape_authority
-                    .iter()
-                    .filter_map(|(coin, amount)| (!coins.contains_key(coin)).then_some(amount)),
-            )
-            .try_fold(0u64, |sum, amount| sum.checked_add(*amount))
+    fn authorize(&mut self, candidate: &Candidate, role: Role) {
+        let spend = Arc::clone(&candidate.spend);
+        let txid = spend.tx.txid_display_hex();
+        Arc::make_mut(&mut self.authorized)
+            .entry(txid)
+            .or_insert(Authorized { spend, role });
+    }
+
+    fn authority_changed(&mut self) {
+        self.authority_epoch = self
+            .authority_epoch
+            .checked_add(1)
+            .expect("authority generation exhausted");
     }
 
     fn poison(&mut self, command: &Command) {
@@ -580,7 +582,14 @@ impl State {
                 .step(command, true)
                 .map_err(|err| err.to_string())
         };
-        commit().inspect_err(|_| self.poison(command))
+        let decision = commit().inspect_err(|_| self.poison(command))?;
+        if matches!(
+            command.kind.as_str(),
+            "admit" | "receipt" | "release" | "settle"
+        ) {
+            self.authority_changed();
+        }
+        Ok(decision)
     }
 }
 
@@ -644,6 +653,7 @@ impl Runtime {
     }
 
     /// The cached coins, if the cache is at this block.
+    #[cfg(test)]
     fn vault_at(&self, anchor: &str) -> Option<Arc<Cache>> {
         let cache = self.vault.lock().expect("vault cache").clone();
         cache.filter(|cache| cache.anchor.hash == anchor)
@@ -991,20 +1001,24 @@ impl Runtime {
             .and_then(|package| package.faults(&decision.code));
         if decision.code == "accepted" {
             let package = package.expect("policy requires a decoded package");
-            for spend in std::iter::once(&package.primary).chain(&package.escape) {
-                state.authorized.insert(spend.tx.txid_display_hex());
-            }
-            if let Some(escape) = package.escape {
-                state.candidates.insert(
-                    command.escape.clone(),
-                    Candidate::new(escape, req.expiry(), true, 0),
-                );
-            }
+            let role = if command.refresh {
+                Role::Refresh
+            } else {
+                Role::Spend
+            };
             let release_after = decision.first_seen + decision.remaining;
-            state.candidates.insert(
-                command.id.clone(),
-                Candidate::new(package.primary, req.expiry(), false, release_after),
-            );
+            let primary = Candidate::new(package.primary, req.expiry(), false, release_after);
+            state.authorize(&primary, role);
+            state.candidates.insert(command.id.clone(), primary);
+            if let Some(escape) = package.escape {
+                let escape = Candidate::new(escape, req.expiry(), true, 0);
+                state.authorize(&escape, Role::Escape);
+                if command.pin == 2 {
+                    Arc::make_mut(&mut state.selected)
+                        .insert(command.escape.clone(), Arc::clone(&escape.spend));
+                }
+                state.candidates.insert(command.escape.clone(), escape);
+            }
         }
         if decision.relay {
             let payload = payload.expect("an oversize request is never relayed");
@@ -1251,7 +1265,12 @@ impl Runtime {
         ) {
             return reject("BAD_PARTIAL_SIG");
         }
-        candidate.partials[input].entry(sender).or_insert(der);
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            candidate.partials[input].entry(sender)
+        {
+            slot.insert(der);
+            state.authority_changed();
+        }
         Ok(Reply::accepted())
     }
 
@@ -1624,32 +1643,34 @@ impl Runtime {
         Ok(())
     }
 
-    fn escape_view(&self) -> Result<EscapeView> {
-        let call = |method, params| self.rpc.call(method, params).map_err(|err| err.to_string());
-        let tip = call("getbestblockhash", json!([]))?;
-        let pool = call("getrawmempool", json!([false, true]))?;
-        Ok(EscapeView {
-            tip: tip.as_str().ok_or("backend tip missing")?.into(),
-            mempool_sequence: pool["mempool_sequence"]
-                .as_u64()
-                .ok_or("backend mempool sequence missing")?,
-            standalone_rate: standalone_rate(&self.rpc)?,
-        })
-    }
-
-    /// Whether the network already shows this transaction, in the mempool or in a block.
-    fn visible(&self, spend: &Spend) -> bool {
-        let txid = spend.tx.txid_display_hex();
-        self.rpc.call("getmempoolentry", json!([txid])).is_ok()
-            || self
-                .rpc
-                .call("getrawtransaction", json!([txid, true]))
-                .is_ok_and(|tx| tx["confirmations"].as_i64().unwrap_or(0) > 0)
+    fn settle_confirmed(&self, state: &mut State, id: &str) -> Result<()> {
+        if let Some(escape) = state
+            .candidates
+            .get(id)
+            .filter(|candidate| candidate.is_escape)
+        {
+            let coins: BTreeSet<_> = outpoints(&escape.spend).into_iter().collect();
+            let conflicts: Vec<_> = state
+                .candidates
+                .iter()
+                .filter(|(_, candidate)| !candidate.is_escape && !candidate.settled)
+                .filter(|(_, candidate)| {
+                    outpoints(&candidate.spend)
+                        .iter()
+                        .any(|coin| coins.contains(coin))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for conflict in conflicts {
+                self.settle(state, &conflict)?;
+            }
+        }
+        self.settle(state, id)
     }
 
     fn release_pass(&self, mempool: &mut MempoolRead) -> Result<()> {
         let spends = std::mem::take(&mut *self.spends.lock().expect("vault spends"));
-        self.record(&spends)?;
+        self.record(&spends, None)?;
         let (locked, work, observe) = {
             let mut state = self.state();
             let now = wall();
@@ -1738,102 +1759,142 @@ impl Runtime {
         Ok(())
     }
 
-    fn release_one(&self, id: &str, spend: &Spend, locked: bool) -> Result<()> {
-        if self.visible(spend) {
-            self.settle(&mut self.state(), id)?;
-            return Ok(());
-        }
-        let escape_view = if locked {
-            Some(self.escape_view()?)
-        } else {
-            None
+    fn release_one(&self, id: &str, spend: &Arc<Spend>, locked: bool) -> Result<()> {
+        let txid = spend.tx.txid_display_hex();
+        let pinned = {
+            let state = self.state();
+            let role = state
+                .authorized
+                .get(&txid)
+                .map_or(if locked { Role::Escape } else { Role::Spend }, |row| {
+                    row.role
+                });
+            Pinned {
+                epoch: state.authority_epoch,
+                target: Arc::clone(spend),
+                history: Arc::clone(&state.authorized),
+                selected: Arc::clone(&state.selected),
+                cache: if locked {
+                    self.vault.lock().expect("vault cache").clone()
+                } else {
+                    None
+                },
+                role,
+            }
         };
-        if spend.verify_prevouts(&self.rpc, locked).is_err() {
-            return Ok(());
-        }
+        let vault = &self.checked.vault.script;
+        let (mut view, rate) = View::prepare(
+            &self.rpc,
+            pinned,
+            &vault.script_pubkey,
+            || !self.poisoned() && self.locked.load(Ordering::Acquire) == locked,
+            |found| {
+                (locked && found == Presence::Absent)
+                    .then(|| standalone_rate(&self.rpc))
+                    .transpose()
+            },
+        )?;
         let mut command = self.command("release");
         command.id = id.into();
         command.present = true;
-        let escape_anchor = if let Some(view) = &escape_view {
-            let vault = &self.checked.vault.script;
-            let fee = u128::from(spend.fee);
-            let rate = u128::from(view.standalone_rate);
-            if (rate * u128::from(spend.lower_vsize(vault))
-                ..rate * u128::from(spend.upper_vsize(vault)))
-                .contains(&fee)
-                || self.escape_view()? != *view
-            {
+        if view.presence != Presence::Absent {
+            let mut state = self.state();
+            if self.view_matches(
+                &state,
+                id,
+                &view,
+                self.vault.lock().expect("vault cache").as_ref(),
+            ) {
+                if view.presence == Presence::Confirmed {
+                    self.settle_confirmed(&mut state, id)?;
+                } else {
+                    self.settle(&mut state, id)?;
+                }
+            }
+            return Ok(());
+        }
+        let below = if let Some(rate) = rate {
+            let fee = u128::from(spend.fee) * 1000;
+            let rate = u128::from(rate);
+            let (lower, upper) = (spend.lower_vsize(vault), spend.upper_vsize(vault));
+            if (rate * u128::from(lower)..rate * u128::from(upper)).contains(&fee) {
                 return Ok(());
             }
-            // Only a cache at the current tip supplies the denominator (`WTC-5`).
-            let Some(cache) = self.vault_at(&view.tip) else {
-                return Ok(());
-            };
-            let Some(amount) = self.state().protected_vault_amount(&cache.coins) else {
+            let Some(amount) = view.amount else {
                 return Ok(());
             };
             command.vault_amount = amount;
             command.escape_amount = self.escape_amount(spend);
             command.fee = spend.fee;
-            command.size = spend.upper_vsize(&self.checked.vault.script);
-            Some(cache.anchor.clone())
+            command.size = upper;
+            fee < rate * u128::from(lower)
         } else {
-            None
+            false
         };
-        let Some(tx) = self.assemble(id, spend, &command, escape_anchor.as_ref())? else {
+        let Some(tx) = self.assemble(id, spend, &command, &mut view)? else {
             return Ok(());
         };
         let raw = hex::encode(tx.serialize_wire());
-        let txid = tx.txid_display_hex();
-        let accepted = acceptance(&self.rpc, &txid, &raw).unwrap_or(Acceptance::Refused);
-        if let Some(view) = &escape_view {
-            if self.escape_view()? != *view {
-                return Ok(());
+        let vsize = (3 * tx.serialize_legacy().len() + raw.len() / 2).div_ceil(4) as u64;
+        let (fresh, accepted) = view.refresh(&self.rpc, || {
+            let verdict = acceptance(&self.rpc, &txid, &raw)?;
+            if locked {
+                let rate = standalone_rate(&self.rpc)?;
+                if below != below_rate(command.fee, vsize, rate)
+                    || u128::from(command.fee)
+                        < u128::from(vsize) * u128::from(self.manifest.escape_feerate_floor)
+                {
+                    return Ok(Acceptance::Refused);
+                }
             }
-        }
+            Ok(verdict)
+        })?;
         match accepted {
-            Acceptance::Accepted => {
-                // The answer given under the lock decides (`SPN-39`). The send may take the
-                // backend a minute, so the lock is free again by then.
-                let fenced = self.fence(&command, escape_anchor.as_ref(), false)?;
+            Acceptance::Accepted if !below => {
+                let fenced = self.fence(&command, &view, &fresh, false)?;
                 if fenced.map(drop).is_some() && self.rpc.send_raw_transaction(&raw).is_ok() {
                     self.settle(&mut self.state(), id)?;
                 }
             }
-            Acceptance::BelowFee => {
-                if let (Some(view), Some(anchor)) = (&escape_view, &escape_anchor) {
-                    command.kind = "export".into();
-                    self.export(id, &tx, raw, &command, anchor, view)?;
-                }
+            Acceptance::BelowFee if below => {
+                command.kind = "export".into();
+                self.export(id, &tx, raw, vsize, &command, (&view, &fresh))?;
             }
-            Acceptance::Refused => {}
+            _ => {}
         }
         Ok(())
     }
 
-    /// A fresh policy check, which fences the finished transaction against a concurrent Duress
-    /// latch and a moved chain. The returned state lock keeps the answer current.
+    fn view_matches(
+        &self,
+        state: &State,
+        id: &str,
+        view: &View,
+        cache: Option<&Arc<Cache>>,
+    ) -> bool {
+        state.authority_epoch == view.pinned.epoch
+            && state
+                .candidates
+                .get(id)
+                .is_some_and(|candidate| Arc::ptr_eq(&candidate.spend, &view.pinned.target))
+            && view
+                .pinned
+                .cache
+                .as_ref()
+                .is_none_or(|pinned| cache.is_some_and(|current| Arc::ptr_eq(pinned, current)))
+    }
+
+    /// Linearize the handoff against the exact local bindings of the fresh closed bracket.
     fn fence(
         &self,
         command: &Command,
-        escape_anchor: Option<&Anchor>,
+        view: &View,
+        fresh: &Fresh,
         write: bool,
     ) -> Result<Option<(MutexGuard<'_, State>, u64)>> {
-        if let Some(anchor) = escape_anchor {
-            let tip = self
-                .rpc
-                .call("getbestblockhash", json!([]))
-                .map_err(|err| err.to_string())?;
-            if tip.as_str() != Some(&anchor.hash) {
-                return Ok(None);
-            }
-        }
         let mut state = self.state();
-        if escape_anchor.is_some_and(|anchor| {
-            self.vault_at(&anchor.hash).is_none_or(|cache| {
-                state.protected_vault_amount(&cache.coins) != Some(command.vault_amount)
-            })
-        }) {
+        let cache = self.vault.lock().expect("vault cache");
+        if !view.matches(fresh) || !self.view_matches(&state, &command.id, view, cache.as_ref()) {
             return Ok(None);
         }
         let mut current = command.clone();
@@ -1850,9 +1911,9 @@ impl Runtime {
         id: &str,
         tx: &BitcoinTx,
         raw: String,
+        vsize: u64,
         command: &Command,
-        anchor: &Anchor,
-        view: &EscapeView,
+        (view, fresh): (&View, &Fresh),
     ) -> Result<()> {
         let Some(operator) = &self.operator else {
             return Ok(());
@@ -1863,13 +1924,12 @@ impl Runtime {
                 .get(id)
                 .is_none_or(|candidate| wall() < candidate.export_after)
         };
-        match self.fence(command, Some(anchor), false)? {
+        match self.fence(command, view, fresh, false)? {
             Some((state, _)) if !waits(&state) => {}
             _ => return Ok(()),
         }
-        let (stripped, total) = (tx.serialize_legacy().len(), raw.len() / 2);
         let parent = Parent {
-            vsize: (3 * stripped + total).div_ceil(4) as u64,
+            vsize,
             fee: command.fee,
             outputs: tx
                 .outputs
@@ -1880,11 +1940,7 @@ impl Runtime {
                 .collect(),
             hex: raw,
         };
-        if parent.outputs.is_empty()
-            || u128::from(parent.fee) >= u128::from(view.standalone_rate) * u128::from(parent.vsize)
-            || u128::from(parent.fee)
-                < u128::from(self.manifest.escape_feerate_floor) * u128::from(parent.vsize)
-        {
+        if parent.outputs.is_empty() {
             return Ok(());
         }
         let txid = tx.txid_display_hex();
@@ -1904,13 +1960,20 @@ impl Runtime {
         };
         let send = || {
             // Recheck the exact parent after the handshake and the operator proof.
-            if acceptance(&self.rpc, &txid, &parent.hex).ok()? != Acceptance::BelowFee
-                || self.escape_view().ok()? != *view
-            {
+            let (fresh, eligible) = view
+                .refresh(&self.rpc, || {
+                    let verdict = acceptance(&self.rpc, &txid, &parent.hex)?;
+                    let rate = standalone_rate(&self.rpc)?;
+                    Ok(verdict == Acceptance::BelowFee
+                        && below_rate(parent.fee, parent.vsize, rate))
+                })
+                .ok()?;
+            if !eligible {
                 return None;
             }
-            let (state, until) = self.fence(command, Some(anchor), true).ok()??;
-            Some((state, send_deadline(until)?))
+            let (state, until) = self.fence(command, view, &fresh, true).ok()??;
+            drop(state);
+            send_deadline(until)
         };
         let delivery = match &operator.tls {
             None => converse(
@@ -1963,18 +2026,11 @@ impl Runtime {
         id: &str,
         spend: &Spend,
         command: &Command,
-        escape_anchor: Option<&Anchor>,
+        view: &mut View,
     ) -> Result<Option<BitcoinTx>> {
         let mut state = self.state();
-        if escape_anchor.is_some_and(|anchor| {
-            self.vault_at(&anchor.hash).is_none_or(|cache| {
-                state.protected_vault_amount(&cache.coins) != Some(command.vault_amount)
-                    || outpoints(spend)
-                        .iter()
-                        .zip(&spend.prevouts)
-                        .any(|(coin, expected)| cache.coins.get(coin) != Some(&expected.amount))
-            })
-        }) {
+        let cache = self.vault.lock().expect("vault cache");
+        if !self.view_matches(&state, id, view, cache.as_ref()) {
             return Ok(None);
         }
         let Some(candidate) = state.candidates.get(id) else {
@@ -1984,6 +2040,8 @@ impl Runtime {
         let mut current = command.clone();
         self.stamp(&mut current);
         let decision = state.apply(&current, initiate)?;
+        view.pinned.epoch = state.authority_epoch;
+        drop(cache);
         if self.poisoned() || decision.code != "release" {
             return Ok(None);
         }
@@ -2017,12 +2075,11 @@ impl Runtime {
                 candidate.partials[input].insert(self.local, der);
             }
             candidate.released = true;
-            if escape_anchor.is_some() {
-                state.escape_authority.extend(
-                    outpoints(spend)
-                        .into_iter()
-                        .zip(spend.prevouts.iter().map(|out| out.amount)),
-                );
+            if view.pinned.role == Role::Escape && !state.selected.contains_key(id) {
+                Arc::make_mut(&mut state.selected)
+                    .entry(id.into())
+                    .or_insert_with(|| Arc::clone(&view.pinned.target));
+                view.pinned.selected = Arc::clone(&state.selected);
             }
             for body in bodies {
                 self.queue(&mut state, "partial", "", body, decision.release_until);
@@ -2058,12 +2115,16 @@ impl Runtime {
 }
 
 /// Prove both ends on one connection, then attempt the parent write on that connection.
-fn converse<S: Read + Write, Guard>(
+fn below_rate(fee: u64, vsize: u64, rate: u64) -> bool {
+    u128::from(fee) * 1000 < u128::from(vsize) * u128::from(rate)
+}
+
+fn converse<S: Read + Write>(
     stream: &mut S,
     mut session: Session<'_>,
     endpoint: &str,
     parent: &Parent,
-    authorize: impl FnOnce() -> Option<(Guard, Instant)>,
+    authorize: impl FnOnce() -> Option<Instant>,
     renew: impl FnOnce(&mut S, Instant),
 ) -> Option<Delivery> {
     let ask = session.request();
@@ -2072,16 +2133,9 @@ fn converse<S: Read + Write, Guard>(
         return None;
     }
     let body = session.export(parent);
-    let (guard, until) = authorize()?;
+    let until = authorize()?;
     renew(stream, until);
-    Some(session.delivery(http::post(
-        stream,
-        endpoint,
-        "/export",
-        false,
-        &body,
-        || drop(guard),
-    )))
+    Some(session.delivery(http::post(stream, endpoint, "/export", false, &body, || {})))
 }
 
 fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
@@ -2304,12 +2358,16 @@ mod tests {
         hex::encode(mac.finalize().into_bytes())
     }
 
-    /// Hand one parent to a stub escape operator, which returns every request it was sent.
-    fn exchange(role: &'static str, send: bool) -> (Option<Delivery>, Vec<(String, Value)>) {
+    /// Start an escape operator that records every request and runs a callback at authentication.
+    pub(super) fn operator_stub(
+        role: &'static str,
+        opened: impl FnOnce() + std::marker::Send + 'static,
+    ) -> (SocketAddr, thread::JoinHandle<Vec<(String, Value)>>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let mut opened = Some(opened);
             let mut seen: Vec<(String, Value)> = Vec::new();
             loop {
                 let mut head = String::new();
@@ -2324,6 +2382,7 @@ mod tests {
                 let body: Value = serde_json::from_slice(&body).unwrap();
                 let answer = "77".repeat(32);
                 let reply = if seen.is_empty() {
+                    opened.take().unwrap()();
                     json!({"answer": answer, "proof": proof(role, &body, &answer)})
                 } else {
                     assert_eq!(body["proof"], proof("node", &body, &answer));
@@ -2335,6 +2394,11 @@ mod tests {
                 let _ = reader.get_mut().write_all((head + &reply).as_bytes());
             }
         });
+        (addr, server)
+    }
+
+    fn exchange(role: &'static str, send: bool) -> (Option<Delivery>, Vec<(String, Value)>) {
+        let (addr, server) = operator_stub(role, || {});
         let link = OperatorLink {
             recipient: 7,
             endpoint: addr.to_string(),
@@ -2359,7 +2423,7 @@ mod tests {
             session,
             &link.endpoint,
             &parent,
-            || send.then(|| ((), Instant::now() + NET_TIMEOUT)),
+            || send.then(|| Instant::now() + NET_TIMEOUT),
             |_, _| {},
         );
         drop(socket);

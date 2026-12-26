@@ -52,9 +52,18 @@ fn backend(answer: Arc<Answer>) -> SocketAddr {
 fn answer_one(mut stream: TcpStream, answer: &Answer) -> Option<()> {
     let body = read_body(&mut BufReader::new(stream.try_clone().ok()?))?;
     let ask: Value = serde_json::from_slice(&body).ok()?;
-    let reply = match answer(ask["method"].as_str()?, &ask["params"])? {
-        Ok(result) => json!({"result": result, "error": null}),
-        Err(code) => json!({"result": null, "error": {"code": code, "message": "refused"}}),
+    let one = |ask: &Value| {
+        let id = &ask["id"];
+        Some(match answer(ask["method"].as_str()?, &ask["params"])? {
+            Ok(result) => json!({"id": id, "result": result, "error": null}),
+            Err(code) => {
+                json!({"id": id, "result": null, "error": {"code": code, "message": "refused"}})
+            }
+        })
+    };
+    let reply = match ask.as_array() {
+        Some(rows) => Value::Array(rows.iter().rev().map(one).collect::<Option<_>>()?),
+        None => one(&ask)?,
     }
     .to_string();
     write!(
@@ -235,7 +244,8 @@ impl Federation {
             let sealed = std::fs::read_to_string(assembly.join(format!("sealed/node-{id}.toml")));
             let config = own.join("node.toml");
             let hole = "REPLACE-ON-THE-GUARDIAN:base64-of-rpcuser:rpcpassword";
-            let text = sealed.unwrap().replace(hole, "dXNlcjpwYXNz");
+            let auth = STANDARD.encode(format!("{CORE_USER}:{CORE_PASSWORD}"));
+            let text = sealed.unwrap().replace(hole, &auth);
             std::fs::write(&config, text).unwrap();
             std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
             let mut ready = setup(&held, &own, &config);
@@ -292,6 +302,10 @@ impl Federation {
 
     /// Submit a Hot spend of one coin with its Escape. Returns the Escape's txid.
     fn submit(&self, coin: Coin, pin: &str) -> String {
+        self.submit_at(coin, pin).0
+    }
+
+    fn submit_at(&self, coin: Coin, pin: &str) -> (String, u64) {
         let (spend, _) = self.psbt(coin, &self.hot, HOT_FEE);
         let (escape, txid) = self.psbt(coin, &self.escape, ESCAPE_FEE);
         let nonce = hex::encode(random::<32>().unwrap());
@@ -304,7 +318,7 @@ impl Federation {
         let reply = http(self.ports[0], "POST", "/sign", body.as_bytes(), 10);
         let reply = reply.expect("a ruling");
         assert!(reply["accepted"].is_object(), "{reply}");
-        txid
+        (txid, reply["accepted"]["first_seen"].as_u64().unwrap())
     }
 
     #[track_caller]
@@ -443,13 +457,15 @@ impl Script {
             }
             "scantxoutset" => json!({"progress": 40}),
             "gettxout" if spent => Value::Null,
-            "gettxout" => json!({"value": 0.1, "confirmations": 5,
+            "gettxout" => json!({"value": 0.1, "confirmations": 5, "coinbase": false,
                 "scriptPubKey": {"hex": *self.vault.lock().unwrap()}}),
             "getbestblockhash" => json!(hash(tip)),
             "getrawmempool" => json!({"txids": [], "mempool_sequence": 1}),
             "getmempoolinfo" => json!({"mempoolminfee": 0.00001, "minrelaytxfee": 0.00001}),
             "getmempoolentry" if ours && self.pooled.load(Ordering::SeqCst) => json!({}),
-            "getrawtransaction" if ours && mined => json!({"confirmations": 1}),
+            "getrawtransaction" if ours && mined => json!({
+                "txid": next, "confirmations": 1, "blockhash": hash(tip)
+            }),
             "testmempoolaccept" => json!([{"txid": next, "allowed": !spent}]),
             "sendrawtransaction" => {
                 while self.silent.load(Ordering::SeqCst) {
@@ -812,6 +828,7 @@ fn check_escape_pass(extra_due: bool) {
         "a due Escape must be reached"
     );
     if extra_due {
+        checked.lock().unwrap().dedup();
         assert_eq!(*checked.lock().unwrap(), txids);
     } else {
         assert_eq!(checked.lock().unwrap().first(), txids.get(1));
@@ -926,9 +943,402 @@ fn a_hot_spend_that_the_network_loses_is_not_sent_again() {
     assert_eq!(script.count("sendrawtransaction"), sent);
 }
 
+/// Start at the same authority boundary as an ordinary due pass, with a proved cache and one
+/// eligible peer share. Leave the background workers parked so each scripted mutation has a
+/// single, reproducible boundary.
+fn due_escape(federation: &Federation, script: &Script) -> Arc<Spend> {
+    let runtime = &federation.members[0].0;
+    *script.vault.lock().unwrap() = hex::encode(&federation.vault.script_pubkey);
+    let (psbt, txid) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
+    *script.next.lock().unwrap() = txid;
+    let mut spend = Spend::decode(&psbt, &federation.vault).unwrap();
+    let coin = policy_btc::rev5::Coin {
+        output: Some(spend.prevouts[0].clone()),
+        age: None,
+    };
+    let rules = Rules {
+        vault: &federation.vault,
+        hot: &runtime.checked.hot,
+        escape: &runtime.checked.escape,
+    };
+    let verdict = spend.check(Role::Escape, &rules, &[coin]);
+    assert!(verdict.early.is_none() && verdict.late.is_none());
+    let mut candidate = Candidate::new(spend, wall() + 300, true, 0);
+    let peer = &federation.members[1].0.held.signing;
+    candidate.partials[0].insert(1, peer.sign(&candidate.spend.digests[0]).unwrap());
+    let spend = candidate.spend.clone();
+    let now = wall() - DURESS - 3;
+    let admit = Command {
+        now,
+        seen: now,
+        expiry: now + 300,
+        pin: 2,
+        present: true,
+        nonce: "nonce".into(),
+        key: "pair".into(),
+        id: "hot".into(),
+        escape: "escape".into(),
+        escape_coins: outpoints(&spend),
+        ..runtime.command("admit")
+    };
+    let mut state = runtime.state();
+    assert_eq!(state.apply(&admit, true).unwrap().code, "accepted");
+    assert_eq!(
+        state
+            .apply(
+                &Command {
+                    kind: "receipt".into(),
+                    peer: Some(1),
+                    ..admit
+                },
+                true
+            )
+            .unwrap()
+            .code,
+        "known"
+    );
+    assert!(
+        state
+            .apply(&runtime.command("tick"), true)
+            .unwrap()
+            .locked_down
+    );
+    state.authorize(&candidate, Role::Escape);
+    state.candidates.insert("escape".into(), candidate);
+    *runtime.vault.lock().unwrap() = Some(Arc::new(Cache {
+        anchor: Anchor {
+            height: 5,
+            hash: script.hash(5),
+        },
+        coins: BTreeMap::from([
+            (format!("{}:0", COIN.0), COIN.2),
+            (format!("{}:1", COIN.0), 1000),
+        ]),
+    }));
+    spend
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drift {
+    None,
+    ClosingCoin,
+    HandoffCoin,
+    HandoffFee,
+    HandoffEpoch,
+    ReservationEpoch,
+    Tip,
+}
+
+fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
+    let script = Arc::new(Script::default());
+    script.tip.store(5, Ordering::SeqCst);
+    let backend_state = Arc::clone(&script);
+    let active = Arc::new(Mutex::new(std::sync::Weak::<Runtime>::new()));
+    let weak = Arc::clone(&active);
+    let changed = AtomicBool::new(false);
+    let fee_reads = AtomicU64::new(0);
+    let sequence = AtomicU64::new(0);
+    let rpc = backend(Arc::new(move |method, params| {
+        let answer = backend_state.answer(method, params);
+        let epoch = || {
+            weak.lock()
+                .unwrap()
+                .upgrade()
+                .unwrap()
+                .state()
+                .authority_changed()
+        };
+        match method {
+            "getrawmempool" => Some(Ok(json!({
+                "txids": (0..unrelated).map(|n| format!("{n:064x}")).collect::<Vec<_>>(),
+                "mempool_sequence": sequence.fetch_add(1, Ordering::SeqCst) * (unrelated > 0) as u64,
+            }))),
+            "getmempoolinfo" => {
+                let read = fee_reads.fetch_add(1, Ordering::SeqCst);
+                if drift == Drift::ReservationEpoch && read == 0 {
+                    epoch();
+                }
+                if drift == Drift::ClosingCoin {
+                    changed.fetch_xor(true, Ordering::SeqCst);
+                }
+                if drift == Drift::Tip {
+                    backend_state.tip.store(6, Ordering::SeqCst);
+                }
+                let fee = if drift == Drift::HandoffFee && changed.load(Ordering::SeqCst) {
+                    0.001
+                } else {
+                    0.00001 + read as f64 * 0.000001
+                };
+                Some(Ok(json!({"mempoolminfee": fee, "minrelaytxfee": 0.00001})))
+            }
+            "gettxout" if params[1] == 1 => {
+                if matches!(drift, Drift::ClosingCoin | Drift::HandoffCoin)
+                    && changed.load(Ordering::SeqCst)
+                {
+                    return Some(Ok(Value::Null));
+                }
+                Some(Ok(
+                    json!({"value": 0.00001, "confirmations": 1, "coinbase": false,
+                    "scriptPubKey": {"hex": *backend_state.vault.lock().unwrap()}}),
+                ))
+            }
+            "testmempoolaccept" => {
+                changed.store(true, Ordering::SeqCst);
+                if drift == Drift::HandoffEpoch {
+                    epoch();
+                }
+                answer
+            }
+            _ => answer,
+        }
+    }));
+    let federation = Federation::prepared(rpc, 2, SLACK);
+    let runtime = &federation.members[0].0;
+    let spend = due_escape(&federation, &script);
+    *active.lock().unwrap() = Arc::downgrade(runtime);
+    let _ = runtime.release_one("escape", &spend, true);
+    assert_eq!(
+        script.count("getrawmempool"),
+        0,
+        "a release queried unrelated residents"
+    );
+    let released = runtime.state().candidates["escape"].released;
+    let sent = script.count("sendrawtransaction") == 1;
+    (
+        ["gettxout", "getmempoolentry", "getrawtransaction"].map(|method| script.count(method)),
+        released,
+        sent,
+    )
+}
+
+#[test]
+fn unrelated_residents_and_arrivals_do_not_change_the_escape_view() {
+    let empty = scripted_view(0, Drift::None);
+    assert!(empty.1 && empty.2);
+    assert_eq!(scripted_view(4096, Drift::None), empty);
+}
+
+#[test]
+fn changed_observations_or_authority_prevent_egress() {
+    for drift in [Drift::ClosingCoin, Drift::ReservationEpoch, Drift::Tip] {
+        let (_, released, sent) = scripted_view(0, drift);
+        assert!(!released && !sent);
+    }
+    for drift in [Drift::HandoffCoin, Drift::HandoffEpoch, Drift::HandoffFee] {
+        let (_, released, sent) = scripted_view(0, drift);
+        assert!(released && !sent);
+    }
+}
+
+#[test]
+fn escape_export_checks_the_exact_fee_after_operator_authentication() {
+    for moved in [false, true] {
+        let script = Arc::new(Script::default());
+        script.tip.store(5, Ordering::SeqCst);
+        let authenticated = Arc::new(AtomicBool::new(false));
+        let opened = Arc::clone(&authenticated);
+        let (endpoint, server) =
+            super::tests::operator_stub("listener", move || opened.store(true, Ordering::SeqCst));
+        let backend_state = Arc::clone(&script);
+        let rpc = backend(Arc::new(move |method, params| match method {
+            "getmempoolinfo" => {
+                let floor = if moved && authenticated.load(Ordering::SeqCst) {
+                    0.00001
+                } else {
+                    0.001
+                };
+                Some(Ok(
+                    json!({"mempoolminfee": floor, "minrelaytxfee": 0.00001}),
+                ))
+            }
+            "testmempoolaccept" => Some(Ok(json!([{
+                "txid": *backend_state.next.lock().unwrap(), "allowed": false,
+                "reject-reason": "mempool min fee not met"
+            }]))),
+            "gettxout" if params[1] == 1 => Some(Ok(Value::Null)),
+            _ => backend_state.answer(method, params),
+        }));
+        let mut federation = Federation::prepared(rpc, 2, SLACK);
+        let runtime = Arc::get_mut(&mut federation.members[0].0).unwrap();
+        runtime.operator = Some(Operator {
+            link: OperatorLink {
+                recipient: 7,
+                endpoint: endpoint.to_string(),
+                credential: Zeroizing::new([0x5a; 32]),
+                tls_key: None,
+            },
+            tls: None,
+        });
+        let spend = due_escape(&federation, &script);
+        let runtime = &federation.members[0].0;
+        let released = runtime.release_one("escape", &spend, true);
+        let _ = TcpStream::connect(endpoint);
+        released.unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), if moved { 1 } else { 2 });
+        assert_eq!(script.count("sendrawtransaction"), 0);
+    }
+}
+
+#[test]
+fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
+    let first: Arc<Mutex<HashMap<(String, String), u64>>> = Arc::default();
+    let trace = Arc::clone(&first);
+    let records = Arc::new(Mutex::new(BTreeMap::<String, (bool, bool)>::new()));
+    let known = Arc::clone(&records);
+    let branch = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let leaves = Arc::clone(&branch);
+    let script = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let paid = Arc::clone(&script);
+    let replaced = Arc::new(Mutex::new(None::<String>));
+    let spender = Arc::clone(&replaced);
+    let rpc = backend(Arc::new(move |method, params| {
+        let id = params[0].as_str().unwrap_or("").to_owned();
+        *trace
+            .lock()
+            .unwrap()
+            .entry((method.into(), id.clone()))
+            .or_default() += 1;
+        let status = *known.lock().unwrap().get(&id).unwrap_or(&(false, false));
+        Some(match method {
+            "getblockchaininfo" => {
+                Ok(json!({"chain": "regtest", "blocks": 5, "bestblockhash": "tip"}))
+            }
+            "getmempoolentry" if status.0 => Ok(json!({})),
+            "getrawtransaction" if status.1 => {
+                Ok(json!({"txid": id, "confirmations": 2, "blockhash": "block"}))
+            }
+            "getrawtransaction" if status.0 => Ok(json!({"txid": id})),
+            "gettxout"
+                if leaves.lock().unwrap().contains(&id) && spender.lock().unwrap().is_none() =>
+            {
+                Ok(
+                    json!({"value": 0.0001, "coinbase": false, "confirmations": 0,
+                    "scriptPubKey": {"hex": hex::encode(&*paid.lock().unwrap())}}),
+                )
+            }
+            "gettxout" => Ok(Value::Null),
+            "gettxspendingprevout" => Ok(
+                json!([{"txid": params[0][0]["txid"], "vout": params[0][0]["vout"],
+                "spendingtxid": *spender.lock().unwrap()}]),
+            ),
+            _ => Err(-5),
+        })
+    }));
+    let federation = Federation::prepared(rpc, 1, SLACK);
+    *script.lock().unwrap() = federation.vault.script_pubkey.clone();
+    let make = |inputs: &[(&str, u32)], n: usize, value: u64| {
+        let inputs = inputs
+            .iter()
+            .map(|(txid, vout)| TxInput::from_display_txid_hex(txid, *vout, 1).unwrap())
+            .collect();
+        let coin = TxOut {
+            amount: 10_000,
+            script_pubkey: federation.vault.script_pubkey.clone(),
+        };
+        let tx = BitcoinTx::new_v2(
+            inputs,
+            vec![
+                TxOut {
+                    amount: value,
+                    ..coin.clone()
+                };
+                n
+            ],
+            0,
+        );
+        let mut psbt = PsbtV0::from_unsigned_tx(&tx);
+        for input in &mut psbt.inputs {
+            input.witness_utxo = Some(coin.clone());
+        }
+        let spend = Spend::decode(&STANDARD.encode(psbt.serialize()), &federation.vault).unwrap();
+        (tx.txid_display_hex(), Arc::new(spend))
+    };
+    let (common, c) = make(&[(COIN.0, 0)], 2, 10_000);
+    let (left, l) = make(&[(&common, 0)], 1, 10_000);
+    let (right, r) = make(&[(&common, 1)], 1, 10_000);
+    let inputs = [(&*left, 0), (&*right, 0)];
+    let (_, target) = make(&inputs, 1, 19_000);
+    let (prior, p) = make(&inputs, 1, 19_500);
+    branch.lock().unwrap().extend([left.clone(), right.clone()]);
+    records.lock().unwrap().extend([
+        (COIN.0.into(), (false, true)),
+        (common.clone(), (true, false)),
+        (left.clone(), (true, false)),
+        (right.clone(), (true, false)),
+        (prior.clone(), (true, false)),
+    ]);
+    let history = Arc::new(BTreeMap::from([
+        (
+            common.clone(),
+            Authorized {
+                spend: c,
+                role: Role::Refresh,
+            },
+        ),
+        (
+            left.clone(),
+            Authorized {
+                spend: l,
+                role: Role::Refresh,
+            },
+        ),
+        (
+            right.clone(),
+            Authorized {
+                spend: r,
+                role: Role::Refresh,
+            },
+        ),
+        (
+            prior.clone(),
+            Authorized {
+                spend: p,
+                role: Role::Refresh,
+            },
+        ),
+    ]));
+    let try_view = || {
+        let pinned = Pinned {
+            epoch: 0,
+            target: Arc::clone(&target),
+            history: Arc::clone(&history),
+            selected: Arc::default(),
+            cache: None,
+            role: Role::Refresh,
+        };
+        let rpc = &federation.members[0].0.rpc;
+        View::prepare(
+            rpc,
+            pinned,
+            &federation.vault.script_pubkey,
+            || true,
+            |_| Ok(()),
+        )
+    };
+    assert!(try_view().is_ok());
+    {
+        let counts = first.lock().unwrap();
+        assert_eq!(counts.get(&("getmempoolentry".into(), common)), Some(&3));
+        assert!(!counts.contains_key(&("getmempoolentry".into(), left)));
+        assert!(!counts.contains_key(&("getmempoolentry".into(), right.clone())));
+        assert!(!counts.keys().any(|(method, _)| method == "getrawmempool"));
+    }
+    *replaced.lock().unwrap() = Some(prior);
+    assert!(try_view().is_ok());
+    records.lock().unwrap().remove(&right);
+    assert!(
+        try_view().is_err(),
+        "a missing replacement parent must refuse"
+    );
+}
+
+const CORE_USER: &str = "user";
+const CORE_PASSWORD: &str = "pass";
+
 struct Core {
     process: std::process::Child,
-    folder: Folder,
+    _folder: Folder,
     address: String,
 }
 
@@ -951,8 +1361,11 @@ impl Core {
                 "-server",
                 "-listen=0",
                 "-txindex",
+                "-checkmempool=0",
                 "-fallbackfee=0.0001",
             ])
+            .arg(format!("-rpcuser={CORE_USER}"))
+            .arg(format!("-rpcpassword={CORE_PASSWORD}"))
             .arg(format!("-rpcport={}", address.rsplit(':').next().unwrap()))
             .arg(format!("-datadir={}", folder.0.display()))
             .stdout(std::process::Stdio::null())
@@ -960,30 +1373,46 @@ impl Core {
             .unwrap();
         let core = Self {
             process,
-            folder,
+            _folder: folder,
             address,
         };
         until(30, "Bitcoin Core", || {
-            core.rpc("")?.get_blockchain_info().ok()
+            core.rpc("").get_blockchain_info().ok()
         });
         core.call("", "createwallet", json!(["miner"]));
         core
     }
 
-    fn rpc(&self, wallet: &str) -> Option<BitcoinRpcClient> {
-        let cookie = self.folder.0.join("regtest/.cookie");
+    fn rpc(&self, wallet: &str) -> BitcoinRpcClient {
         let wallet = Some(wallet).filter(|name| !name.is_empty());
-        BitcoinRpcClient::from_cookie_file(&self.address, &cookie, wallet).ok()
+        BitcoinRpcClient::with_credentials(&self.address, CORE_USER, CORE_PASSWORD, wallet)
     }
 
     #[track_caller]
     fn call(&self, wallet: &str, method: &str, params: Value) -> Value {
-        self.rpc(wallet).unwrap().call(method, params).unwrap()
+        self.rpc(wallet).call(method, params).unwrap()
     }
 
     fn mine(&self, blocks: u64) {
         let to = self.call("miner", "getnewaddress", json!([]));
         self.call("miner", "generatetoaddress", json!([blocks, to]));
+    }
+
+    fn fund(&self, script: &[u8], coins: f64) -> (String, u32) {
+        let script = hex::encode(script);
+        let address = self.call("", "decodescript", json!([script]))["address"].clone();
+        let txid = self.call("miner", "sendtoaddress", json!([address, coins]));
+        let funded = self.call("", "getrawtransaction", json!([txid, true]));
+        let out = funded["vout"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|out| out["scriptPubKey"]["hex"] == script)
+            .unwrap();
+        (
+            txid.as_str().unwrap().to_owned(),
+            out["n"].as_u64().unwrap() as u32,
+        )
     }
 }
 
@@ -992,13 +1421,9 @@ impl Core {
 /// due. The scan ends in a current cache and the Escape confirms.
 #[test]
 fn live_bitcoind_a_long_scan_ends_in_a_current_cache_and_a_confirmed_escape() {
-    if std::env::var("BTC_POLICY_REGTEST_BITCOIND").as_deref() != Ok("1") {
-        return;
-    }
-    let bitcoind = std::env::var("BITCOIND_BIN").unwrap_or_else(|_| "bitcoind".into());
-    let core = Core::start(&bitcoind);
+    let Some(core) = live_core() else { return };
     core.mine(101);
-    let direct = core.rpc("").unwrap();
+    let direct = core.rpc("");
     let (starts, held) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(true)));
     let (count, hold) = (Arc::clone(&starts), Arc::clone(&held));
     let proxy = backend(Arc::new(move |method, params| {
@@ -1070,7 +1495,7 @@ fn live_bitcoind_a_long_scan_ends_in_a_current_cache_and_a_confirmed_escape() {
     federation.until_ready(20);
 
     // The Operator's EOF framing also completes a full scan and bracket on real Core.
-    let rpc = core.rpc("").unwrap().for_operator();
+    let rpc = core.rpc("").for_operator();
     let inventory = policy_btc::inventory::Reader {
         backend: &rpc,
         script: &federation.vault.script_pubkey,
@@ -1083,4 +1508,161 @@ fn live_bitcoind_a_long_scan_ends_in_a_current_cache_and_a_confirmed_escape() {
     .unwrap();
     assert_eq!(inventory.anchor.height, 173);
     assert!(inventory.coins.is_empty());
+}
+
+fn live_core() -> Option<Core> {
+    (std::env::var("BTC_POLICY_REGTEST_BITCOIND").as_deref() == Ok("1")).then(|| {
+        let binary = std::env::var("BITCOIND_BIN").unwrap_or_else(|_| "bitcoind".into());
+        Core::start(&binary)
+    })
+}
+
+/// Core verifies these independent transactions normally. Their P2WSH script evaluates true
+/// and pays only the test traffic, so no wallet signing or mempool test hooks are needed.
+fn traffic_tx(script: &[u8], txid: &str, vout: u32, count: usize, amount: u64) -> BitcoinTx {
+    let mut input = TxInput::from_display_txid_hex(txid, vout, 0xffff_fffd).unwrap();
+    input.witness = vec![vec![0x51]];
+    BitcoinTx::new_v2(
+        vec![input],
+        vec![
+            TxOut {
+                amount,
+                script_pubkey: script.to_vec()
+            };
+            count
+        ],
+        0,
+    )
+}
+
+#[test]
+fn live_bitcoind_escape_with_fifty_thousand_residents_and_arrivals() {
+    use sha2::{Digest, Sha256};
+
+    let Some(core) = live_core() else { return };
+    const SPLITS: usize = 25;
+    const LEAVES: usize = 2000;
+    core.mine(112);
+    let federation = Federation::start(core.address.parse().unwrap(), 2);
+    let (vault, vout) = core.fund(&federation.vault.script_pubkey, 0.1);
+    let script = [&[0, 32][..], &Sha256::digest([0x51])].concat();
+    let (funding, index) = core.fund(&script, 1.65);
+    core.mine(1);
+    let send = |tx: BitcoinTx| {
+        core.call(
+            "",
+            "sendrawtransaction",
+            json!([hex::encode(tx.serialize_wire())]),
+        )
+        .as_str()
+        .unwrap()
+        .to_owned()
+    };
+    let root = send(traffic_tx(&script, &funding, index, SPLITS + 1, 6_300_000));
+    core.mine(1);
+    let splits: Vec<_> = (0..=SPLITS)
+        .map(|index| {
+            let id = send(traffic_tx(&script, &root, index as u32, LEAVES, 3000));
+            if index % 10 == 9 || index == SPLITS {
+                core.mine(1);
+            }
+            id
+        })
+        .collect();
+    let rpc = core.rpc("");
+    for split in &splits[..SPLITS] {
+        for first in (0..LEAVES).step_by(250) {
+            let calls: Vec<_> = (first..first + 250)
+                .map(|n| {
+                    let tx = traffic_tx(&script, split, n as u32, 1, 2700);
+                    (
+                        "sendrawtransaction",
+                        json!([hex::encode(tx.serialize_wire())]),
+                    )
+                })
+                .collect();
+            assert!(rpc
+                .call_batch(&calls)
+                .unwrap()
+                .iter()
+                .all(|reply| reply.is_ok()));
+        }
+    }
+    assert_eq!(
+        core.call("", "getmempoolinfo", json!([]))["size"],
+        SPLITS * LEAVES
+    );
+    federation.until_ready(10);
+    thread::scope(|workers| {
+        let (stop, done) = mpsc::channel::<()>();
+        let split = &splits[SPLITS];
+        let send = &send;
+        let script = &script;
+        let arrivals = workers.spawn(move || {
+            let mut sent = 0;
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                done.recv_timeout(Duration::from_millis(200))
+            {
+                send(traffic_tx(&script, split, sent, 1, 2700));
+                sent += 1;
+            }
+            sent
+        });
+        let (escape, seen) = federation.submit_at((&vault, vout, 10_000_000), DURESS_PIN);
+        let cutoff = seen + DURESS;
+        let observed = until(DURESS + 15, "Escape in the busy Core mempool", || {
+            rpc.call("getmempoolentry", json!([escape]))
+                .ok()
+                .map(|_| wall())
+        });
+        assert!((cutoff..=cutoff + 15).contains(&observed));
+        drop(stop);
+        assert!(arrivals.join().unwrap() >= 5, "traffic ran during Duress");
+        eprintln!(
+            "Escape reached 50,000 residents at T+{} s",
+            observed - cutoff
+        );
+    });
+}
+
+#[test]
+fn live_bitcoind_repairs_a_one_block_reorg_without_a_second_scan() {
+    let Some(core) = live_core() else { return };
+    core.mine(101);
+    let direct = core.rpc("");
+    let starts = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&starts);
+    let proxy = backend(Arc::new(move |method, params| {
+        if method == "scantxoutset" && params[0] == "start" {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        Some(
+            direct
+                .call(method, params.clone())
+                .map_err(|error| match error {
+                    policy_btc::BtcError::Rpc { code, .. } => code,
+                    _ => -1,
+                }),
+        )
+    }));
+    let federation = Federation::start(proxy, 1);
+    federation.until_ready(10);
+    assert!(!federation.health(0).vault_wallet_serving);
+    core.fund(&federation.vault.script_pubkey, 0.1);
+    core.mine(1);
+    let old = core.call("", "getbestblockhash", json!([]));
+    let runtime = &federation.members[0].0;
+    until(10, "cache at the block to disconnect", || {
+        runtime.vault_at(old.as_str().unwrap())
+    });
+    core.call("", "invalidateblock", json!([old]));
+    core.mine(1);
+    let new = core.call("", "getbestblockhash", json!([]));
+    assert_ne!(old, new);
+    let cache = until(10, "cache at the replacement block", || {
+        runtime.vault_at(new.as_str().unwrap())
+    });
+    assert_eq!(cache.coins.values().sum::<u64>(), 10_000_000);
+    federation.until_ready(5);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
 }

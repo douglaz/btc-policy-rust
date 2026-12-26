@@ -54,6 +54,69 @@ def run_control(
 # Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
 RUST_CONTROLS = [
     (
+        "escape-view-reads-the-whole-pool",
+        "policy-node",
+        "policy-node/src/rev5/runtime/view.rs",
+        "    let mut first = Reads::default();\n"
+        "    first.fetch(rpc, keys.clone())?;\n"
+        "    let evidence = evidence()?;",
+        '    let read_pool = || rpc.call("getrawmempool", json!([false, true])).map_err(|e| e.to_string());\n'
+        "    let sequence = read_pool()?[\"mempool_sequence\"].clone();\n"
+        "    let mut first = Reads::default();\n"
+        "    first.fetch(rpc, keys.clone())?;\n"
+        "    let evidence = evidence()?;\n"
+        '    if read_pool()?["mempool_sequence"] != sequence { return Err("pool moved".into()); }',
+        "rev5::runtime::drills::unrelated_residents_and_arrivals_do_not_change_the_escape_view",
+    ),
+    (
+        "replacement-treats-an-absent-parent-as-confirmed",
+        "policy-node",
+        "policy-node/src/rev5/runtime/view.rs",
+        "Presence::Confirmed => continue,",
+        "Presence::Confirmed | Presence::Absent => continue,",
+        "rev5::runtime::drills::named_ancestry_reuses_the_diamond_and_proves_refresh_replacement",
+    ),
+    (
+        "escape-view-uses-one-collection",
+        "policy-node",
+        "policy-node/src/rev5/runtime/view.rs",
+        "if first != second || &after != before {",
+        "if &after != before {",
+        "rev5::runtime::drills::changed_observations_or_authority_prevent_egress",
+    ),
+    (
+        "escape-handoff-accepts-usurped-view",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "if !view.matches(fresh) || !self.view_matches",
+        "if false && !view.matches(fresh) || !self.view_matches",
+        "rev5::runtime::drills::changed_observations_or_authority_prevent_egress",
+    ),
+    (
+        "escape-export-keeps-the-pre-session-fee-class",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "&& below_rate(parent.fee, parent.vsize, rate)",
+        "&& (true || below_rate(parent.fee, parent.vsize, rate))",
+        "rev5::runtime::drills::escape_export_checks_the_exact_fee_after_operator_authentication",
+    ),
+    (
+        "escape-permit-ignores-local-authority-generation",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "state.authority_epoch == view.pinned.epoch",
+        "(state.authority_epoch == view.pinned.epoch || true)",
+        "rev5::runtime::drills::changed_observations_or_authority_prevent_egress",
+    ),
+    (
+        "escape-handoff-keeps-the-old-fee-class",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "below != below_rate(command.fee, vsize, rate)",
+        "false && below != below_rate(command.fee, vsize, rate)",
+        "rev5::runtime::drills::changed_observations_or_authority_prevent_egress",
+    ),
+    (
         "watchtower-starts-at-genesis",
         "policy-btc",
         "policy-btc/src/chain.rs",
@@ -218,7 +281,7 @@ RUST_CONTROLS = [
         "policy-btc/src/chain.rs",
         "if paid.ok_or_else(|| bad(\"block input lacks its previous output\"))? != script {",
         "if paid.unwrap_or_default() != script {",
-        "scripted::the_watchtower_commits_each_pass_from_genesis",
+        "scripted::the_watchtower_starts_near_the_tip_and_commits_each_pass",
     ),
     (
         "operator-skips-the-merkle-root",
