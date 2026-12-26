@@ -1716,8 +1716,8 @@ impl Runtime {
                 }
             }
             if decision.locked_down {
-                // The core selects by holder quorum and by every Carrier of the pair. Take its
-                // whole selection before the first release or settlement of this pass.
+                // The core decides by holder quorum and by the Duress bit of every Carrier of the
+                // pair. Take all its due Escapes before this pass releases or settles one.
                 let materials = Arc::make_mut(&mut state.escape_history);
                 for (id, _) in &work {
                     if let Some(material) = materials.get_mut(id) {

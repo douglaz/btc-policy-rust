@@ -1051,6 +1051,8 @@ enum Drift {
     RecoverCoin,
     HandoffTip,
     Tip,
+    /// Another accepted Escape whose coin is already spent, and whether the core selected it.
+    Retained(bool),
 }
 
 fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
@@ -1152,6 +1154,13 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
     let parent = Spend::decode(&parent, &federation.vault).unwrap();
     let parent = Candidate::new(parent, wall() + 300, false, 0);
     runtime.state().authorize(&parent, Role::Refresh);
+    if let Drift::Retained(selected) = drift {
+        let other = federation.psbt((COIN.0, 3, COIN.2), &federation.escape, ESCAPE_FEE);
+        let spend = Arc::new(Spend::decode(&other.0, &federation.vault).unwrap());
+        let mut state = runtime.state();
+        Arc::make_mut(&mut state.escape_history)
+            .insert("other".into(), EscapeMaterial { spend, selected });
+    }
     *active.lock().unwrap() = Arc::downgrade(runtime);
     let _ = runtime.release_one("escape", &spend, true);
     assert_eq!(
@@ -1173,6 +1182,14 @@ fn unrelated_residents_and_arrivals_do_not_change_the_escape_view() {
     let empty = scripted_view(0, Drift::None);
     assert!(empty.1 && empty.2);
     assert_eq!(scripted_view(4096, Drift::None), empty);
+}
+
+#[test]
+fn a_selected_escape_stays_in_the_protected_value_after_its_coin_is_spent() {
+    let (_, released, sent) = scripted_view(0, Drift::Retained(false));
+    assert!(released && sent);
+    let (_, released, sent) = scripted_view(0, Drift::Retained(true));
+    assert!(!released && !sent);
 }
 
 #[test]
