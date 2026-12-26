@@ -423,6 +423,13 @@ fn lost<T>() -> Option<Result<T, BtcError>> {
     Some(Err(BtcError::Network("timed out".into())))
 }
 
+fn missing<T>() -> Result<T, BtcError> {
+    Err(BtcError::Rpc {
+        code: -5,
+        message: "Block not found".into(),
+    })
+}
+
 /// A refresher on a scripted backend, with every report it published.
 struct Guardian {
     world: Rc<World>,
@@ -633,7 +640,7 @@ fn a_failed_disconnect_or_forward_proof_requires_a_cold_scan() {
             }
             let mut value = world.disconnected.borrow()[&old].clone();
             match fault {
-                "missing" => return lost(),
+                "missing" => return Some(missing()),
                 "prevout" => value["tx"][1]["vin"][0]["prevout"] = Value::Null,
                 "height" => value["height"] = json!(7),
                 _ => return None,
@@ -699,6 +706,22 @@ fn an_unanswered_disconnect_keeps_its_base_while_a_cold_scan_runs() {
         assert_eq!(guardian.state(), SyncState::Ready);
     }
 }
+#[test]
+fn a_scan_whose_repair_is_impossible_is_dropped() {
+    let world = World::new(6);
+    let mut guardian = Guardian::new(&world);
+    guardian.run(100);
+    let old = world.tip();
+    world.reorg(1, 1);
+    world.fail(move |method, params| (method == "getblock" && params[0] == old).then(missing));
+    guardian.pass();
+    world.fail(|_, _| None);
+    guardian.pass();
+    assert_eq!(guardian.state(), SyncState::Scanning);
+    guardian.run(102);
+    assert!(guardian.matches_chain() && world.count("start") == 2);
+}
+
 #[test]
 fn a_slow_progress_read_cannot_hold_up_the_walk() {
     let world = World::new(4);
