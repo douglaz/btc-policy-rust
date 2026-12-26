@@ -679,6 +679,26 @@ fn a_failed_walk_starts_a_scan_that_holds_nothing_up() {
 }
 
 #[test]
+fn an_unanswered_disconnect_keeps_its_base_while_a_cold_scan_runs() {
+    for finished_scan in [false, true] {
+        let world = World::new(6);
+        let mut guardian = Guardian::new(&world);
+        guardian.run(if finished_scan { 100 } else { 102 });
+        let old = world.tip();
+        world.reorg(1, 1);
+        world.fail(move |method, params| {
+            (method == "getblock" && params[0] == old).then(|| lost().unwrap())
+        });
+        guardian.run(3);
+        assert_eq!(world.count("start"), 2);
+        assert_eq!(guardian.state(), SyncState::Scanning);
+        world.fail(|_, _| None);
+        guardian.pass();
+        assert!(guardian.matches_chain());
+        assert_eq!(guardian.state(), SyncState::Ready);
+    }
+}
+#[test]
 fn a_slow_progress_read_cannot_hold_up_the_walk() {
     let world = World::new(4);
     let mut guardian = Guardian::new(&world);
@@ -964,8 +984,49 @@ fn the_watchtower_goes_back_to_the_fork() {
     assert_eq!(found[0].1.len(), 1);
     assert!(found[0].1[0].recovery && found[0].1[0].outpoint == recovery);
 
-    world.reorg(120, 0);
+    // Shorten below the original lookback and confirm a spend in the lowered range.
+    let tip = world.chain.borrow().len() - 1;
+    world.reorg(tip - 20, 0);
+    let coin = world.mine(&VAULT, vec![]);
+    world.mine(&OTHER, vec![pay(&coin, &OTHER)]);
+    world.calls.borrow_mut().clear();
+    let found = watch(&world, &mut tower);
+    assert_eq!(world.count("getblock ["), world.chain.borrow().len());
+    assert_eq!(found[0].1[0].outpoint, coin);
+
+    // A block arriving above the captured tip belongs to the next pass.
+    world.mine(&OTHER, vec![]);
+    let shared = Rc::downgrade(&world);
+    let mut extended = false;
+    world.fail(move |method, _| {
+        if method == "getblock" && !std::mem::replace(&mut extended, true) {
+            shared.upgrade().unwrap().mine(&OTHER, vec![]);
+        }
+        None
+    });
+    assert!(!tower.pass(&world, &mut |_| ()).unwrap().1);
+    world.fail(|_, _| None);
+    world.calls.borrow_mut().clear();
+    watch(&world, &mut tower);
+    assert_eq!(world.count("getblock ["), 1);
+
+    // Inject a panic into the final tip comparison, then exercise the production reset hook.
+    world.mine(&OTHER, vec![]);
+    let at = world.chain.borrow().len() - 1;
+    let mut attempts = 0;
+    world.fail(move |method, params| {
+        if method == "getblockhash" && params[0] == at {
+            attempts += 1;
+            assert!(attempts < 3, "tip comparison panic");
+        }
+        None
+    });
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tower.pass(&world, &mut |_| ())
+    }));
+    assert!(panic.is_err());
     tower.reset();
+    world.fail(|_, _| None);
     world.calls.borrow_mut().clear();
     watch(&world, &mut tower);
     assert_eq!(world.count("getblock ["), world.chain.borrow().len());

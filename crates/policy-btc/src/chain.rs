@@ -393,6 +393,16 @@ impl<C: Pending> Refresher<C> {
                 (spends, !self.current)
             }
             Err(error) => {
+                // A transport failure cannot rule out the completed scan as a repair base.
+                // The new cold scan can run while the next refresh retries this base.
+                if !active
+                    && !matches!(
+                        error,
+                        BtcError::Protocol(_) | BtcError::Rpc { code: -5, .. }
+                    )
+                {
+                    self.scanned = self.scanned.take().or(inactive_scan);
+                }
                 say(format!("the vault cache walk will be retried: {error}"));
                 publish(self.sync(), None);
                 (vec![], false)
@@ -400,8 +410,8 @@ impl<C: Pending> Refresher<C> {
         }
     }
 
-    /// Install a finished scan at its own block. Only proof that the block is not active discards
-    /// it, and a cache that walked further on the same chain stays.
+    /// Install an active scan at its own block, or return an inactive scan for private repair.
+    /// An unanswered check retains the result and a better active cache stays in place.
     fn collect(&mut self, backend: &impl Backend) -> Result<Option<Cache>> {
         let Some(scanned) = &self.scanned else {
             return Ok(None);
