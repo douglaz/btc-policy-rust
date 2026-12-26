@@ -146,6 +146,14 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::changed_observations_or_authority_prevent_egress",
     ),
     (
+        "watchtower-ignores-parent-links",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        'if value["previousblockhash"].as_str() != parent',
+        'if false && value["previousblockhash"].as_str() != parent',
+        "scripted::the_watchtower_retries_the_same_range_after_either_parent_link_fails",
+    ),
+    (
         "watchtower-starts-at-genesis",
         "policy-btc",
         "policy-btc/src/chain.rs",

@@ -1018,14 +1018,31 @@ fn due_escape(federation: &Federation, script: &Script) -> Arc<Spend> {
     spend
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObservedCoin {
+    Cached,
+    Authorized,
+    Target,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoinChange {
+    Missing,
+    Amount,
+    Script,
+    Confirmation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Drift {
     None,
-    ClosingCoin,
-    HandoffCoin,
+    ClosingCoin(ObservedCoin, CoinChange),
+    HandoffCoin(ObservedCoin, CoinChange),
     HandoffFee,
     HandoffEpoch,
     ReservationEpoch,
+    RecoverCoin,
+    HandoffTip,
     Tip,
 }
 
@@ -1035,6 +1052,8 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
     let backend_state = Arc::clone(&script);
     let active = Arc::new(Mutex::new(std::sync::Weak::<Runtime>::new()));
     let weak = Arc::clone(&active);
+    let authorized = Arc::new(Mutex::new(String::new()));
+    let known = Arc::clone(&authorized);
     let changed = AtomicBool::new(false);
     let fee_reads = AtomicU64::new(0);
     let sequence = AtomicU64::new(0);
@@ -1058,8 +1077,11 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
                 if drift == Drift::ReservationEpoch && read == 0 {
                     epoch();
                 }
-                if drift == Drift::ClosingCoin {
+                if matches!(drift, Drift::ClosingCoin(..)) {
                     changed.fetch_xor(true, Ordering::SeqCst);
+                }
+                if drift == Drift::RecoverCoin && read == 0 {
+                    changed.store(true, Ordering::SeqCst);
                 }
                 if drift == Drift::Tip {
                     backend_state.tip.store(6, Ordering::SeqCst);
@@ -1071,21 +1093,44 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
                 };
                 Some(Ok(json!({"mempoolminfee": fee, "minrelaytxfee": 0.00001})))
             }
-            "gettxout" if params[1] == 1 => {
-                if matches!(drift, Drift::ClosingCoin | Drift::HandoffCoin)
+            "gettxout" => {
+                let (source, amount, depth) =
+                    if params[0].as_str() == Some(known.lock().unwrap().as_str()) {
+                        (ObservedCoin::Authorized, 0.00002, 0)
+                    } else if params[1] == 1 {
+                        (ObservedCoin::Cached, 0.00001, 1)
+                    } else {
+                        (ObservedCoin::Target, 0.1, 5)
+                    };
+                let mut reply = json!({"value": amount, "confirmations": depth, "coinbase": false,
+                    "scriptPubKey": {"hex": *backend_state.vault.lock().unwrap()}});
+                if let Drift::ClosingCoin(coin, change) | Drift::HandoffCoin(coin, change) = drift {
+                    if coin == source && changed.load(Ordering::SeqCst) {
+                        match change {
+                            CoinChange::Missing => reply = Value::Null,
+                            CoinChange::Amount => reply["value"] = json!(amount + 0.00000001),
+                            CoinChange::Script => reply["scriptPubKey"]["hex"] = json!("51"),
+                            CoinChange::Confirmation => {
+                                reply["confirmations"] = json!(u8::from(depth == 0))
+                            }
+                        }
+                    }
+                }
+                if drift == Drift::RecoverCoin
+                    && source == ObservedCoin::Cached
                     && changed.load(Ordering::SeqCst)
                 {
-                    return Some(Ok(Value::Null));
+                    reply = Value::Null;
                 }
-                Some(Ok(
-                    json!({"value": 0.00001, "confirmations": 1, "coinbase": false,
-                    "scriptPubKey": {"hex": *backend_state.vault.lock().unwrap()}}),
-                ))
+                Some(Ok(reply))
             }
             "testmempoolaccept" => {
                 changed.store(true, Ordering::SeqCst);
                 if drift == Drift::HandoffEpoch {
                     epoch();
+                }
+                if drift == Drift::HandoffTip {
+                    backend_state.tip.store(6, Ordering::SeqCst);
                 }
                 answer
             }
@@ -1095,6 +1140,11 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
     let federation = Federation::prepared(rpc, 2, SLACK);
     let runtime = &federation.members[0].0;
     let spend = due_escape(&federation, &script);
+    let (parent, txid) = federation.psbt((COIN.0, 2, 2100), &federation.vault.script_pubkey, 100);
+    *authorized.lock().unwrap() = txid;
+    let parent = Spend::decode(&parent, &federation.vault).unwrap();
+    let parent = Candidate::new(parent, wall() + 300, false, 0);
+    runtime.state().authorize(&parent, Role::Refresh);
     *active.lock().unwrap() = Arc::downgrade(runtime);
     let _ = runtime.release_one("escape", &spend, true);
     assert_eq!(
@@ -1137,14 +1187,39 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
 
 #[test]
 fn changed_observations_or_authority_prevent_egress() {
-    for drift in [Drift::ClosingCoin, Drift::ReservationEpoch, Drift::Tip] {
-        let (_, released, sent) = scripted_view(0, drift);
-        assert!(!released && !sent);
+    for coin in [
+        ObservedCoin::Cached,
+        ObservedCoin::Authorized,
+        ObservedCoin::Target,
+    ] {
+        for change in [
+            CoinChange::Missing,
+            CoinChange::Amount,
+            CoinChange::Script,
+            CoinChange::Confirmation,
+        ] {
+            let (_, released, sent) = scripted_view(0, Drift::ClosingCoin(coin, change));
+            assert!(
+                !released && !sent,
+                "opening and closing samples differed for {coin:?} {change:?}"
+            );
+            let (_, released, sent) = scripted_view(0, Drift::HandoffCoin(coin, change));
+            assert!(
+                released && !sent,
+                "handoff observations moved for {coin:?} {change:?}"
+            );
+        }
     }
-    for drift in [Drift::HandoffCoin, Drift::HandoffEpoch, Drift::HandoffFee] {
+    for drift in [Drift::ReservationEpoch, Drift::Tip] {
         let (_, released, sent) = scripted_view(0, drift);
-        assert!(released && !sent);
+        assert!(!released && !sent, "{drift:?}");
     }
+    for drift in [Drift::HandoffEpoch, Drift::HandoffFee, Drift::HandoffTip] {
+        let (_, released, sent) = scripted_view(0, drift);
+        assert!(released && !sent, "{drift:?}");
+    }
+    let (counts, released, sent) = scripted_view(0, Drift::RecoverCoin);
+    assert!(released && sent && counts[0] > scripted_view(0, Drift::None).0[0]);
 }
 
 #[test]
@@ -1315,7 +1390,8 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
             },
         ),
     ]));
-    let try_view = || {
+    let rpc = &federation.members[0].0.rpc;
+    let sample = |between: &dyn Fn()| {
         let pinned = Pinned {
             epoch: 0,
             target: Arc::clone(&target),
@@ -1324,23 +1400,51 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
             cache: None,
             role: Role::Refresh,
         };
-        let rpc = &federation.members[0].0.rpc;
         View::prepare(
             rpc,
             pinned,
             &federation.vault.script_pubkey,
             || true,
-            |_| Ok(()),
+            |_| {
+                between();
+                Ok(())
+            },
         )
     };
+    let try_view = || sample(&|| {});
     assert!(try_view().is_ok());
     {
         let counts = first.lock().unwrap();
-        assert_eq!(counts.get(&("getmempoolentry".into(), common)), Some(&3));
+        assert_eq!(
+            counts.get(&("getmempoolentry".into(), common.clone())),
+            Some(&3)
+        );
         assert!(!counts.contains_key(&("getmempoolentry".into(), left)));
         assert!(!counts.contains_key(&("getmempoolentry".into(), right.clone())));
         assert!(!counts.keys().any(|(method, _)| method == "getrawmempool"));
     }
+    let (view, ()) = try_view().ok().unwrap();
+    let move_ancestor = || {
+        let mut records = records.lock().unwrap();
+        let row = records.get_mut(&common).unwrap();
+        *row = (row.1, row.0);
+    };
+    assert!(sample(&move_ancestor).is_err());
+    records
+        .lock()
+        .unwrap()
+        .insert(common.clone(), (true, false));
+    let (fresh, ()) = view
+        .refresh(rpc, || {
+            records
+                .lock()
+                .unwrap()
+                .insert(common.clone(), (false, true));
+            Ok(())
+        })
+        .unwrap();
+    assert!(!view.matches(&fresh));
+    records.lock().unwrap().insert(common, (true, false));
     *replaced.lock().unwrap() = Some(prior);
     assert!(try_view().is_ok());
     records.lock().unwrap().remove(&right);

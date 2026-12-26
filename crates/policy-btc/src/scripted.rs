@@ -556,13 +556,14 @@ fn a_scan_of_hours_is_published_at_its_own_block_and_then_caught_up() {
 
 #[test]
 fn a_scan_outside_the_disconnect_limit_is_discarded() {
-    for with in [0, 102] {
+    for (with, cached) in [(0, false), (102, false), (102, true)] {
         let world = World::new(103);
         let mut guardian = Guardian::new(&world);
-        guardian.run(50);
+        guardian.run(if cached { 102 } else { 50 });
+        let publications = guardian.caches.len();
         world.reorg(101, with);
         guardian.run(52);
-        assert!(guardian.caches.is_empty());
+        assert_eq!(guardian.caches.len(), publications);
         assert_eq!(world.count("start"), 2);
         guardian.run(101);
         assert!(guardian.matches_chain());
@@ -930,14 +931,14 @@ fn the_watchtower_starts_near_the_tip_and_commits_each_pass() {
     for _ in 0..1_000 {
         world.mine(&OTHER, vec![]);
     }
+    let coin = world.mine(&VAULT, vec![]);
     let startup = world.chain.borrow().len() as u64 - 1;
     let mut tower = Watchtower::new(&VAULT, startup);
-    let coin = world.mine(&VAULT, vec![]);
     let theft = pay(&coin, &OTHER);
     world.mine(&OTHER, vec![theft.clone()]);
     let found = watch(&world, &mut tower);
     assert_eq!(found.len(), 2);
-    assert_eq!(world.count("getblock ["), 147);
+    assert_eq!(world.count("getblock ["), 146);
     assert!(found[0].1.is_empty());
     assert_eq!(found[1].1[0].txid, theft.txid_display_hex());
     assert_eq!(
@@ -964,6 +965,27 @@ fn the_watchtower_starts_near_the_tip_and_commits_each_pass() {
     assert!(tower.pass(&world, &mut |_| ()).is_err());
     world.fail(|_, _| None);
     assert_eq!(watch(&world, &mut tower)[0].1.len(), 1);
+}
+
+#[test]
+fn the_watchtower_retries_the_same_range_after_either_parent_link_fails() {
+    let world = World::new(5);
+    let mut tower = Watchtower::new(&VAULT, 4);
+    watch(&world, &mut tower);
+    let coin = world.mine(&VAULT, vec![]);
+    world.mine(&OTHER, vec![pay(&coin, &OTHER)]);
+    for height in [5, 6] {
+        let mut block = world.verbose(height);
+        block["previousblockhash"] = json!("wrong branch");
+        world.fail(move |method, params| {
+            (method == "getblock" && params[0] == block["hash"]).then(|| Ok(block.clone()))
+        });
+        assert!(tower.pass(&world, &mut |_| ()).is_err());
+    }
+    world.fail(|_, _| None);
+    world.calls.borrow_mut().clear();
+    assert_eq!(watch(&world, &mut tower)[0].1.len(), 1);
+    assert_eq!(world.count("getblock ["), 2);
 }
 
 #[test]
