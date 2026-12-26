@@ -92,10 +92,13 @@ guardian prints a warning at the start and whenever the state
 below changes.
 
 - A scan has no time limit, and blocks that arrive meanwhile are read afterwards.
-  A guardian that has its coins reads new blocks only. It scans again after a
-  reorganization of its last block or a failed block read, and keeps trying to
-  catch up without that scan. Progress reads run separately and each has its own
-  60-second deadline.
+  A guardian that has its coins reads new blocks in groups of up to 32. After
+  a reorganization, it can undo up to 100 blocks from their original transaction
+  and prevout data, then prove the walk on the active branch. A completed scan
+  with a disconnected anchor can seed this repair. Missing proof or a longer
+  disconnect requires a cold scan. After an unanswered read, the guardian can
+  retry from the held inventory while the new scan runs. Progress reads run
+  separately and each has its own 60-second deadline.
 - A scan without progress for ten minutes is reported as stalled. The guardian
   keeps waiting for it. If the connection is lost or the scan ends without a
   reply, it starts another one after 1 to 60 seconds.
@@ -104,12 +107,14 @@ below changes.
   should you: an aborted scan starts from zero.
 - Every other backend call has 60 seconds in total. A failed one is retried.
 
-The watchtower reads the chain separately, from the genesis block, in steps of at
-most 144 blocks. The guardian checks each pass against the captured tip and
-discards spends and settlements from an abandoned fork even if the original tip
-returns during the pass. A restart begins again at genesis. On a long chain it reaches
-recent blocks late, but a guardian also raises alerts for the blocks it reads
-while it keeps its coins current.
+The watchtower starts 144 blocks below the startup tip, or at genesis on a
+shorter chain. It proves ranges of up to 144 blocks and immediately continues
+when it has more to read. A spend confirmed before the start height raises no
+alert on startup. The watchtower rewinds to its highest active anchor after a
+reorganization. If it loses every anchor or a pass panics, it starts again at
+the lower of its startup height and the current lookback. A lowered range can
+include spends below the startup height. This coverage assumes a single
+guardian lifetime and funding after ceremony.
 
 ## Health
 
@@ -120,7 +125,7 @@ any other work hangs.
 | --- | --- |
 | `locked_down` | Lockdown is latched |
 | `last_deadline_tick` | Last second, in steps of 10, at which the Lockdown deadline was checked. If it stops, the guardian has failed closed |
-| `vault_wallet_serving` | Always false: this guardian has no descriptor wallet and reads its coins with scans |
+| `vault_wallet_serving` | Always false. The guardian uses a scan-backed cache |
 | `vault_chain_sync` | The state of the coins, below |
 | `peers` | Delivery report for each other member. Routable endpoints only |
 
@@ -149,10 +154,19 @@ the first broadcast applies again. The guardian checks policy eligibility before
 performing those backend reads. After the window nothing is sent. A separate
 mempool check can still settle a pending pair when the network shows its Escape.
 
-After a reorganization of its last block a guardian needs a new full scan before
-it can send again. On a public chain that scan is likely to outlast the window.
-Bitcoin Core usually returns the transactions of a removed block to its mempool,
-and then no second broadcast is needed.
+Assembly samples named prevouts, transaction membership and any replacement
+spenders in batches. An automatic Escape also reads the watched coins against a
+cache at the sampled tip. The guardian compares two collections bracketed by
+tip reads, and repeats the bracket after slow work before handoff. Unrelated
+mempool arrivals and residents add no fire-time queries. Equal collections can
+miss a fact that changes and returns, and replies across keys can reflect
+different instants. Coverage uses the sampled observations and the guardian's
+retained Escape inputs. The standalone relay requirement is read independently
+for each fee check.
+
+After a reorganization, an Escape that Core has returned to the mempool is
+already visible to the guardian. An absent Escape can be sent again once the
+cache reaches the active tip, including after a bounded disconnect repair.
 
 A Hot spend or a refresh that has been broadcast is not sent again.
 
@@ -175,7 +189,8 @@ differ from the read credential, and `delivery_horizon_secs` must be below
 `combine_slack_secs`. The guardian sends the finalized Escape only inside the
 export window after Lockdown, and only on a connection where the operator has
 proved that it holds the credential. An export is not a broadcast: the guardian
-keeps trying to settle the Escape.
+keeps trying to settle the Escape. It checks the current relay requirement on
+the exact finalized transaction again after operator authentication.
 
 ## Mixed federation test
 
