@@ -1119,6 +1119,23 @@ fn unrelated_residents_and_arrivals_do_not_change_the_escape_view() {
 }
 
 #[test]
+fn both_pin_paths_retain_the_same_escape_material_slot() {
+    for pin in [NORMAL_PIN, DURESS_PIN] {
+        let script = Arc::new(Script::default());
+        let federation = script.federation(SLACK);
+        let txid = federation.submit(COIN, pin);
+        let state = federation.members[0].0.state();
+        let mut materials = state.escape_history.values();
+        let slot = materials
+            .next()
+            .expect("the accepted Escape has a retained slot");
+        assert_eq!(slot.spend.tx.txid_display_hex(), txid);
+        assert_eq!(slot.selected, pin == DURESS_PIN);
+        assert!(materials.next().is_none());
+    }
+}
+
+#[test]
 fn changed_observations_or_authority_prevent_egress() {
     for drift in [Drift::ClosingCoin, Drift::ReservationEpoch, Drift::Tip] {
         let (_, released, sent) = scripted_view(0, drift);
@@ -1303,7 +1320,7 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
             epoch: 0,
             target: Arc::clone(&target),
             history: Arc::clone(&history),
-            selected: Arc::default(),
+            escape_history: Arc::default(),
             cache: None,
             role: Role::Refresh,
         };

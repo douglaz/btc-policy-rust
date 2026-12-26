@@ -188,6 +188,12 @@ pub(super) struct Authorized {
 
 pub(super) type History = BTreeMap<String, Authorized>;
 
+#[derive(Clone)]
+pub(super) struct EscapeMaterial {
+    pub(super) spend: Arc<Spend>,
+    pub(super) selected: bool,
+}
+
 /// Discover the needed keys before taking the two compared collections. Once pinned, any
 /// additional dependency is a refusal. Each discovered query is reused for diamond ancestry.
 struct ReadPlan<'a> {
@@ -354,7 +360,7 @@ pub(super) struct Pinned {
     pub(super) epoch: u64,
     pub(super) target: Arc<Spend>,
     pub(super) history: Arc<History>,
-    pub(super) selected: Arc<BTreeMap<String, Arc<Spend>>>,
+    pub(super) escape_history: Arc<BTreeMap<String, EscapeMaterial>>,
     pub(super) cache: Option<Arc<Cache>>,
     pub(super) role: Role,
 }
@@ -557,7 +563,12 @@ fn protected_value(pinned: &Pinned, cache: &Cache, reads: &Reads, vault: &[u8]) 
             live.insert(point, coin.output.amount);
         }
     }
-    for spend in std::iter::once(&pinned.target).chain(pinned.selected.values()) {
+    let selected = pinned
+        .escape_history
+        .values()
+        .filter(|material| material.selected)
+        .map(|material| &material.spend);
+    for spend in std::iter::once(&pinned.target).chain(selected) {
         for (input, claimed) in spend.tx.inputs.iter().zip(&spend.prevouts) {
             let point = Point::input(input);
             if cache

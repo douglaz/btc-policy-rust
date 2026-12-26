@@ -54,6 +54,25 @@ def run_control(
 # Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
 RUST_CONTROLS = [
     (
+        "duress-alone-allocates-an-escape-history-slot",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "                Arc::make_mut(&mut state.escape_history).insert(\n"
+        "                    command.escape.clone(),\n"
+        "                    EscapeMaterial {\n"
+        "                        spend: Arc::clone(&escape.spend),\n"
+        "                        selected: command.pin == 2,\n"
+        "                    },\n"
+        "                );",
+        "                if command.pin == 2 {\n"
+        "                    Arc::make_mut(&mut state.escape_history).insert(\n"
+        "                        command.escape.clone(),\n"
+        "                        EscapeMaterial { spend: Arc::clone(&escape.spend), selected: true },\n"
+        "                    );\n"
+        "                }",
+        "rev5::runtime::drills::both_pin_paths_retain_the_same_escape_material_slot",
+    ),
+    (
         "escape-view-reads-the-whole-pool",
         "policy-node",
         "policy-node/src/rev5/runtime/view.rs",

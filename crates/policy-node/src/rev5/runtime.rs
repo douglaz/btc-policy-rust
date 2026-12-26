@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 mod drills;
 mod duties;
 mod view;
-use view::{Authorized, Fresh, History, Pinned, Presence, View};
+use view::{Authorized, EscapeMaterial, Fresh, History, Pinned, Presence, View};
 
 type Result<T> = std::result::Result<T, String>;
 const RETRY: Duration = Duration::from_millis(300);
@@ -385,7 +385,7 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         outbound: BTreeMap::new(),
         candidates: BTreeMap::new(),
         authorized: Arc::default(),
-        selected: Arc::default(),
+        escape_history: Arc::default(),
         authority_epoch: 0,
         acceptance_keys: BTreeMap::new(),
         next_acceptance_key: 1,
@@ -480,8 +480,8 @@ struct State {
     candidates: BTreeMap<String, Candidate>,
     /// The txid of every transaction this guardian accepted (`WTC-18`), for the process lifetime.
     authorized: Arc<History>,
-    /// Checked material for Duress selections survives candidate and acceptance expiry.
-    selected: Arc<BTreeMap<String, Arc<Spend>>>,
+    /// Both PIN paths retain the same checked slot through candidate and acceptance expiry.
+    escape_history: Arc<BTreeMap<String, EscapeMaterial>>,
     authority_epoch: u64,
     acceptance_keys: BTreeMap<[u8; 32], Vec<AcceptanceKey>>,
     next_acceptance_key: u64,
@@ -1013,10 +1013,13 @@ impl Runtime {
             if let Some(escape) = package.escape {
                 let escape = Candidate::new(escape, req.expiry(), true, 0);
                 state.authorize(&escape, Role::Escape);
-                if command.pin == 2 {
-                    Arc::make_mut(&mut state.selected)
-                        .insert(command.escape.clone(), Arc::clone(&escape.spend));
-                }
+                Arc::make_mut(&mut state.escape_history).insert(
+                    command.escape.clone(),
+                    EscapeMaterial {
+                        spend: Arc::clone(&escape.spend),
+                        selected: command.pin == 2,
+                    },
+                );
                 state.candidates.insert(command.escape.clone(), escape);
             }
         }
@@ -1773,7 +1776,7 @@ impl Runtime {
                 epoch: state.authority_epoch,
                 target: Arc::clone(spend),
                 history: Arc::clone(&state.authorized),
-                selected: Arc::clone(&state.selected),
+                escape_history: Arc::clone(&state.escape_history),
                 cache: if locked {
                     self.vault.lock().expect("vault cache").clone()
                 } else {
@@ -2075,11 +2078,15 @@ impl Runtime {
                 candidate.partials[input].insert(self.local, der);
             }
             candidate.released = true;
-            if view.pinned.role == Role::Escape && !state.selected.contains_key(id) {
-                Arc::make_mut(&mut state.selected)
+            if view.pinned.role == Role::Escape {
+                let material = Arc::make_mut(&mut state.escape_history)
                     .entry(id.into())
-                    .or_insert_with(|| Arc::clone(&view.pinned.target));
-                view.pinned.selected = Arc::clone(&state.selected);
+                    .or_insert_with(|| EscapeMaterial {
+                        spend: Arc::clone(&view.pinned.target),
+                        selected: true,
+                    });
+                material.selected = true;
+                view.pinned.escape_history = Arc::clone(&state.escape_history);
             }
             for body in bodies {
                 self.queue(&mut state, "partial", "", body, decision.release_until);
