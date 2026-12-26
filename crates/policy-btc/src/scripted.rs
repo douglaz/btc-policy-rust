@@ -781,7 +781,7 @@ fn watch(world: &Rc<World>, tower: &mut Watchtower) -> Vec<(usize, Vec<VaultSpen
 }
 
 #[test]
-fn the_watchtower_commits_each_pass_from_genesis() {
+fn the_watchtower_starts_near_the_tip_and_commits_each_pass() {
     let world = World::new(20);
     let coin = world.mine(&VAULT, vec![]);
     let theft = pay(&coin, &OTHER);
@@ -789,19 +789,18 @@ fn the_watchtower_commits_each_pass_from_genesis() {
     for _ in 0..1_000 {
         world.mine(&OTHER, vec![]);
     }
-    let mut reads = 0;
-    world.fail(move |method, _| {
-        reads += u32::from(method == "getblock");
-        (method == "getblock" && reads % 300 == 0).then(|| lost().unwrap())
-    });
-    let mut tower = Watchtower::new(&VAULT);
+    let startup = world.chain.borrow().len() as u64 - 1;
+    let mut tower = Watchtower::new(&VAULT, startup);
+    let coin = world.mine(&VAULT, vec![]);
+    let theft = pay(&coin, &OTHER);
+    world.mine(&OTHER, vec![theft.clone()]);
     let found = watch(&world, &mut tower);
-    // 1022 blocks in passes of 144, with the failed passes repeated and no committed one.
-    assert_eq!(found.len(), 8);
-    assert!(world.count("getblock [") > 1_022 && world.count("getblock [") < 1_022 + 3 * 144);
-    assert_eq!(found[0].1[0].txid, theft.txid_display_hex());
+    assert_eq!(found.len(), 2);
+    assert_eq!(world.count("getblock ["), 147);
+    assert!(found[0].1.is_empty());
+    assert_eq!(found[1].1[0].txid, theft.txid_display_hex());
     assert_eq!(
-        (found[0].1[0].outpoint.as_str(), found[0].1[0].recovery),
+        (found[1].1[0].outpoint.as_str(), found[1].1[0].recovery),
         (coin.as_str(), false)
     );
     // With no new block a pass reads none.
@@ -829,7 +828,7 @@ fn the_watchtower_commits_each_pass_from_genesis() {
 #[test]
 fn the_watchtower_goes_back_to_the_fork() {
     let world = World::new(201);
-    let mut tower = Watchtower::new(&VAULT);
+    let mut tower = Watchtower::new(&VAULT, 200);
     watch(&world, &mut tower);
     world.reorg(4, 0);
     for _ in 0..5 {
@@ -838,11 +837,11 @@ fn the_watchtower_goes_back_to_the_fork() {
     world.calls.borrow_mut().clear();
     watch(&world, &mut tower);
     assert_eq!(world.count("getblock ["), 5);
-    // Deeper than the cursor remembers: from genesis again.
+    // Deeper than the cursor remembers: use the lower of startup and the new lookback.
     world.reorg(120, 121);
     world.calls.borrow_mut().clear();
     watch(&world, &mut tower);
-    assert_eq!(world.count("getblock ["), 203);
+    assert_eq!(world.count("getblock ["), 147);
 
     // The captured tip is replaced while the pass runs: nothing of the pass counts.
     let recovery = world.mine(&VAULT, vec![]);
@@ -864,6 +863,12 @@ fn the_watchtower_goes_back_to_the_fork() {
     let found = watch(&world, &mut tower);
     assert_eq!(found[0].1.len(), 1);
     assert!(found[0].1[0].recovery && found[0].1[0].outpoint == recovery);
+
+    world.reorg(120, 0);
+    tower.reset();
+    world.calls.borrow_mut().clear();
+    watch(&world, &mut tower);
+    assert_eq!(world.count("getblock ["), world.chain.borrow().len());
 }
 
 /// CNF-89: the captured tip is A, the pass reads B, and A returns for one read of the captured
@@ -900,7 +905,7 @@ fn returning_fork(blocks: usize, returns: usize) {
         }
         None
     });
-    let mut tower = Watchtower::new(&VAULT);
+    let mut tower = Watchtower::new(&VAULT, 2);
     let mut say = |_| ();
     assert!(
         tower.pass(&world, &mut say).is_err(),

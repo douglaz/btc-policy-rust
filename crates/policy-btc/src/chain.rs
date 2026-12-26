@@ -356,14 +356,24 @@ impl<C: Pending> Refresher<C> {
 pub struct Watchtower {
     script: String,
     anchors: VecDeque<Anchor>,
+    start: u64,
+    reset: bool,
 }
 
 impl Watchtower {
-    pub fn new(script: &[u8]) -> Self {
+    pub fn new(script: &[u8], startup_height: u64) -> Self {
         Self {
             script: hex::encode(script),
             anchors: VecDeque::new(),
+            start: startup_height.saturating_sub(PASS),
+            reset: false,
         }
+    }
+
+    /// Discard a cursor whose pass panicked, keeping its original startup boundary.
+    pub fn reset(&mut self) {
+        self.anchors.clear();
+        self.reset = true;
     }
 
     /// Scan at most 144 blocks above the cursor and commit them. Returns their vault spends, and
@@ -374,23 +384,38 @@ impl Watchtower {
         say: &mut dyn FnMut(String),
     ) -> Result<(Vec<VaultSpend>, bool)> {
         let tip = tip(backend)?;
-        while let Some(newest) = self.anchors.back() {
-            if newest.active(backend)? {
+        let mut retained = self.anchors.len();
+        while retained > 0 {
+            if self.anchors[retained - 1].active(backend)? {
                 break;
             }
-            say(format!(
-                "WARNING: block {} at height {} left the active chain: the watchtower goes back",
-                newest.hash, newest.height
-            ));
-            self.anchors.pop_back();
+            retained -= 1;
         }
-        let newest = self.anchors.back();
-        let first = newest.map_or(0, |anchor| anchor.height + 1);
+        let rewound = retained < self.anchors.len();
+        if rewound || self.reset {
+            say(format!(
+                "WARNING: the watchtower restarts below height {}",
+                self.anchors.back().map_or(tip.height, |anchor| anchor.height)
+            ));
+        }
+        let newest = retained.checked_sub(1).map(|index| &self.anchors[index]);
+        let first = match newest {
+            Some(anchor) => anchor.height + 1,
+            None if rewound || self.reset => self.start.min(tip.height.saturating_sub(PASS)),
+            None => self.start,
+        };
         if tip.height < first {
+            self.anchors.truncate(retained);
             return Ok((vec![], false));
         }
         let last = tip.height.min(first + PASS - 1);
-        let parent = newest.map(|anchor| anchor.hash.clone());
+        let parent = match (newest, first.checked_sub(1)) {
+            (Some(anchor), _) => Some(anchor.hash.clone()),
+            (None, Some(height)) => Some(
+                backend.active_hash(height)?.ok_or_else(|| bad("watchtower parent missing"))?,
+            ),
+            (None, None) => None,
+        };
         let blocks = vault_blocks(backend, first, last, parent, &self.script)?;
         if last == tip.height {
             prove_active_end(backend, &blocks)?;
@@ -405,6 +430,8 @@ impl Watchtower {
         } else {
             prove_active_end(backend, &blocks)?;
         }
+        self.anchors.truncate(retained);
+        self.reset = false;
         let mut spends = Vec::new();
         for block in blocks {
             self.anchors.push_back(block.anchor);

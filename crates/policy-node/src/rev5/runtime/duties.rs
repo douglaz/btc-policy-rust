@@ -89,7 +89,7 @@ impl Runtime {
     pub(super) fn watch(&self) {
         let script = &self.checked.vault.script.script_pubkey;
         let mut say = voice();
-        let mut tower = Watchtower::new(script);
+        let mut tower = Watchtower::new(script, self.startup_height);
         while !self.state.is_poisoned() {
             let pass = catch_unwind(AssertUnwindSafe(|| {
                 let (spends, behind) = tower
@@ -104,7 +104,7 @@ impl Runtime {
                     false
                 }
                 Err(_) => {
-                    tower = Watchtower::new(script);
+                    tower.reset();
                     false
                 }
             };

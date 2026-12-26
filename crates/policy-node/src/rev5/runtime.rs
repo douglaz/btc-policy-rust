@@ -52,6 +52,7 @@ pub(super) const START_PATIENCE: Duration = Duration::from_secs(60);
 pub(super) struct Ready {
     listener: TcpListener,
     rpc: BitcoinRpcClient,
+    startup_height: u64,
     manifest: Manifest,
     checked: CheckedManifest,
     network: Network,
@@ -402,6 +403,7 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
     Ok(Ready {
         listener,
         rpc,
+        startup_height: info.blocks,
         manifest,
         checked,
         network,
@@ -590,6 +592,7 @@ struct Runtime {
     /// The memory-hard PIN and Carrier work of every surface.
     pin_work: Arc<Permits>,
     rpc: BitcoinRpcClient,
+    startup_height: u64,
     manifest: Manifest,
     checked: CheckedManifest,
     network: Network,
@@ -2085,6 +2088,7 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
     let Ready {
         listener,
         rpc,
+        startup_height,
         manifest,
         checked,
         network,
@@ -2105,6 +2109,7 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         pending_permits: Permits::new(1),
         pin_work: Permits::new(1),
         rpc,
+        startup_height,
         manifest,
         checked,
         network,

@@ -54,6 +54,22 @@ def run_control(
 # Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
 RUST_CONTROLS = [
     (
+        "watchtower-starts-at-genesis",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        "            None => self.start,",
+        "            None => 0,",
+        "scripted::the_watchtower_starts_near_the_tip_and_commits_each_pass",
+    ),
+    (
+        "watchtower-skips-reset-lookback",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        "None if rewound || self.reset => self.start.min(tip.height.saturating_sub(PASS)),",
+        "None if rewound || self.reset => self.start,",
+        "scripted::the_watchtower_goes_back_to_the_fork",
+    ),
+    (
         "operator-accepts-a-framed-prefix",
         "policy-btc",
         "policy-btc/src/lib.rs",
@@ -177,7 +193,7 @@ RUST_CONTROLS = [
         "policy-btc/src/chain.rs",
         'backend.call_trimmed("getblock"',
         'backend.call("getblock"',
-        "scripted::the_watchtower_commits_each_pass_from_genesis",
+        "scripted::the_watchtower_starts_near_the_tip_and_commits_each_pass",
     ),
     (
         "missing-prevout-skipped",
