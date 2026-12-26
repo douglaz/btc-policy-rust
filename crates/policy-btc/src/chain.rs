@@ -17,7 +17,8 @@ const BLOCK_LIMIT: usize = 32 * 1024 * 1024;
 const SCAN_LIMIT: usize = 64 * 1024 * 1024;
 const WALK: u64 = 32;
 const PASS: u64 = 144;
-const ANCHORS: usize = 101;
+const UNDO: usize = 100;
+const ANCHORS: usize = UNDO + 1;
 
 type Result<T> = std::result::Result<T, BtcError>;
 
@@ -38,7 +39,7 @@ impl Anchor {
     }
 }
 
-fn tip(backend: &impl Backend) -> Result<Anchor> {
+pub fn tip(backend: &impl Backend) -> Result<Anchor> {
     let info = backend.quick("getblockchaininfo", json!([]))?;
     Ok(Anchor {
         height: info["blocks"]
@@ -102,6 +103,34 @@ struct VaultBlock {
     deposits: Vec<(String, u64)>,
 }
 
+fn block_by_hash(backend: &impl Backend, anchor: &Anchor) -> Result<Value> {
+    let value = backend.call_trimmed("getblock", json!([anchor.hash, 3]), BLOCK_LIMIT)?;
+    if value["hash"].as_str() != Some(&anchor.hash)
+        || value["height"].as_u64() != Some(anchor.height)
+    {
+        return Err(bad(
+            "the returned block did not match its requested hash and height",
+        ));
+    }
+    Ok(value)
+}
+
+fn vault_outputs<'a>(
+    tx: &'a Value,
+    script: &'a str,
+) -> Result<impl Iterator<Item = Result<(String, u64)>> + 'a> {
+    let txid = tx["txid"]
+        .as_str()
+        .ok_or_else(|| bad("block transaction id missing"))?;
+    Ok(list(&tx["vout"])?.iter().filter_map(move |output| {
+        (output.pointer("/scriptPubKey/hex").and_then(Value::as_str) == Some(script)).then(|| {
+            let row = output["n"].as_u64().zip(sats(&output["value"]));
+            let (index, amount) = row.ok_or_else(|| bad("invalid vault output"))?;
+            Ok((format!("{txid}:{index}"), amount))
+        })
+    }))
+}
+
 /// Read the active block at `height`, which must follow `parent`. Genesis has no parent.
 fn vault_block(
     backend: &impl Backend,
@@ -112,7 +141,8 @@ fn vault_block(
     let hash = backend
         .active_hash(height)?
         .ok_or_else(|| bad("no block at the watched height"))?;
-    let value = backend.call_trimmed("getblock", json!([hash, 3]), BLOCK_LIMIT)?;
+    let anchor = Anchor { height, hash };
+    let value = block_by_hash(backend, &anchor)?;
     if value["previousblockhash"].as_str() != parent
         || value["confirmations"].as_i64().unwrap_or(0) < 1
     {
@@ -138,19 +168,53 @@ fn vault_block(
                 recovery: witness.iter().rev().nth(1).and_then(Value::as_str) == Some(""),
             });
         }
-        for output in list(&tx["vout"])? {
-            if output.pointer("/scriptPubKey/hex").and_then(Value::as_str) == Some(script) {
-                let row = output["n"].as_u64().zip(sats(&output["value"]));
-                let (index, amount) = row.ok_or_else(|| bad("invalid vault output"))?;
-                deposits.push((format!("{txid}:{index}"), amount));
-            }
+        for deposit in vault_outputs(tx, script)? {
+            deposits.push(deposit?);
         }
     }
     Ok(VaultBlock {
-        anchor: Anchor { height, hash },
+        anchor,
         spends,
         deposits,
     })
+}
+
+/// Undo the disconnected suffix privately, starting with the inventory's own block.
+fn disconnect(backend: &impl Backend, cache: &mut Cache, script: &str) -> Result<()> {
+    for depth in 0..=UNDO {
+        if cache.anchor.active(backend)? {
+            return Ok(());
+        }
+        if depth == UNDO || cache.anchor.height == 0 {
+            break;
+        }
+        let value = block_by_hash(backend, &cache.anchor)?;
+        let parent = text(&value["previousblockhash"])?;
+        for tx in list(&value["tx"])?.iter().rev() {
+            for output in vault_outputs(tx, script)? {
+                cache.coins.remove(&output?.0);
+            }
+            for input in list(&tx["vin"])? {
+                if input.get("coinbase").is_some() {
+                    continue;
+                }
+                let prevout = &input["prevout"];
+                let script_hex = prevout.pointer("/scriptPubKey/hex").and_then(Value::as_str);
+                let (paid, amount) = script_hex
+                    .zip(sats(&prevout["value"]))
+                    .ok_or_else(|| bad("disconnected block input lacks its previous output"))?;
+                if paid == script {
+                    let coin = outpoint(input).ok_or_else(|| bad("invalid disconnected input"))?;
+                    cache.coins.insert(coin, amount);
+                }
+            }
+        }
+        cache.anchor = Anchor {
+            height: cache.anchor.height - 1,
+            hash: parent,
+        };
+    }
+    Err(bad("no active cache ancestor within the disconnect limit"))
 }
 
 /// Read every block from `first` through `last` and prove that they form a contiguous chain.
@@ -283,60 +347,99 @@ impl<C: Pending> Refresher<C> {
                 Err(error) => say(format!("WARNING: unusable full scan: {error}")),
             }
         }
-        if let Err(error) = self.collect(backend) {
-            say(format!(
-                "the scan's block could not be checked yet: {error}"
-            ));
-        }
-        let tip = tip(backend);
-        let at = self.cache.as_ref().map(|cache| &cache.anchor);
-        self.current = tip.as_ref().is_ok_and(|tip| at == Some(tip));
-        publish(self.sync(), self.cache.as_ref());
-        let Ok(tip) = tip else {
+        self.current = false;
+        let Ok(tip) = tip(backend) else {
+            publish(self.sync(), None);
             return (vec![], false);
         };
+        let inactive_scan = match self.collect(backend) {
+            Ok(scan) => scan,
+            Err(error) => {
+                say(format!(
+                    "the scan's block could not be checked yet: {error}"
+                ));
+                None
+            }
+        };
+        let at = self.cache.as_ref().map(|cache| &cache.anchor);
+        self.current = at == Some(&tip);
         if self.current {
+            publish(self.sync(), self.cache.as_ref());
             self.scan.forgo_retry();
             return (vec![], false);
         }
-        let walked = self.walk(backend, &tip);
+        // Remove a disconnected anchor from service before any potentially slow repair work.
+        let active = at.is_some_and(|anchor| anchor.active(backend).is_ok_and(|active| active));
+        publish(self.sync(), self.cache.as_ref().filter(|_| active));
+        let base = self
+            .cache
+            .as_deref()
+            .filter(|_| active)
+            .or(inactive_scan.as_ref())
+            .or(self.cache.as_deref());
+        let walked = base
+            .ok_or_else(|| bad("no cache"))
+            .and_then(|base| self.walk(backend, &tip, base.clone()));
         // Without a cache to walk from, or after a walk that was discarded whole, only a scan
         // helps for certain. The next refresh tries the walk again while it runs.
         if walked.is_err() && self.scanned.is_none() {
             self.scan.want(backend);
         }
-        publish(self.sync(), self.cache.as_ref());
-        let behind = walked.is_ok() && !self.current;
-        (walked.unwrap_or_default(), behind)
+        match walked {
+            Ok((next, spends)) => {
+                self.current = next.anchor == tip;
+                self.cache = Some(Arc::new(next));
+                publish(self.sync(), self.cache.as_ref());
+                (spends, !self.current)
+            }
+            Err(error) => {
+                say(format!("the vault cache walk will be retried: {error}"));
+                publish(self.sync(), None);
+                (vec![], false)
+            }
+        }
     }
 
     /// Install a finished scan at its own block. Only proof that the block is not active discards
     /// it, and a cache that walked further on the same chain stays.
-    fn collect(&mut self, backend: &impl Backend) -> Result<()> {
+    fn collect(&mut self, backend: &impl Backend) -> Result<Option<Cache>> {
         let Some(scanned) = &self.scanned else {
-            return Ok(());
+            return Ok(None);
         };
-        let wins = scanned.anchor.active(backend)?
-            && match self.cache.as_deref().map(|cache| &cache.anchor) {
-                Some(held) if held.height > scanned.anchor.height => !held.active(backend)?,
-                _ => true,
-            };
+        if !scanned.anchor.active(backend)? {
+            return Ok(self.scanned.take());
+        }
+        let wins = match self.cache.as_deref().map(|cache| &cache.anchor) {
+            Some(held) if held.height > scanned.anchor.height => !held.active(backend)?,
+            _ => true,
+        };
         let scanned = self.scanned.take().filter(|_| wins);
         self.cache = scanned.map(Arc::new).or(self.cache.take());
-        Ok(())
+        Ok(None)
     }
 
-    fn walk(&mut self, backend: &impl Backend, tip: &Anchor) -> Result<Vec<VaultSpend>> {
-        let cache = self.cache.as_deref().ok_or_else(|| bad("no cache"))?;
-        let from = cache.anchor.height;
-        if tip.height <= from {
-            return Err(bad("the cached block left the active chain"));
+    fn walk(
+        &self,
+        backend: &impl Backend,
+        tip: &Anchor,
+        mut next: Cache,
+    ) -> Result<(Cache, Vec<VaultSpend>)> {
+        disconnect(backend, &mut next, &self.script)?;
+        let from = next.anchor.height;
+        if from >= tip.height {
+            if next.anchor != *tip || !next.anchor.active(backend)? {
+                return Err(bad("the cache ancestor does not match the captured tip"));
+            }
+            return Ok((next, vec![]));
         }
-        let parent = Some(cache.anchor.hash.clone());
+        let parent = Some(next.anchor.hash.clone());
         let last = tip.height.min(from + WALK);
         let blocks = vault_blocks(backend, from + 1, last, parent, &self.script)?;
         prove_active_end(backend, &blocks)?;
-        let (mut next, mut spends) = (cache.clone(), Vec::new());
+        if last == tip.height && blocks.last().map(|block| &block.anchor) != Some(tip) {
+            return Err(bad("the cache walk did not end at the captured tip"));
+        }
+        let mut spends = Vec::new();
         for block in blocks {
             // A block can create a coin and spend it again, so its deposits come first.
             next.coins.extend(block.deposits);
@@ -346,9 +449,7 @@ impl<C: Pending> Refresher<C> {
             spends.extend(block.spends);
             next.anchor = block.anchor;
         }
-        self.current = next.anchor == *tip;
-        self.cache = Some(Arc::new(next));
-        Ok(spends)
+        Ok((next, spends))
     }
 }
 
@@ -395,7 +496,9 @@ impl Watchtower {
         if rewound || self.reset {
             say(format!(
                 "WARNING: the watchtower restarts below height {}",
-                self.anchors.back().map_or(tip.height, |anchor| anchor.height)
+                self.anchors
+                    .back()
+                    .map_or(tip.height, |anchor| anchor.height)
             ));
         }
         let newest = retained.checked_sub(1).map(|index| &self.anchors[index]);
@@ -412,7 +515,9 @@ impl Watchtower {
         let parent = match (newest, first.checked_sub(1)) {
             (Some(anchor), _) => Some(anchor.hash.clone()),
             (None, Some(height)) => Some(
-                backend.active_hash(height)?.ok_or_else(|| bad("watchtower parent missing"))?,
+                backend
+                    .active_hash(height)?
+                    .ok_or_else(|| bad("watchtower parent missing"))?,
             ),
             (None, None) => None,
         };

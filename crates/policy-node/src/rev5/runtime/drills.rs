@@ -428,7 +428,8 @@ impl Script {
                 let spend = json!({"txid": next, "vout": [], "vin": [{"txid": COIN.0,
                     "vout": COIN.1, "prevout": script, "txinwitness": []}]});
                 let held = Some(spend).filter(|_| mined && height == 6);
-                json!({"previousblockhash": height.checked_sub(1).map(hash), "confirmations": 1,
+                json!({"hash": hash(height), "height": height,
+                    "previousblockhash": height.checked_sub(1).map(hash), "confirmations": 1,
                     "tx": held.into_iter().collect::<Vec<_>>()})
             }
             "scantxoutset" if start => {

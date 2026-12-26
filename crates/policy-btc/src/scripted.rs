@@ -70,6 +70,7 @@ struct World {
     now: Cell<Duration>,
     status_delay: Cell<Duration>,
     chain: RefCell<Vec<Block>>,
+    disconnected: RefCell<BTreeMap<String, Value>>,
     plans: RefCell<VecDeque<Plan>>,
     scan: RefCell<Option<Rc<Running>>>,
     fault: RefCell<Fault>,
@@ -196,10 +197,17 @@ impl World {
                 }
             },
             "getblock" => {
-                let height = chain
-                    .iter()
-                    .position(|block| block.hash == params[0])
-                    .unwrap();
+                let Some(height) = chain.iter().position(|block| block.hash == params[0]) else {
+                    return self
+                        .disconnected
+                        .borrow()
+                        .get(params[0].as_str().unwrap())
+                        .cloned()
+                        .ok_or_else(|| BtcError::Rpc {
+                            code: -5,
+                            message: "block not found".into(),
+                        });
+                };
                 match params[1].as_u64().unwrap() {
                     0 => json!(hex::encode(&chain[height].raw)),
                     _ => {
@@ -233,6 +241,7 @@ impl World {
             status_delay: Cell::new(Duration::ZERO),
             now: Cell::new(secs(1_000)),
             chain: RefCell::default(),
+            disconnected: RefCell::default(),
             plans: RefCell::default(),
             scan: RefCell::default(),
             fault: RefCell::new(Box::new(|_, _| None)),
@@ -309,7 +318,15 @@ impl World {
 
     /// Replace the top `depth` blocks by `with` new ones.
     fn reorg(&self, depth: usize, with: usize) {
-        let kept = self.chain.borrow().len() - depth;
+        let len = self.chain.borrow().len();
+        let kept = len - depth;
+        for height in kept..len {
+            let mut value = self.verbose(height);
+            value["confirmations"] = json!(-1);
+            self.disconnected
+                .borrow_mut()
+                .insert(value["hash"].as_str().unwrap().into(), value);
+        }
         self.chain.borrow_mut().truncate(kept);
         for _ in 0..with {
             self.mine(&OTHER, vec![]);
@@ -342,13 +359,15 @@ impl World {
             let (txid, vout) = name.split_once(':').unwrap();
             let mut txs = chain.iter().flat_map(|block| &block.txs);
             let tx = txs.find(|tx| tx.txid_display_hex() == txid).unwrap();
-            hex::encode(&tx.outputs[vout.parse::<usize>().unwrap()].script_pubkey)
+            let out = &tx.outputs[vout.parse::<usize>().unwrap()];
+            json!({"value": out.amount as f64 / 1e8,
+                "scriptPubKey": {"hex": hex::encode(&out.script_pubkey)}})
         };
         let txs = chain[height].txs.iter().enumerate().map(|(index, tx)| {
             let vin = tx.inputs.iter().map(|input| match index {
                 0 => json!({"coinbase": "00"}),
                 _ => json!({"txid": input_txid(input), "vout": input.prev_vout,
-                    "prevout": {"scriptPubKey": {"hex": paid(input)}},
+                    "prevout": paid(input),
                     "txinwitness": input.witness.iter().map(hex::encode).collect::<Vec<_>>()}),
             });
             let vout = tx.outputs.iter().enumerate().map(|(n, output)| {
@@ -358,7 +377,8 @@ impl World {
             json!({"txid": tx.txid_display_hex(), "vin": vin.collect::<Vec<_>>(),
                 "vout": vout.collect::<Vec<_>>()})
         });
-        let mut block = json!({"confirmations": 1, "tx": txs.collect::<Vec<_>>()});
+        let mut block = json!({"hash": chain[height].hash, "height": height,
+            "confirmations": 1, "tx": txs.collect::<Vec<_>>()});
         if height > 0 {
             block["previousblockhash"] = json!(chain[height - 1].hash);
         }
@@ -427,6 +447,17 @@ impl Guardian {
         let (caches, states) = (&mut self.caches, &mut self.states);
         let world = Rc::clone(&self.world);
         let mut publish = |sync: ChainSync, cache: Option<&Arc<Cache>>| {
+            if let Some(cache) = cache {
+                assert_eq!(
+                    world
+                        .chain
+                        .borrow()
+                        .get(cache.anchor.height as usize)
+                        .map(|block| &block.hash),
+                    Some(&cache.anchor.hash),
+                    "published a disconnected cache",
+                );
+            }
             if sync.state == SyncState::Ready {
                 assert_eq!(cache.unwrap().anchor.hash, world.tip());
             }
@@ -524,13 +555,12 @@ fn a_scan_of_hours_is_published_at_its_own_block_and_then_caught_up() {
 }
 
 #[test]
-fn only_an_inactive_block_discards_a_scan() {
-    // The scan's block is replaced, or the chain ends below it.
-    for (depth, with) in [(1, 2), (2, 1)] {
-        let world = World::new(6);
+fn a_scan_outside_the_disconnect_limit_is_discarded() {
+    for with in [0, 102] {
+        let world = World::new(103);
         let mut guardian = Guardian::new(&world);
         guardian.run(50);
-        world.reorg(depth, with);
+        world.reorg(101, with);
         guardian.run(52);
         assert!(guardian.caches.is_empty());
         assert_eq!(world.count("start"), 2);
@@ -549,6 +579,76 @@ fn only_an_inactive_block_discards_a_scan() {
     assert!(guardian.matches_chain() && world.count("start") == 1);
 }
 
+#[test]
+fn the_cache_disconnects_by_hash_without_publishing_the_old_branch() {
+    for (depth, cold) in [(1, false), (2, true), (100, false)] {
+        let world = World::new(5);
+        let held = world.mine(&VAULT, vec![]);
+        let parent = pay(&held, &VAULT);
+        let same_block = format!("{}:0", parent.txid_display_hex());
+        world.mine(&VAULT, vec![parent, pay(&same_block, &OTHER)]);
+        for _ in 1..depth {
+            world.mine(&OTHER, vec![]);
+        }
+        let mut guardian = Guardian::new(&world);
+        guardian.run(if cold { 50 } else { 102 });
+        let publications = guardian.caches.len();
+        world.reorg(depth, usize::from(depth != 1));
+        guardian.run(52);
+        assert_eq!(world.count("start"), 1);
+        assert!(guardian.matches_chain());
+        assert_eq!(guardian.caches.len(), publications + 1);
+        assert!(guardian.caches.last().unwrap().coins.contains_key(&held));
+        assert!(!guardian
+            .caches
+            .last()
+            .unwrap()
+            .coins
+            .contains_key(&same_block));
+    }
+}
+
+#[test]
+fn a_failed_disconnect_or_forward_proof_requires_a_cold_scan() {
+    for fault in ["missing", "prevout", "height", "forward"] {
+        let world = World::new(5);
+        let held = world.mine(&VAULT, vec![]);
+        world.mine(&OTHER, vec![pay(&held, &OTHER)]);
+        let old = world.tip();
+        let mut guardian = Guardian::new(&world);
+        guardian.run(102);
+        world.reorg(1, 1);
+        let replacement = world.tip();
+        let shared = Rc::downgrade(&world);
+        world.fail(move |method, params| {
+            let world = shared.upgrade().unwrap();
+            if fault == "forward" && method == "getblock" && params[0] == replacement {
+                let value = world.verbose(6);
+                world.reorg(1, 1);
+                return Some(Ok(value));
+            }
+            if method != "getblock" || params[0] != old {
+                return None;
+            }
+            let mut value = world.disconnected.borrow()[&old].clone();
+            match fault {
+                "missing" => return lost(),
+                "prevout" => value["tx"][1]["vin"][0]["prevout"] = Value::Null,
+                "height" => value["height"] = json!(7),
+                _ => return None,
+            }
+            Some(Ok(value))
+        });
+        let before = guardian.caches.len();
+        guardian.pass();
+        assert_eq!(guardian.caches.len(), before);
+        assert_eq!(world.count("start"), 2);
+        assert_eq!(guardian.state(), SyncState::Scanning);
+        world.fail(|_, _| None);
+        guardian.run(102);
+        assert!(guardian.matches_chain());
+    }
+}
 #[test]
 fn a_failed_walk_starts_a_scan_that_holds_nothing_up() {
     let world = World::new(4);
