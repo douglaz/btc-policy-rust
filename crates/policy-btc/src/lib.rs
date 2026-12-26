@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 
 /// Default bound on a Bitcoin Core JSON-RPC response body (8 MiB). `call_bounded` takes another.
 pub const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const OPERATOR_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// The one deadline of a quick call, from before connect to the complete reply (`WTC-4`).
 pub const QUICK_CALL: Duration = Duration::from_secs(60);
 const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
@@ -37,7 +38,15 @@ const TRIMMED: usize = 128;
 pub enum BtcError {
     Network(String),
     HttpStatus(u16, String),
-    Rpc { code: i64, message: String },
+    /// An ambiguous reply with no usable body, preserving its status if the status line survived.
+    Framing {
+        status: Option<u16>,
+        reason: &'static str,
+    },
+    Rpc {
+        code: i64,
+        message: String,
+    },
     Protocol(String),
     Ffi(String),
 }
@@ -59,7 +68,17 @@ impl std::fmt::Display for BtcError {
         match self {
             BtcError::Network(s) => write!(f, "RPC network error: {s}"),
             BtcError::HttpStatus(c, s) => write!(f, "RPC HTTP {c}: {s}"),
-            BtcError::Rpc { code, message } => write!(f, "Bitcoin Core RPC error {code}: {message}"),
+            BtcError::Framing {
+                status: Some(code),
+                reason,
+            } => write!(f, "RPC HTTP {code}: {reason}"),
+            BtcError::Framing {
+                status: None,
+                reason,
+            } => write!(f, "RPC response: {reason}"),
+            BtcError::Rpc { code, message } => {
+                write!(f, "Bitcoin Core RPC error {code}: {message}")
+            }
             BtcError::Protocol(s) => write!(f, "RPC protocol error: {s}"),
             BtcError::Ffi(s) => write!(f, "Lean BtcCodec FFI error: {s}"),
         }
@@ -192,6 +211,7 @@ pub struct BitcoinRpcClient {
     wallet_path: String,
     auth_header_value: Zeroizing<String>,
     timeout: Duration,
+    operator_framing: bool,
 }
 
 impl BitcoinRpcClient {
@@ -213,6 +233,7 @@ impl BitcoinRpcClient {
             wallet_path,
             auth_header_value: encoded,
             timeout: QUICK_CALL,
+            operator_framing: false,
         }
     }
 
@@ -238,8 +259,22 @@ impl BitcoinRpcClient {
         self
     }
 
+    /// Require the Operator backend's raw-wire cap and end-of-stream framing (OPR-50).
+    pub fn for_operator(mut self) -> Self {
+        self.operator_framing = true;
+        self
+    }
+
+    pub(crate) fn response_limit(&self) -> usize {
+        if self.operator_framing {
+            OPERATOR_RESPONSE_BYTES
+        } else {
+            MAX_RPC_RESPONSE_BYTES
+        }
+    }
+
     pub fn call(&self, method: &str, params: Value) -> Result<Value, BtcError> {
-        self.call_bounded(method, params, MAX_RPC_RESPONSE_BYTES)
+        self.call_bounded(method, params, self.response_limit())
     }
 
     /// `call` with its own response bound.
@@ -357,6 +392,10 @@ impl BitcoinRpcClient {
             stream.deadline = None;
         }
 
+        if self.operator_framing {
+            return read_operator_reply(stream, limit.min(OPERATOR_RESPONSE_BYTES));
+        }
+
         let mut reader = BufReader::new(stream);
         let mut header_budget = MAX_RPC_HEADER_BYTES;
         let status_line = read_rpc_line(&mut reader, &mut header_budget)?;
@@ -420,30 +459,7 @@ impl BitcoinRpcClient {
             buf
         };
 
-        let refused =
-            || BtcError::HttpStatus(status, String::from_utf8_lossy(&body_bytes).into_owned());
-        // Core answers some refusals, such as a full work queue, in plain text.
-        let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|e| match status {
-            400.. => refused(),
-            _ => BtcError::Protocol(format!("invalid JSON-RPC response: {e}")),
-        })?;
-
-        if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
-            let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-            let message = err
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown RPC error")
-                .to_string();
-            return Err(BtcError::Rpc { code, message });
-        }
-        if status >= 400 {
-            return Err(refused());
-        }
-        parsed
-            .get("result")
-            .cloned()
-            .ok_or_else(|| BtcError::Protocol("missing result field".into()))
+        rpc_result(status, &body_bytes)
     }
 
     pub fn get_blockchain_info(&self) -> Result<BlockchainInfo, BtcError> {
@@ -553,6 +569,110 @@ pub fn verified_bip143_sighash(
         hex::decode(script_code_hex).map_err(|e| BtcError::Protocol(e.to_string()))?;
     bip143_digest(&raw_tx, input_idx, &script_code, amount_sats, hash_type)
         .map_err(|e| BtcError::Ffi(e.to_string()))
+}
+
+/// Read the raw response through EOF or one byte past the cap, including the headers. This keeps
+/// the caller's deadline in force even if a server holds open a complete-looking reply.
+fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError> {
+    let mut raw = Zeroizing::new(vec![0u8; cap + 1]);
+    let mut end = 0;
+    while end < raw.len() {
+        let read = stream
+            .read(&mut raw[end..])
+            .map_err(|err| BtcError::Network(err.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        end += read;
+    }
+    let raw = &raw[..end];
+    if raw.is_empty() {
+        return Err(BtcError::Network(
+            "the backend closed without a reply".into(),
+        ));
+    }
+    let status = raw
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .and_then(|newline| operator_status(&raw[..newline]));
+    let framing = |reason| BtcError::Framing { status, reason };
+    if end > cap {
+        return Err(framing("RPC response exceeds bound"));
+    }
+    let status = status.ok_or_else(|| framing("invalid HTTP status"))?;
+    let headers_end = raw
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .ok_or_else(|| framing("incomplete HTTP headers"))?;
+    let body = &raw[headers_end + 4..];
+    let headers =
+        std::str::from_utf8(&raw[..headers_end]).map_err(|_| framing("invalid HTTP headers"))?;
+    let mut length = None;
+    for line in headers.split("\r\n").skip(1) {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| framing("invalid HTTP header"))?;
+        let value = value.trim_ascii();
+        if name.trim_ascii().eq_ignore_ascii_case("transfer-encoding") {
+            return Err(framing("unsupported RPC transfer encoding"));
+        }
+        if name.trim_ascii().eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(framing("invalid or duplicate RPC content length"));
+            }
+            length = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| framing("invalid RPC content length"))?,
+            );
+        }
+    }
+    match length {
+        Some(len) if len < body.len() => Err(framing("content length differs from the reply")),
+        Some(len) if len > body.len() => Err(BtcError::Network(
+            "the backend closed before the complete reply".into(),
+        )),
+        _ => rpc_result(status, body),
+    }
+}
+
+fn operator_status(line: &[u8]) -> Option<u16> {
+    let line = std::str::from_utf8(line.strip_suffix(b"\r")?).ok()?;
+    let (version, tail) = line.split_once(' ')?;
+    let code = tail.split(' ').next()?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || code.len() != 3
+        || !code.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    code.parse().ok().filter(|code| (100..=599).contains(code))
+}
+
+fn rpc_result(status: u16, body_bytes: &[u8]) -> Result<Value, BtcError> {
+    let refused = || BtcError::HttpStatus(status, String::from_utf8_lossy(body_bytes).into_owned());
+    // Core answers some refusals, such as a full work queue, in plain text.
+    let parsed: Value = serde_json::from_slice(body_bytes).map_err(|e| match status {
+        400.. => refused(),
+        _ => BtcError::Protocol(format!("invalid JSON-RPC response: {e}")),
+    })?;
+
+    if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
+        let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let message = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown RPC error")
+            .to_string();
+        return Err(BtcError::Rpc { code, message });
+    }
+    if status >= 400 {
+        return Err(refused());
+    }
+    parsed
+        .get("result")
+        .cloned()
+        .ok_or_else(|| BtcError::Protocol("missing result field".into()))
 }
 
 fn read_rpc_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<String, BtcError> {
@@ -797,6 +917,97 @@ mod tests {
             }
         };
         assert_eq!(reply, Ok(json!(true)));
+    }
+
+    #[test]
+    fn operator_replies_require_eof_and_plain_framing() {
+        use scan::Pending;
+
+        let body = r#"{"result":true,"error":null}"#;
+        let complete = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (wrote, written) = mpsc::channel();
+        let (close, closing) = mpsc::channel();
+        let closing = Mutex::new(closing);
+        let held = complete.clone();
+        let rpc = server(move |stream| {
+            let _ = stream.write_all(held.as_bytes());
+            let _ = wrote.send(());
+            let _ = closing.lock().unwrap().recv_timeout(Duration::from_secs(2));
+        })
+        .for_operator()
+        .with_timeout(Duration::from_millis(150));
+        let started = Instant::now();
+        let reply = rpc.call("getblockcount", json!([]));
+        assert!(
+            reply.is_err_and(|err| err.unanswered()),
+            "Content-Length is not end of stream"
+        );
+        assert!(started.elapsed() < Duration::from_millis(800));
+        written.recv_timeout(Duration::from_secs(1)).unwrap();
+        close.send(()).unwrap();
+
+        let mut scan = rpc.call_long("scantxoutset", json!(["start"]), 256);
+        written.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(scan.poll().is_none(), "the scan must wait for EOF");
+        close.send(()).unwrap();
+        let finish = |mut call: LongCall| {
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(reply) = call.poll() {
+                    break reply;
+                }
+                assert!(Instant::now() < until);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert_eq!(finish(scan), Ok(json!(true)));
+
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTrAnSfEr-EnCoDiNg: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        let duplicate = format!(
+            "HTTP/1.0 200 OK\r\nContent-Length: {}\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len(),
+            body.len()
+        );
+        let signed = format!(
+            "HTTP/1.0 200 OK\r\nContent-Length: +{}\r\n\r\n{body}",
+            body.len()
+        );
+        for reply in [chunked, format!("{complete}extra"), duplicate, signed] {
+            let rpc =
+                server(move |stream| stream.write_all(reply.as_bytes()).unwrap()).for_operator();
+            let invalid = |result| {
+                matches!(
+                    result,
+                    Err(BtcError::Framing {
+                        status: Some(200),
+                        ..
+                    })
+                )
+            };
+            assert!(invalid(rpc.call("getblockcount", json!([]))));
+            assert!(invalid(finish(rpc.call_long(
+                "scantxoutset",
+                json!(["start"]),
+                256
+            ))));
+        }
+        let cap = complete.len() - 1;
+        let rpc =
+            server(move |stream| stream.write_all(complete.as_bytes()).unwrap()).for_operator();
+        assert_eq!(
+            rpc.call_bounded("getblockcount", json!([]), cap),
+            Err(BtcError::Framing {
+                status: Some(200),
+                reason: "RPC response exceeds bound"
+            })
+        );
     }
 
     /// A valid block's verbose reply can pass any bound, because it repeats the script of every

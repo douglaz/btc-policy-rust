@@ -3,7 +3,7 @@
 
 use crate::chain::{bad, scan_rows, Anchor};
 use crate::scan::{text, Backend, Backoff, Limits, Scan};
-use crate::BtcError;
+use crate::{BtcError, OPERATOR_RESPONSE_BYTES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -11,8 +11,6 @@ use std::time::Duration;
 
 /// How often the command looks at its open scan.
 const TICK: Duration = Duration::from_millis(250);
-/// The reply cap of `OPR-50`.
-const SCAN_LIMIT: usize = 16 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, BtcError>;
 
@@ -94,7 +92,7 @@ impl<B: Backend> Reader<'_, B> {
     }
 
     fn scan(&mut self) -> Result<Inventory> {
-        let mut scan = Scan::new(self.script, SCAN_LIMIT, self.limits);
+        let mut scan = Scan::new(self.script, OPERATOR_RESPONSE_BYTES, self.limits);
         scan.want(self.backend);
         let mut shown = None;
         let value = loop {

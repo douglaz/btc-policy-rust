@@ -994,4 +994,17 @@ fn live_bitcoind_a_long_scan_ends_in_a_current_cache_and_a_confirmed_escape() {
         "no finished scan was repeated"
     );
     federation.until_ready(20);
+
+    // The Operator's EOF framing also completes a full scan and bracket on real Core.
+    let rpc = core.rpc("").unwrap().for_operator();
+    let inventory = policy_btc::inventory::Reader {
+        backend: &rpc,
+        script: &federation.vault.script_pubkey,
+        network: "regtest",
+        limits: LIMITS,
+        say: &mut |_| (),
+        stage: &|_| (),
+    }.read().unwrap();
+    assert_eq!(inventory.anchor.height, 173);
+    assert!(inventory.coins.is_empty());
 }

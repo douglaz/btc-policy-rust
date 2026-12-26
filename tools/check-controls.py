@@ -54,6 +54,14 @@ def run_control(
 # Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
 RUST_CONTROLS = [
     (
+        "operator-accepts-a-framed-prefix",
+        "policy-btc",
+        "policy-btc/src/lib.rs",
+        "        if self.operator_framing {\n            return read_operator_reply",
+        "        if false && self.operator_framing {\n            return read_operator_reply",
+        "tests::operator_replies_require_eof_and_plain_framing",
+    ),
+    (
         "returned-tip-accepts-the-abandoned-fork",
         "policy-btc",
         "policy-btc/src/chain.rs",

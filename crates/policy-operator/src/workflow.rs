@@ -181,6 +181,7 @@ pub fn execute_cooperative_spend(
     )?;
 
     let broadcast_txid = if let Some(client) = rpc {
+        let client = client.clone().for_operator();
         let allowed = client
             .test_mempool_accept(&finalized.raw_tx_hex)
             .map_err(|e| OperatorError::Io(format!("testmempoolaccept: {e}")))?;
@@ -266,6 +267,7 @@ pub fn execute_recovery_broadcast(
     )?;
 
     let broadcast_txid = if let Some(client) = rpc {
+        let client = client.clone().for_operator();
         let allowed = client
             .test_mempool_accept(&finalized.raw_tx_hex)
             .map_err(|e| OperatorError::Io(format!("testmempoolaccept: {e}")))?;

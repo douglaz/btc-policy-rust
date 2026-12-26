@@ -66,8 +66,9 @@ fn vault_coins(
     scanning: &AtomicBool,
 ) -> Result<(usize, u64), OperatorError> {
     let script = vault_script(&backup.vault_descriptor)?;
+    let rpc = rpc.clone().for_operator();
     let inventory = Reader {
-        backend: rpc,
+        backend: &rpc,
         script: &script,
         // Bitcoin Core's name for the network.
         network: match backup.network.as_str() {

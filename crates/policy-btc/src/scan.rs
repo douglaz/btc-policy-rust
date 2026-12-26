@@ -69,12 +69,16 @@ impl Backend for BitcoinRpcClient {
         self.call_bounded(method, params, limit)
     }
 
+    fn quick(&self, method: &str, params: Value) -> Result<Value, BtcError> {
+        BitcoinRpcClient::call(self, method, params)
+    }
+
     fn call_trimmed(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
         BitcoinRpcClient::call_trimmed(self, method, params, limit)
     }
 
     fn call_quick(&self, method: &str, params: Value) -> LongCall {
-        BitcoinRpcClient::call_quick(self, method, params, MAX_RPC_RESPONSE_BYTES)
+        BitcoinRpcClient::call_quick(self, method, params, self.response_limit())
     }
 
     fn call_long(&self, method: &str, params: Value, limit: usize) -> LongCall {
