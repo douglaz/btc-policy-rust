@@ -78,6 +78,22 @@ RUST_CONTROLS = [
         "scripted::a_returning_fork_is_discarded_below_the_captured_tip",
     ),
     (
+        "captured-tip-hash-not-compared",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        '        if last == tip.height {\n            prove_active_end(backend, &blocks)?;\n        }\n'
+        '        if !tip.active(backend)? {\n'
+        '            return Err(bad("the captured tip was replaced"));\n        }\n'
+        '        if last == tip.height {\n'
+        '            if blocks.last().map(|block| &block.anchor) != Some(&tip) {\n'
+        '                return Err(bad("the scanned range did not end at the captured tip"));\n'
+        '            }\n        } else {\n            prove_active_end(backend, &blocks)?;\n        }',
+        '        if !tip.active(backend)? {\n'
+        '            return Err(bad("the captured tip was replaced"));\n        }\n'
+        '        prove_active_end(backend, &blocks)?;',
+        "scripted::a_returning_fork_is_discarded_at_the_captured_tip",
+    ),
+    (
         "scan-progress-blocks-the-walk",
         "policy-btc",
         "policy-btc/src/scan.rs",

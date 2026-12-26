@@ -850,8 +850,10 @@ fn the_watchtower_goes_back_to_the_fork() {
     assert!(found[0].1[0].recovery && found[0].1[0].outpoint == recovery);
 }
 
-/// CNF-89: the captured tip is A, the pass reads B, and A returns before the tip comparison.
-fn returning_fork(blocks: usize) {
+/// CNF-89: the captured tip is A, the pass reads B, and A returns for one read of the captured
+/// height, the one numbered `returns`. In a range that reaches that height B is then back, so only
+/// the hash of the captured tip can refuse the range.
+fn returning_fork(blocks: usize, returns: usize) {
     let world = World::new(2);
     let coin = world.mine(&VAULT, vec![]);
     let common = world.chain.borrow().clone();
@@ -867,7 +869,7 @@ fn returning_fork(blocks: usize) {
     let b = world.chain.replace(a);
     let mut b = Some(b);
     let mut original = None;
-    let (shared, mut tip_reads, mut scanned_tip) = (Rc::downgrade(&world), 0, false);
+    let (shared, mut tip_reads) = (Rc::downgrade(&world), 0);
     world.fail(move |method, params| {
         let world = shared.upgrade().unwrap();
         if method == "getblockhash" {
@@ -875,15 +877,10 @@ fn returning_fork(blocks: usize) {
                 original = Some(world.chain.replace(b));
             } else if params[0] == blocks - 1 {
                 tip_reads += 1;
-                if blocks > 144 || (scanned_tip && tip_reads == 3) {
-                    if let Some(a) = original.take() {
-                        world.chain.replace(a);
-                    }
+                if tip_reads == returns || (blocks <= 144 && tip_reads == returns + 1) {
+                    original = original.take().map(|other| world.chain.replace(other));
                 }
             }
-        }
-        if method == "getblock" && params[0] == world.tip() {
-            scanned_tip = true;
         }
         None
     });
@@ -893,6 +890,7 @@ fn returning_fork(blocks: usize) {
         tower.pass(&world, &mut say).is_err(),
         "the fork would publish a spend"
     );
+    world.fail(|_, _| None);
     let count = world.count("getblock [");
     let (spends, _) = tower.pass(&world, &mut say).unwrap();
     assert!(spends.is_empty());
@@ -905,12 +903,15 @@ fn returning_fork(blocks: usize) {
 
 #[test]
 fn a_returning_fork_is_discarded_at_the_captured_tip() {
-    returning_fork(8);
+    // The first read is the scan's own. A pass that proves the range's end before the tip comparison
+    // makes the comparison third, one that proves it afterwards makes it second.
+    returning_fork(8, 3);
+    returning_fork(8, 2);
 }
 
 #[test]
 fn a_returning_fork_is_discarded_below_the_captured_tip() {
-    returning_fork(150);
+    returning_fork(150, 1);
 }
 
 /// The first output of the newest coinbase, which pays no vault.

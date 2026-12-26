@@ -6,7 +6,7 @@ and [ceremony files](revision-five-ceremony.md). Revision-five wire and ceremony
 are listed after the baseline table, and the chain-reading rules after them.
 
 The clause numbers refer to specification commit
-`c2a5807508fefea5fc35bdef16aeb71903466874`. A clause without an entry here or in
+`4874f9fdc192a111b008133ea25958b1633aa8c0`. A clause without an entry here or in
 `conformance/` is not claimed.
 
 | Requirement / Law | Lean 4 Verification (`PolicyAudit` + `leanchecker --fresh`) | Rust Implementation | Live / Unit Test & Negative Control |
