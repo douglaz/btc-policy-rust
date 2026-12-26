@@ -272,10 +272,13 @@ impl Ready {
             .generation
             .sync_all()
             .map_err(|err| fail(122, err))?;
-        self.state
-            .wal
-            .publish(&self.staged.target)
-            .map_err(|err| fail(123, err))
+        // A rename needs no free inode, and this one replaces no other log.
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        let (staged, target) = (self.staged.dir.join("policy.wal"), &self.staged.target);
+        renameat_with(CWD, &staged, CWD, target, RenameFlags::NOREPLACE)
+            .map_err(|err| fail(123, err))?;
+        self.state.wal.moved_to(target);
+        Ok(())
     }
 }
 
@@ -1689,7 +1692,8 @@ impl Runtime {
         };
         let mut failure = None;
         for (id, spend) in work {
-            if self.poisoned() {
+            // Lockdown ends the ordinary work at once: the Escapes of the next pass are due.
+            if self.poisoned() || self.locked.load(Ordering::Acquire) != locked {
                 break;
             }
             if let Err(error) = self.release_one(&id, &spend, locked) {

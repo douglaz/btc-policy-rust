@@ -599,11 +599,10 @@ fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError>
     if end > cap {
         return Err(framing("RPC response exceeds bound"));
     }
+    let lost = || BtcError::Network("the backend closed before the complete reply".into());
+    let headers_end = raw.windows(4).position(|part| part == b"\r\n\r\n");
+    let headers_end = headers_end.ok_or_else(lost)?;
     let status = status.ok_or_else(|| framing("invalid HTTP status"))?;
-    let headers_end = raw
-        .windows(4)
-        .position(|part| part == b"\r\n\r\n")
-        .ok_or_else(|| framing("incomplete HTTP headers"))?;
     let body = &raw[headers_end + 4..];
     let headers =
         std::str::from_utf8(&raw[..headers_end]).map_err(|_| framing("invalid HTTP headers"))?;
@@ -629,9 +628,7 @@ fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError>
     }
     match length {
         Some(len) if len < body.len() => Err(framing("content length differs from the reply")),
-        Some(len) if len > body.len() => Err(BtcError::Network(
-            "the backend closed before the complete reply".into(),
-        )),
+        Some(len) if len > body.len() => Err(lost()),
         _ => rpc_result(status, body),
     }
 }
@@ -1044,6 +1041,7 @@ mod tests {
             (200, error(-8), 0, false),
             (200, error(-8), 1, true),
             (200, error(-8), 40, true),
+            (200, error(-8), 60, true),
             (401, String::new(), 0, false),
         ] {
             let mut reply = format!(
@@ -1053,8 +1051,10 @@ mod tests {
             reply.truncate(reply.len() - cut);
             let shown = reply.clone();
             let rpc = server(move |stream| stream.write_all(reply.as_bytes()).unwrap());
-            let error = rpc.call("getblockcount", json!([])).unwrap_err();
-            assert_eq!(error.unanswered(), unanswered, "{shown}: {error}");
+            for rpc in [rpc.clone(), rpc.for_operator()] {
+                let error = rpc.call("getblockcount", json!([])).unwrap_err();
+                assert_eq!(error.unanswered(), unanswered, "{shown}: {error}");
+            }
         }
     }
 }

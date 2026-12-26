@@ -632,6 +632,22 @@ fn a_progress_read_from_an_earlier_scan_is_discarded() {
 }
 
 #[test]
+fn a_progress_reply_read_late_is_no_stall() {
+    let world = World::new(4);
+    let plans = &world.plans;
+    plans.borrow_mut().push_back(plan(3 * HOUR, 0, End::Reply));
+    let mut scan = crate::scan::Scan::new(&VAULT, usize::MAX, Limits::FIXED);
+    let mut say = |_| ();
+    scan.want(&world);
+    for wait in [10, 10, 600] {
+        world.sleep(secs(wait));
+        scan.poll(&world, &mut say);
+        world.status_delay.set(secs(1));
+    }
+    assert_eq!((scan.percent(), scan.stalled()), (Some(0), false));
+}
+
+#[test]
 fn a_lost_connection_waits_for_the_backend_and_scans_again() {
     let world = World::new(4);
     world

@@ -573,8 +573,12 @@ fn lockdown_is_visible_before_policy_persistence() {
             ..admit
         };
         let check = Arc::clone(runtime);
-        let before_write =
-            move || assert!(check.health().locked_down, "latch must precede the WAL");
+        let marker = state.generation.try_clone().unwrap();
+        let before_write = move || {
+            assert!(check.health().locked_down, "latch must precede the WAL");
+            let written = rustix::fs::fgetxattr_query(&marker, LOCKDOWN);
+            assert_ne!(written, Ok(1), "latch must precede its attribute");
+        };
         let before = state.wal.next_seq();
         if index != 1 {
             assert!(!state.apply(&receipt, true).unwrap().locked_down);
@@ -608,6 +612,7 @@ fn lockdown_is_visible_before_policy_persistence() {
             assert_eq!(state.wal.next_seq(), before);
         }
         assert!(runtime.health().locked_down);
+        assert!(BEFORE_POLICY_WRITE.with(|hook| hook.take().is_none()));
     }
 }
 
@@ -829,6 +834,39 @@ fn an_escape_that_is_not_due_cannot_delay_a_due_escape() {
 #[test]
 fn one_failed_escape_does_not_end_the_release_pass() {
     check_escape_pass(true);
+}
+
+/// Ordinary spends that a pass collected before Lockdown hold up no Escape after it.
+#[test]
+fn lockdown_ends_the_ordinary_release_work() {
+    let locked = Arc::new(Mutex::new(None::<Arc<AtomicBool>>));
+    let asked = Arc::new(AtomicU64::new(0));
+    let (latch, count) = (Arc::clone(&locked), Arc::clone(&asked));
+    let rpc = backend(Arc::new(move |method, _| {
+        if method == "getmempoolentry" {
+            count.fetch_add(1, Ordering::SeqCst);
+            let latch = latch.lock().unwrap();
+            latch.as_ref().unwrap().store(true, Ordering::Release);
+        }
+        Some(match method {
+            "getblockchaininfo" => {
+                Ok(json!({"chain": "regtest", "blocks": 0, "bestblockhash": ""}))
+            }
+            _ => Err(-5),
+        })
+    }));
+    let federation = Federation::prepared(rpc, 1, SLACK);
+    let runtime = &federation.members[0].0;
+    *locked.lock().unwrap() = Some(Arc::clone(&runtime.locked));
+    for index in 0..3 {
+        let coin = (COIN.0, index, COIN.2);
+        let (psbt, id) = federation.psbt(coin, &federation.hot, HOT_FEE);
+        let spend = Spend::decode(&psbt, &federation.vault).unwrap();
+        let candidate = Candidate::new(spend, wall() + 300, false, 0);
+        runtime.state().candidates.insert(id, candidate);
+    }
+    let _ = runtime.release_pass(&mut MempoolRead::default());
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
 /// `SPN-39` and `DUR-31`: an Escape is never done inside its window. Each pass reads the network

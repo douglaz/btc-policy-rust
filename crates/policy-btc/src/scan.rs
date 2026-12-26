@@ -358,12 +358,13 @@ impl<C: Pending> Scan<C> {
         let running = percent.is_some();
         let Some(still) = self.still.filter(|still| still.running == running) else {
             self.still = Some(Still {
-                since: now,
+                since: self.sampled,
                 running,
             });
             return;
         };
-        if now.saturating_sub(still.since) < self.window {
+        // A reply can wait for its reader, so it is evidence of the time when it was asked for.
+        if self.sampled.saturating_sub(still.since) < self.window {
             return;
         }
         let minutes = self.window.as_secs() / 60;

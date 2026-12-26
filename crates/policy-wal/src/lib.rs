@@ -361,12 +361,9 @@ impl EncryptedWal {
         ))
     }
 
-    /// Publish a staged log at its final path without replacing another file. The caller owns
-    /// removal of the staging link.
-    pub fn publish(&mut self, path: &Path) -> Result<(), WalError> {
-        std::fs::hard_link(&self.path, path).map_err(wal_io)?;
+    /// The caller has renamed the log file. Later entries go to its new path.
+    pub fn moved_to(&mut self, path: &Path) {
         self.path = path.to_path_buf();
-        Ok(())
     }
 
     /// Encrypt, authenticate, append, and `fsync` a single WAL entry.
