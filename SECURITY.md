@@ -11,7 +11,8 @@ guardian startup requires the explicit `--pilot-mainnet` flag for Bitcoin mainne
   to one FFI owner thread. Lean receives discrete PIN verdicts.
 - Guardian keys and PIN verifiers are held in memory. The revision-five guardian
   uses a single-use configuration generation and refuses to resume a used
-  generation. Its WAL is encrypted and authenticated. The baseline replay
+  generation. It keeps no log of its decisions. The baseline guardian's WAL is
+  encrypted and authenticated. Its replay
   detects invalid records and partial-record truncation. Detecting rollback to
   a complete authenticated prefix requires a separately trusted head.
 - Revision-five routable links use TLS 1.3 with manifest-bound roles. See the

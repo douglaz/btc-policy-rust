@@ -708,18 +708,20 @@ fn an_unanswered_disconnect_keeps_its_base_while_a_cold_scan_runs() {
 }
 #[test]
 fn a_scan_whose_repair_is_impossible_is_dropped() {
-    let world = World::new(6);
-    let mut guardian = Guardian::new(&world);
-    guardian.run(100);
-    let old = world.tip();
-    world.reorg(1, 1);
-    world.fail(move |method, params| (method == "getblock" && params[0] == old).then(missing));
-    guardian.pass();
-    world.fail(|_, _| None);
-    guardian.pass();
-    assert_eq!(guardian.state(), SyncState::Scanning);
-    guardian.run(102);
-    assert!(guardian.matches_chain() && world.count("start") == 2);
+    for answer in [missing, || Ok(json!({}))] {
+        let world = World::new(6);
+        let mut guardian = Guardian::new(&world);
+        guardian.run(100);
+        let old = world.tip();
+        world.reorg(1, 1);
+        world.fail(move |method, params| (method == "getblock" && params[0] == old).then(answer));
+        guardian.pass();
+        world.fail(|_, _| None);
+        guardian.pass();
+        assert_eq!(guardian.state(), SyncState::Scanning);
+        guardian.run(102);
+        assert!(guardian.matches_chain() && world.count("start") == 2);
+    }
 }
 
 #[test]

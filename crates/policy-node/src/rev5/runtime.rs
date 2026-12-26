@@ -21,7 +21,6 @@ use policy_fed::rev5::{
 };
 use policy_ffi::rev5::{Command, Config, Engine, Reply as Decision, Violation};
 use policy_ffi::PinVerdict;
-use policy_wal::{EncryptedWal, WalEntry, WalKey};
 use rustls::{ClientConfig, ClientConnection, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use socket2::{Domain, Socket, Type};
@@ -30,7 +29,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -64,7 +63,6 @@ pub(super) struct Ready {
     salt: [u8; 32],
     sign_timeout: Duration,
     limits: Limits,
-    staged: StagedWal,
     workers: Workers,
 }
 
@@ -234,20 +232,6 @@ fn open_generation(
     Ok((file, text, locked))
 }
 
-/// Start work can fail even after a fresh WAL has been opened. Only publish its usual name after
-/// claiming the configuration. Each attempt owns a different staging directory.
-struct StagedWal {
-    dir: PathBuf,
-    target: PathBuf,
-}
-
-impl Drop for StagedWal {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.dir.join("policy.wal"));
-        let _ = std::fs::remove_dir(&self.dir);
-    }
-}
-
 impl Ready {
     pub(super) fn claim(&self) -> StartResult<()> {
         use rustix::fs::{fsetxattr, XattrFlags};
@@ -263,22 +247,15 @@ impl Ready {
     }
 
     /// Once the create-only claim succeeds, this generation cannot try another start.
-    pub(super) fn finish_claim(&mut self) -> StartResult<()> {
+    pub(super) fn finish_claim(&self) -> StartResult<()> {
         self.state
             .generation
             .sync_all()
-            .map_err(|err| fail(122, err))?;
-        // A rename needs no free inode, and this one replaces no other log.
-        use rustix::fs::{renameat_with, RenameFlags, CWD};
-        let (staged, target) = (self.staged.dir.join("policy.wal"), &self.staged.target);
-        renameat_with(CWD, &staged, CWD, target, RenameFlags::NOREPLACE)
-            .map_err(|err| fail(123, err))?;
-        self.state.wal.moved_to(target);
-        Ok(())
+            .map_err(|err| fail(122, err))
     }
 }
 
-pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> StartResult<Ready> {
+pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Ready> {
     if !path.is_absolute() {
         return Err(fail(101, "configuration requires an absolute path"));
     }
@@ -353,19 +330,6 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
     let engine = Engine::new(&limits).map_err(|err| fail(128, err))?;
     let salt = random().map_err(|err| fail(128, err))?;
     let latch = Arc::new(AtomicBool::new(locked));
-    let target = folder.join("policy.wal");
-    match target.symlink_metadata() {
-        Ok(_) => return Err(fail(123, "configuration generation has already run")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(fail(123, err)),
-    }
-    let suffix = hex::encode(random::<16>().map_err(|err| fail(128, err))?);
-    let dir = folder.join(format!(".start-{suffix}"));
-    std::fs::create_dir(&dir).map_err(|err| fail(123, err))?;
-    let staged = StagedWal { dir, target };
-    let wal_key = WalKey::from_master_bytes(random().map_err(|err| fail(128, err))?);
-    let (mut wal, _) =
-        EncryptedWal::open(staged.dir.join("policy.wal"), wal_key).map_err(|err| fail(123, err))?;
     if locked {
         let command = Command {
             kind: "latch".into(),
@@ -373,15 +337,13 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
             ..Command::default()
         };
         engine.step(&command, true).map_err(|err| fail(123, err))?;
-        wal.append(&WalEntry::Revision5 { command })
-            .map_err(|err| fail(123, err))?;
     }
     let state = State {
         engine,
-        wal,
         generation,
         locked: latch,
         poisoned: Arc::new(AtomicBool::new(false)),
+        unstored: None,
         outbound: BTreeMap::new(),
         candidates: BTreeMap::new(),
         authorized: Arc::default(),
@@ -409,7 +371,6 @@ pub(super) fn prepare(held: &Held, folder: &Path, path: &Path, pilot: bool) -> S
         salt,
         sign_timeout,
         limits: Limits::FIXED,
-        staged,
         workers,
     })
 }
@@ -472,10 +433,11 @@ struct Link {
 
 struct State {
     engine: Engine,
-    wal: EncryptedWal,
     generation: File,
     locked: Arc<AtomicBool>,
     poisoned: Arc<AtomicBool>,
+    /// Why the Lockdown attribute was not written, until the watchtower prints it.
+    unstored: Option<std::io::Error>,
     outbound: BTreeMap<u16, TcpStream>,
     candidates: BTreeMap<String, Candidate>,
     /// The txid of every transaction this guardian accepted (`WTC-18`), for the process lifetime.
@@ -517,6 +479,7 @@ impl State {
         for socket in std::mem::take(&mut self.outbound).into_values() {
             let _ = socket.shutdown(Shutdown::Both);
         }
+        let _ = self.persist_latch();
         let _ = self.engine.step(
             &Command {
                 kind: "poison".into(),
@@ -556,33 +519,25 @@ impl State {
         self.commit(command, latching)
     }
 
+    fn persist_latch(&self) -> std::io::Result<()> {
+        use rustix::fs::{fsetxattr, XattrFlags};
+        #[cfg(test)]
+        drills::before_latch_write();
+        fsetxattr(&self.generation, LOCKDOWN, b"1", XattrFlags::REPLACE)?;
+        self.generation.sync_all()
+    }
+
     fn commit(&mut self, command: &Command, latching: bool) -> Result<Decision> {
         if latching {
             self.locked.store(true, Ordering::Release);
+            // `STO-4`: a failed write leaves the latch in memory. It must not stop the Escape.
+            self.unstored = self.persist_latch().err();
         }
-        if latching || command.kind != "tick" {
-            #[cfg(test)]
-            drills::before_policy_write();
-        }
-        let mut commit = || -> Result<Decision> {
-            if latching {
-                use rustix::fs::{fsetxattr, XattrFlags};
-                fsetxattr(&self.generation, LOCKDOWN, b"1", XattrFlags::REPLACE)
-                    .map_err(|err| err.to_string())?;
-                self.generation.sync_all().map_err(|err| err.to_string())?;
-            }
-            if latching || command.kind != "tick" {
-                self.wal
-                    .append(&WalEntry::Revision5 {
-                        command: command.clone(),
-                    })
-                    .map_err(|err| err.to_string())?;
-            }
-            self.engine
-                .step(command, true)
-                .map_err(|err| err.to_string())
-        };
-        let decision = commit().inspect_err(|_| self.poison(command))?;
+        let decision = self
+            .engine
+            .step(command, true)
+            .map_err(|err| err.to_string())
+            .inspect_err(|_| self.poison(command))?;
         if matches!(
             command.kind.as_str(),
             "admit" | "receipt" | "release" | "settle"
@@ -2160,7 +2115,6 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         sign_timeout,
         limits,
         workers,
-        staged: _,
     } = ready;
     let links = manifest.nodes.iter().map(|_| Link::default()).collect();
     let runtime = Arc::new(Runtime {

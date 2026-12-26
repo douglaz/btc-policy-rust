@@ -243,6 +243,9 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     if weak {
         eprintln!("WARNING: weak PIN digest cost (--allow-weak-kdf or BTC_POLICY_ALLOW_WEAK_KDF=1): test guardians only");
     }
+    if allow_durable {
+        eprintln!("WARNING: storage that survives a reboot is allowed (--allow-durable-config): test guardians only");
+    }
     let signing = Key::generate().map_err(|err| fail(128, err))?;
     let channel = signing.channel_key().map_err(|err| fail(128, err))?;
     let pins = read_pins(weak)?;
@@ -276,13 +279,13 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
             Ok([b's', pilot @ (0 | 1), text @ ..]) => {
                 let ready = std::str::from_utf8(text)
                     .map_err(|err| fail(64, err))
-                    .and_then(|path| runtime::prepare(&held, folder, Path::new(path), *pilot == 1))
+                    .and_then(|path| runtime::prepare(&held, Path::new(path), *pilot == 1))
                     .and_then(|ready| {
                         ready.claim()?;
                         Ok(ready)
                     });
                 match ready {
-                    Ok(mut ready) => {
+                    Ok(ready) => {
                         drop(listener);
                         drop(socket);
                         if let Err((status, message)) = ready.finish_claim() {

@@ -45,7 +45,7 @@ The clause numbers refer to specification commit
 No theorem covers these rules, except where one is named. Scripted tests run hours of scanning on a controlled
 clock. `drills` runs whole guardians on a backend that holds and drops calls. Its
 live tests use `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core. The large-network
-rows below refer to specification commit `0d448643b59e3ffb989c97516aa133d1b409ff14`.
+rows below refer to specification commit `74e9401eb9e15f7e09813ee3c0c1e9b455536a4e`.
 
 | Requirement | Rust implementation | Test | Limits |
 | --- | --- | --- | --- |
@@ -56,7 +56,7 @@ rows below refer to specification commit `0d448643b59e3ffb989c97516aa133d1b409ff
 | `WTC-2`, `WTC-10`, `WTC-15`, `DUR-29`, `DUR-37`, `DUR-38` release observations and fee | `policy-btc::BitcoinRpcClient`, `policy-node::rev5::runtime::view` | `CNF-92` scoped traffic, view changes, local generation, fee and export checks in `drills`; Core 31.1 with 50,000 residents and steady arrivals; controls `escape-view-reads-the-whole-pool`, `escape-view-uses-one-collection`, `escape-handoff-accepts-stale-view` | Sampled agreement can miss intervening changes and can include replies from different instants. Rust's retained-input accounting (`DUR-22`) has no linked retirement certificates. It counts the Escapes that the core can release, not one selected under the normal PIN alone |
 | `WTC-24`, `WTC-25` named ancestry and Refresh replacement | `policy-node::rev5::runtime::view` | `CNF-109` diamond and missing replacement parent in `drills`; control `replacement-treats-an-absent-parent-as-confirmed` | Up to 24 distinct unconfirmed ancestors |
 | `STO-13`, `STO-14` background loops | `policy-node::rev5::runtime::duties` | `drills`; control `no-deadline-driver` | The cache refresher runs every second |
-| `STO-4`, `ADR-0032` decision 5: latch before persistence, claim after reserving workers | `policy-node::rev5::runtime` | `drills`; controls `lockdown-latch-not-published`, `claim-precedes-worker-start` | Crash durability is untested |
+| `STO-4`, `STO-15`, `CNF-48`, `ADR-0032` decision 5: latch before its attribute, a failed attribute write poisons nothing, no decision log, claim after reserving workers | `policy-node::rev5::runtime` | `drills`; controls `lockdown-latch-not-published`, `lockdown-attribute-precedes-the-latch`, `failed-lockdown-attribute-poisons`, `claim-precedes-worker-start` | Crash durability is untested. A failed write is tested by removing the attribute, not on a full RAM disk. A failed sync and the printed warning are untested |
 | `STO-13`: a shortage during serving is retried | `policy-node::rev5`, `rev5::transport::Trouble` | `drills`; `guardian_start.rs` on a real process; control `failed-accept-ends-the-guardian` | A connection may be dropped during a thread shortage |
 | `SPN-39`, `DUR-31` repeated Escape broadcast | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_only_the_window_ends_an_escape`, `revision5_settled_blocks_hot`; `drills`; controls `settlement-ends-an-escape`, `lost-escape-abandoned`, `non-due-escape-gets-backend-work` | A reorganization can require cache repair before another broadcast |
 | `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | |

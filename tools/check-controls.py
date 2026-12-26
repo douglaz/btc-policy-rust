@@ -253,7 +253,63 @@ RUST_CONTROLS = [
         "policy-node/src/rev5/runtime.rs",
         "            self.locked.store(true, Ordering::Release);",
         "            // Omit the published RAM latch.",
-        "rev5::runtime::drills::lockdown_is_visible_before_policy_persistence",
+        "rev5::runtime::drills::lockdown_is_visible_before_its_attribute_is_written",
+    ),
+    (
+        "failed-lockdown-attribute-poisons",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "            self.unstored = self.persist_latch().err();\n",
+        "            if self.persist_latch().is_err() {\n"
+        "                self.poison(command);\n"
+        "            }\n",
+        "rev5::runtime::drills::a_lockdown_whose_attribute_cannot_be_stored_still_sends_the_escape",
+    ),
+    (
+        "lockdown-attribute-precedes-the-latch",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "            self.locked.store(true, Ordering::Release);\n"
+        "            // `STO-4`",
+        "            let _ = self.persist_latch();\n"
+        "            self.locked.store(true, Ordering::Release);\n"
+        "            // `STO-4`",
+        "rev5::runtime::drills::lockdown_is_visible_before_its_attribute_is_written",
+    ),
+    (
+        "due-escapes-retained-one-release-at-a-time",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        '            if decision.locked_down {\n'
+        '                // The core decides by holder quorum and by the Duress bit of every Carrier of the\n'
+        '                // pair. Take all its due Escapes before this pass releases or settles one.\n'
+        '                let materials = Arc::make_mut(&mut state.escape_history);\n'
+        '                for (id, _) in &work {\n'
+        '                    if let Some(material) = materials.get_mut(id) {\n'
+        '                        material.selected = true;\n'
+        '                    }\n'
+        '                }\n'
+        '            }\n'
+        '            (decision.locked_down, work, observe)\n'
+        '        };\n'
+        '        let mut failure = None;\n'
+        '        for (id, spend) in work {\n'
+        '            // Lockdown ends the ordinary work at once: the Escapes of the next pass are due.\n'
+        '            if self.poisoned() || self.locked.load(Ordering::Acquire) != locked {\n'
+        '                break;\n'
+        '            }\n',
+        '            (decision.locked_down, work, observe)\n'
+        '        };\n'
+        '        let mut failure = None;\n'
+        '        for (id, spend) in work {\n'
+        '            // Lockdown ends the ordinary work at once: the Escapes of the next pass are due.\n'
+        '            if self.poisoned() || self.locked.load(Ordering::Acquire) != locked {\n'
+        '                break;\n'
+        '            }\n'
+        '            if let Some(slot) = Arc::make_mut(&mut self.state().escape_history).get_mut(&id) {\n'
+        '                slot.selected = true;\n'
+        '            }\n',
+        "rev5::runtime::drills::one_failed_escape_does_not_end_the_release_pass",
     ),
     (
         "scan-with-a-deadline",

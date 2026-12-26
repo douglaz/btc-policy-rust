@@ -161,8 +161,8 @@ impl Federation {
 
     /// Run a 2-of-3 regtest ceremony and prepare the first `live` guardians.
     fn prepared(rpc: SocketAddr, live: usize, slack: u64) -> Self {
-        Self::prepared_with(rpc, live, slack, |held, own, config| {
-            prepare(held, own, config, false).unwrap()
+        Self::prepared_with(rpc, live, slack, |held, _, config| {
+            prepare(held, config, false).unwrap()
         })
     }
 
@@ -306,6 +306,13 @@ impl Federation {
     }
 
     fn submit_at(&self, coin: Coin, pin: &str) -> (String, u64) {
+        let (reply, txid) = self.ask(coin, pin);
+        assert!(reply["accepted"].is_object(), "{reply}");
+        (txid, reply["accepted"]["first_seen"].as_u64().unwrap())
+    }
+
+    /// The ruling on a Hot spend of one coin, and the txid of its Escape.
+    fn ask(&self, coin: Coin, pin: &str) -> (Value, String) {
         let (spend, _) = self.psbt(coin, &self.hot, HOT_FEE);
         let (escape, txid) = self.psbt(coin, &self.escape, ESCAPE_FEE);
         let nonce = hex::encode(random::<32>().unwrap());
@@ -316,9 +323,7 @@ impl Federation {
         body["spend"]["coord_sig"] = json!(hex::encode(signature.unwrap()));
         let body = body.to_string();
         let reply = http(self.ports[0], "POST", "/sign", body.as_bytes(), 10);
-        let reply = reply.expect("a ruling");
-        assert!(reply["accepted"].is_object(), "{reply}");
-        (txid, reply["accepted"]["first_seen"].as_u64().unwrap())
+        (reply.expect("a ruling"), txid)
     }
 
     #[track_caller]
@@ -550,11 +555,11 @@ fn one_failed_read_discards_no_cache_and_no_deadline() {
 }
 
 thread_local! {
-    static BEFORE_POLICY_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    static BEFORE_LATCH_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
 
-pub(super) fn before_policy_write() {
-    BEFORE_POLICY_WRITE.with(|hook| {
+pub(super) fn before_latch_write() {
+    BEFORE_LATCH_WRITE.with(|hook| {
         if let Some(check) = hook.take() {
             check();
         }
@@ -562,7 +567,7 @@ pub(super) fn before_policy_write() {
 }
 
 #[test]
-fn lockdown_is_visible_before_policy_persistence() {
+fn lockdown_is_visible_before_its_attribute_is_written() {
     let script = Arc::new(Script::default());
     let fake = Arc::clone(&script);
     let federation =
@@ -592,14 +597,13 @@ fn lockdown_is_visible_before_policy_persistence() {
         let check = Arc::clone(runtime);
         let marker = state.generation.try_clone().unwrap();
         let before_write = move || {
-            assert!(check.health().locked_down, "latch must precede the WAL");
+            assert!(check.health().locked_down, "the latch must come first");
             let written = rustix::fs::fgetxattr_query(&marker, LOCKDOWN);
             assert_ne!(written, Ok(1), "latch must precede its attribute");
         };
-        let before = state.wal.next_seq();
         if index != 1 {
             assert!(!state.apply(&receipt, true).unwrap().locked_down);
-            BEFORE_POLICY_WRITE.with(|hook| hook.replace(Some(Box::new(before_write))));
+            BEFORE_LATCH_WRITE.with(|hook| hook.replace(Some(Box::new(before_write))));
             let command = if index == 0 { "tick" } else { "release" };
             let command = Command {
                 now: at,
@@ -608,7 +612,6 @@ fn lockdown_is_visible_before_policy_persistence() {
             let reply = state.apply(&command, true).unwrap();
             assert!(reply.locked_down);
             assert_eq!(reply.code, if index == 0 { "ok" } else { "unknown" });
-            assert_eq!(state.wal.next_seq(), before + 2);
             assert_eq!(
                 rustix::fs::fgetxattr_query(&state.generation, LOCKDOWN),
                 Ok(1)
@@ -621,15 +624,14 @@ fn lockdown_is_visible_before_policy_persistence() {
                     .locked_down
             );
         } else {
-            // The immediate Duress receipt latches even when its persistent marker fails.
+            // The immediate Duress receipt latches and stays usable when its attribute fails.
             rustix::fs::fremovexattr(&state.generation, LOCKDOWN).unwrap();
-            BEFORE_POLICY_WRITE.with(|hook| hook.replace(Some(Box::new(before_write))));
-            assert!(state.apply(&receipt, true).is_err());
-            assert!(runtime.poisoned());
-            assert_eq!(state.wal.next_seq(), before);
+            BEFORE_LATCH_WRITE.with(|hook| hook.replace(Some(Box::new(before_write))));
+            assert!(state.apply(&receipt, true).unwrap().locked_down);
+            assert!(state.unstored.is_some() && !runtime.poisoned());
         }
         assert!(runtime.health().locked_down);
-        assert!(BEFORE_POLICY_WRITE.with(|hook| hook.take().is_none()));
+        assert!(BEFORE_LATCH_WRITE.with(|hook| hook.take().is_none()));
     }
 }
 
@@ -651,6 +653,10 @@ fn a_broken_policy_state_fails_closed() {
     assert!(panicked.join().is_err());
     assert!(runtime.deadline_tick() && runtime.health().locked_down);
     assert!(!runtime.deadline_tick(), "the heartbeat stops");
+    let broken = runtime.state.lock().err().unwrap().into_inner();
+    let stored = rustix::fs::fgetxattr_query(&broken.generation, LOCKDOWN);
+    assert_eq!(stored, Ok(1));
+    drop(broken);
     // No number of requests that meet the broken state uses up the places of the health report.
     federation.serve();
     for _ in 0..130 {
@@ -680,22 +686,17 @@ pub(super) fn before_claim(generation: &File) {
 }
 
 #[test]
-fn a_failed_claim_leaves_no_wal() {
+fn a_start_writes_nothing_beside_its_configuration() {
     let script = Script::default();
     let rpc = backend(Arc::new(move |m, p| script.answer(m, p)));
     Federation::prepared_with(rpc, 1, SLACK, |held, own, config| {
         LOSE_CLAIM.set(true);
-        let ready = prepare(held, own, config, false).unwrap();
+        let ready = prepare(held, config, false).unwrap();
         assert_eq!(ready.claim().unwrap_err().0, 123);
         drop(ready);
-        assert!(
-            !own.join("policy.wal").exists(),
-            "the failed claim consumed the WAL path"
-        );
-        assert_eq!(std::fs::read_dir(own).unwrap().count(), 1);
         rustix::fs::removexattr(config, GENERATION).unwrap();
         rustix::fs::setxattr(config, LOCKDOWN, b"1", rustix::fs::XattrFlags::REPLACE).unwrap();
-        let ready = prepare(held, own, config, false).unwrap();
+        let ready = prepare(held, config, false).unwrap();
         assert!(ready.state.locked.load(Ordering::Acquire));
         assert!(
             ready
@@ -711,7 +712,7 @@ fn a_failed_claim_leaves_no_wal() {
                 .unwrap()
                 .locked_down
         );
-        assert_eq!(ready.state.wal.next_seq(), 1);
+        assert_eq!(std::fs::read_dir(own).unwrap().count(), 1);
         ready
     });
 }
@@ -721,17 +722,16 @@ fn a_start_short_of_threads_can_be_repeated() {
     let script = Arc::new(Script::default());
     let fake = Arc::clone(&script);
     let rpc = backend(Arc::new(move |m, p| fake.answer(m, p)));
-    let federation = Federation::prepared_with(rpc, 1, SLACK, |held, own, config| {
+    let federation = Federation::prepared_with(rpc, 1, SLACK, |held, _, config| {
         FAIL_THREAD.set(true);
-        let (status, reason) = prepare(held, own, config, false).err().unwrap();
+        let (status, reason) = prepare(held, config, false).err().unwrap();
         assert_eq!((status, reason.as_str()), (143, "scripted thread shortage"));
         assert_eq!(
             rustix::fs::getxattr_query(config, GENERATION),
             Err(rustix::io::Errno::NODATA),
             "the generation was used before all required threads existed"
         );
-        assert!(!own.join("policy.wal").exists());
-        let ready = prepare(held, own, config, false).unwrap();
+        let ready = prepare(held, config, false).unwrap();
         assert_eq!(
             script.count("getblockchaininfo"),
             1,
@@ -765,6 +765,9 @@ fn check_escape_pass(extra_due: bool) {
     let visible = Arc::new(Mutex::new(BTreeSet::new()));
     let checked = Arc::new(Mutex::new(Vec::new()));
     let (shown, asked) = (Arc::clone(&visible), Arc::clone(&checked));
+    let guardian = Arc::new(Mutex::new(std::sync::Weak::<Runtime>::new()));
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let (reader, counts) = (Arc::clone(&guardian), Arc::clone(&taken));
     let rpc = backend(Arc::new(move |method, params| {
         Some(match method {
             "getblockchaininfo" => {
@@ -773,6 +776,11 @@ fn check_escape_pass(extra_due: bool) {
             "getmempoolentry" => {
                 let id = params[0].as_str().unwrap().to_owned();
                 asked.lock().unwrap().push(id.clone());
+                if let Some(runtime) = reader.lock().unwrap().upgrade() {
+                    let state = runtime.state();
+                    let selected = state.escape_history.values().filter(|slot| slot.selected);
+                    counts.lock().unwrap().push(selected.count());
+                }
                 if shown.lock().unwrap().contains(&id) {
                     Ok(json!({}))
                 } else {
@@ -825,6 +833,7 @@ fn check_escape_pass(extra_due: bool) {
         state.candidates.insert(id.into(), candidate);
     }
     drop(state);
+    *guardian.lock().unwrap() = Arc::downgrade(runtime);
     let mut mempool = MempoolRead::default();
     let _ = runtime.release_pass(&mut mempool);
     assert!(
@@ -834,6 +843,8 @@ fn check_escape_pass(extra_due: bool) {
     // "b" is resident and only settles here. "a" is due only with its holder quorum.
     let selected = |id: &str| runtime.state().escape_history[id].selected;
     assert_eq!((selected("a"), selected("b")), (extra_due, true));
+    let first = taken.lock().unwrap().first().copied();
+    assert_eq!(first, Some(1 + usize::from(extra_due)), "taken before the first read");
     if extra_due {
         checked.lock().unwrap().dedup();
         assert_eq!(*checked.lock().unwrap(), txids);
@@ -892,6 +903,30 @@ fn lockdown_ends_the_ordinary_release_work() {
     }
     let _ = runtime.release_pass(&mut MempoolRead::default());
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// `DUR-7` and `STO-4`: a guardian that cannot store its Lockdown attribute is locked down in
+/// memory, refuses new spends and still sends the Escape.
+#[test]
+fn a_lockdown_whose_attribute_cannot_be_stored_still_sends_the_escape() {
+    let script = Arc::new(Script::default());
+    let federation = script.federation(20);
+    for (runtime, ..) in &federation.members {
+        rustix::fs::fremovexattr(&runtime.state().generation, LOCKDOWN).unwrap();
+    }
+    *script.next.lock().unwrap() = federation.psbt(COIN, &federation.escape, ESCAPE_FEE).1;
+    federation.submit(COIN, DURESS_PIN);
+    until(DURESS + 2, "Lockdown", || {
+        federation.health(0).locked_down.then_some(())
+    });
+    script.until_sent_after(0);
+    let folder = std::fs::read_dir(federation._folder.0.join("guardian-0")).unwrap();
+    assert_eq!(folder.count(), 1, "a decision was written to storage");
+    let refused = federation.ask((&"11".repeat(32), 0, COIN.2), NORMAL_PIN).0;
+    assert_eq!(refused["refusal"]["code"], "FRAUD_SUSPECTED", "{refused}");
+    for (runtime, ..) in &federation.members {
+        assert!(!runtime.poisoned() && runtime.health().locked_down);
+    }
 }
 
 /// `SPN-39` and `DUR-31`: an Escape is never done inside its window. Each pass reads the network
@@ -1204,7 +1239,8 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
             .next()
             .expect("the accepted Escape has a retained slot");
         assert_eq!(slot.spend.tx.txid_display_hex(), txid);
-        assert!(!slot.selected, "only Lockdown selects");
+        let locked = state.locked.load(Ordering::Acquire);
+        assert!(locked || !slot.selected, "only Lockdown selects");
         assert!(materials.next().is_none());
     }
 }

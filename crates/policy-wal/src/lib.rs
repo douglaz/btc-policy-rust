@@ -193,7 +193,6 @@ pub enum WalEntry {
         tx_class: TxClass,
         hot_charge: u64,
     },
-    Revision5 { command: policy_ffi::rev5::Command },
     Poison,
 }
 
@@ -261,7 +260,7 @@ impl WalEntry {
                 now: *now,
             }),
             WalEntry::Freeze { .. } => None,
-            WalEntry::Carrier { .. } | WalEntry::Authority { .. } | WalEntry::Revision5 { .. } => None,
+            WalEntry::Carrier { .. } | WalEntry::Authority { .. } => None,
             WalEntry::Poison => Some(Action::Poison),
         }
     }
@@ -359,11 +358,6 @@ impl EncryptedWal {
             },
             entries,
         ))
-    }
-
-    /// The caller has renamed the log file. Later entries go to its new path.
-    pub fn moved_to(&mut self, path: &Path) {
-        self.path = path.to_path_buf();
     }
 
     /// Encrypt, authenticate, append, and `fsync` a single WAL entry.

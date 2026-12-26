@@ -86,9 +86,10 @@ not check either.
 The guardian serves at once and reads the vault's coins in the background with a
 full UTXO-set scan, which can take hours on a public chain. Until that scan has
 finished, **Automatic Escape does not work on this guardian**. Lockdown still
-comes on time. Its in-memory latch becomes visible before the guardian writes
-persistent state. A failed write leaves the guardian locked and poisoned. The
-guardian prints a warning at the start and whenever the state
+comes on time. Its in-memory latch becomes visible before the guardian writes the
+Lockdown attribute of its configuration file. If that write fails, the guardian
+stays in Lockdown, its Escape goes on, and the watchtower prints a warning on its
+next pass. The guardian keeps no log of its decisions. The guardian prints a warning at the start and whenever the state
 below changes.
 
 - A scan has no time limit, and blocks that arrive meanwhile are read afterwards.

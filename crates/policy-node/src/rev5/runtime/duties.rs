@@ -92,7 +92,15 @@ impl Runtime {
         let mut tower = Watchtower::new(script, self.startup_height);
         while !self.state.is_poisoned() {
             let pass = catch_unwind(AssertUnwindSafe(|| {
-                let authorized = Arc::clone(&self.state().authorized);
+                let (authorized, unstored) = {
+                    let mut state = self.state();
+                    (Arc::clone(&state.authorized), state.unstored.take())
+                };
+                if let Some(error) = unstored {
+                    say(format!(
+                        "WARNING: the Lockdown attribute was not stored: {error}"
+                    ));
+                }
                 let (spends, behind) = tower
                     .pass(&self.rpc, &mut say)
                     .map_err(|err| err.to_string())?;
