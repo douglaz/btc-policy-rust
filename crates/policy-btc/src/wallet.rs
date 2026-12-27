@@ -747,5 +747,5 @@ fn with_checksum(backend: &impl Backend, descriptor: &str) -> Result<String> {
 }
 
 const REPAIR: &str = "WARNING: a reorganization passed the vault wallet's settled block: \
-    a new full scan starts, and Automatic Escape is unavailable from the next block until it has \
-    finished";
+    a new full scan starts, and Automatic Escape is unavailable, at once or from the next block, \
+    until it has finished";

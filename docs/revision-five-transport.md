@@ -128,8 +128,8 @@ vault's script. It watches that script and holds no key.
   that the wallet cannot be read. A full scan has room for about 150 000 coins.
 - The import rests on a block about ten below the full scan that it started from. If a
   reorganization replaces that block, the wallet needs a repair: the guardian starts a
-  new full scan, and Automatic Escape is unavailable from the next block until that scan
-  has finished.
+  new full scan, and Automatic Escape is unavailable, at once or from the next block,
+  until that scan has finished.
 - No signature, Lockdown or Escape waits for the wallet, and a request never causes a
   wallet call.
 
