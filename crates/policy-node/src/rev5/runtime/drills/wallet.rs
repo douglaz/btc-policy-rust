@@ -149,7 +149,7 @@ impl Bench {
         for (member, (runtime, ..)) in self.federation.members.iter().enumerate() {
             let cache = until(30, "a cache at the tip", || {
                 let cache = runtime.vault_at(&tip)?;
-                (cache.wallet == served).then_some(cache)
+                (runtime.wallet_serving.load(Ordering::SeqCst) == served).then_some(cache)
             });
             assert_eq!(cache.coins, truth);
             assert_eq!(self.federation.health(member).vault_wallet_serving, served);
@@ -204,6 +204,13 @@ fn live_bitcoind_the_vault_wallet_serves_every_coin_through_spends_and_a_short_r
     assert_eq!(bench.at_tip(false).coins.len(), 2);
     held.store(false, Ordering::SeqCst);
     assert_eq!(bench.at_tip(true).coins.len(), 2);
+
+    // A listing that gets no reply holds up neither the walk of a new block nor its report.
+    let held = bench.hold("listunspent", "");
+    core.mine(1);
+    bench.at_tip(false);
+    held.store(false, Ordering::SeqCst);
+    bench.at_tip(true);
 
     // A deposit, then a block without the spend that waits in the mempool, then one with it.
     bench.fund(0.3);
@@ -334,7 +341,9 @@ fn live_bitcoind_both_pin_paths_make_the_same_wallet_calls() {
         bench.core.mine(1);
         let tip = bench.tip();
         until(30, "the next block", || {
-            bench.federation.members[0].0.vault_at(&tip)
+            let runtime = &bench.federation.members[0].0;
+            runtime.vault_at(&tip)?;
+            runtime.wallet_serving.load(Ordering::SeqCst).then_some(())
         });
         let mut health = bench.federation.health(0);
         assert!(

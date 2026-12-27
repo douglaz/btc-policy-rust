@@ -166,13 +166,15 @@ fn importer(guardian: &Guardian) -> Importer<Call> {
 }
 
 impl Guardian {
-    /// Work until nothing is due, and let the refresher read the result.
+    /// Work and refresh in turn until nothing is due.
     #[track_caller]
     fn import(&mut self) {
-        let mut importer = importer(self);
+        let (mut importer, mut idle) = (importer(self), 0);
         for _ in 0..20 {
-            if !importer.pass(&self.world, &mut |line| self.said.push(line)) {
-                self.pass();
+            let worked = importer.pass(&self.world, &mut |line| self.said.push(line));
+            idle = if worked { 0 } else { idle + 1 };
+            self.pass();
+            if idle == 2 {
                 return;
             }
         }
@@ -180,7 +182,7 @@ impl Guardian {
     }
 
     fn served(&self) -> bool {
-        self.matches_chain() && self.caches.last().unwrap().wallet
+        self.matches_chain() && self.served
     }
 }
 
@@ -232,10 +234,16 @@ fn a_replaced_settled_block_latches_a_repair_that_only_a_new_scan_starts() {
     guardian.import();
     assert!(guardian.served());
     world.reorg(14, 15);
+    guardian.pass();
+    importer(&guardian).pass(&world, &mut |_| ());
     let before = guardian.caches.len();
     guardian.run(50);
     world.mine(&VAULT, vec![]);
     guardian.run(49);
+    // The scan ends, and its block cannot be checked for a while. That asks for no other scan.
+    world.fail(|method, _| (method == "getblockhash").then(|| lost().unwrap()));
+    guardian.run(3);
+    world.fail(|_, _| None);
     assert_eq!((guardian.caches.len(), world.count("start")), (before, 2));
     let mut idle = importer(&guardian);
     assert!(!idle.pass(&world, &mut |_| ()), "no repair before its scan");
@@ -341,4 +349,40 @@ fn a_new_guardian_repairs_the_wallet_that_an_earlier_one_left() {
         (world.count("start"), world.wallet.borrow().markers()),
         (3, 2)
     );
+}
+
+#[test]
+fn a_wallet_that_does_not_answer_holds_up_no_walk_and_is_asked_ever_less_often() {
+    let (world, _) = old_coins(true);
+    let mut guardian = Guardian::new(&world);
+    guardian.run(102);
+    guardian.import();
+    assert!(guardian.served());
+    // One refresh reaches the new tip without a word from the wallet.
+    world.mine(&VAULT, vec![]);
+    guardian.pass();
+    assert!(guardian.matches_chain() && !guardian.served());
+    // The late answer changes the report and not the cache.
+    let caches = guardian.caches.len();
+    guardian.import();
+    assert_eq!((guardian.served(), guardian.caches.len()), (true, caches));
+
+    // A block that cannot be read needs no scan while the wallet can answer.
+    world.mine(&VAULT, vec![]);
+    world.fail(|method, _| (method == "getblock").then(|| lost().unwrap()));
+    guardian.pass();
+    guardian.import();
+    assert_eq!((guardian.served(), world.count("start")), (true, 1));
+
+    // The wallet imports well and never lists its coins.
+    world.fail(|method, _| (method == "listunspent").then(|| lost().unwrap()));
+    world.mine(&VAULT, vec![]);
+    guardian.pass();
+    let (asked, end) = (world.count("listunspent"), world.now.get() + secs(600));
+    let mut worker = importer(&guardian);
+    while world.now.get() < end {
+        worker.pass(&world, &mut |_| ());
+    }
+    let asked = world.count("listunspent") - asked;
+    assert!((10..20).contains(&asked), "{asked} listings in ten minutes");
 }

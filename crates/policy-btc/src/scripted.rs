@@ -455,6 +455,8 @@ struct Guardian {
     refresher: Refresher<Call>,
     wallet: Arc<VaultWallet>,
     caches: Vec<Arc<Cache>>,
+    /// The last report said that the wallet served the cache.
+    served: bool,
     states: Vec<ChainSync>,
     said: Vec<String>,
 }
@@ -467,6 +469,7 @@ impl Guardian {
             refresher: Refresher::new(Arc::clone(&wallet), Limits::FIXED),
             wallet,
             caches: vec![],
+            served: false,
             states: vec![],
             said: vec![],
         }
@@ -474,8 +477,9 @@ impl Guardian {
 
     fn pass(&mut self) -> Vec<VaultSpend> {
         let (caches, states) = (&mut self.caches, &mut self.states);
-        let world = Rc::clone(&self.world);
-        let mut publish = |sync: ChainSync, cache: Option<&Arc<Cache>>| {
+        let (world, served) = (Rc::clone(&self.world), &mut self.served);
+        let mut publish = |sync: ChainSync, cache: Option<&Arc<Cache>>, wallet| {
+            *served = wallet;
             if let Some(cache) = cache {
                 assert_eq!(
                     world
@@ -493,7 +497,10 @@ impl Guardian {
             if states.last() != Some(&sync) {
                 states.push(sync);
             }
-            if let Some(cache) = cache.filter(|cache| caches.last() != Some(cache)) {
+            // A new pointer is a new cache to an Escape in progress, whatever it holds.
+            let known =
+                |cache: &Arc<Cache>| caches.last().is_some_and(|old| Arc::ptr_eq(old, cache));
+            if let Some(cache) = cache.filter(|cache| !known(cache)) {
                 caches.push(Arc::clone(cache));
             }
         };

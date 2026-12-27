@@ -1076,7 +1076,6 @@ fn due_escape(federation: &Federation, script: &Script) -> Arc<Spend> {
             (format!("{}:0", COIN.0), COIN.2),
             (format!("{}:1", COIN.0), 1000),
         ]),
-        wallet: false,
     }));
     spend
 }

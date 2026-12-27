@@ -3,7 +3,7 @@
 
 use crate::rev5::sats;
 use crate::scan::{text, Backend, Limits, Pending, Scan};
-use crate::wallet::{Reading, Seed, VaultWallet, REPAIR};
+use crate::wallet::{Seed, VaultWallet};
 use crate::BtcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,8 +55,6 @@ pub fn tip(backend: &impl Backend) -> Result<Anchor> {
 pub struct Cache {
     pub anchor: Anchor,
     pub coins: BTreeMap<String, u64>,
-    /// The descriptor wallet served these coins (`API-19`).
-    pub wallet: bool,
 }
 
 /// The coins of a complete scan with the height each was confirmed at, at the scan's own block.
@@ -308,12 +306,15 @@ pub struct Refresher<C> {
     /// An inactive scan held across an unanswered repair read.
     repair_base: Option<Scanned>,
     cache: Option<Arc<Cache>>,
+    /// The descriptor wallet served the cache (`API-19`).
+    served: bool,
     /// The cache matches the tip of the last successful tip read.
     current: bool,
 }
 
-/// Where the refresher puts what it learns.
-pub type Publish<'a> = &'a mut dyn FnMut(ChainSync, Option<&Arc<Cache>>);
+/// Where the refresher puts what it learns: its report, the cache in service, and whether the
+/// descriptor wallet served that cache.
+pub type Publish<'a> = &'a mut dyn FnMut(ChainSync, Option<&Arc<Cache>>, bool);
 
 impl<C: Pending> Refresher<C> {
     pub fn new(wallet: Arc<VaultWallet>, limits: Limits) -> Self {
@@ -325,6 +326,7 @@ impl<C: Pending> Refresher<C> {
             seed: None,
             repair_base: None,
             cache: None,
+            served: false,
             current: false,
         }
     }
@@ -348,9 +350,9 @@ impl<C: Pending> Refresher<C> {
         }
     }
 
-    /// One refresh: collect a finished scan, look at the tip, then read the wallet, or walk at most
-    /// 32 blocks towards the tip. Returns the vault spends of the walked blocks, and whether to go
-    /// on at once.
+    /// One refresh: collect a finished scan, look at the tip, then take the wallet's answer for it,
+    /// or walk at most 32 blocks towards it. Nothing here waits for the wallet. Returns the vault
+    /// spends of the walked blocks, and whether to go on at once.
     pub fn pass(
         &mut self,
         backend: &impl Backend<Call = C>,
@@ -368,7 +370,6 @@ impl<C: Pending> Refresher<C> {
                     let cache = Cache {
                         anchor,
                         coins: coins.collect(),
-                        wallet: false,
                     };
                     self.scanned = Some((cache, seed));
                 }
@@ -376,8 +377,8 @@ impl<C: Pending> Refresher<C> {
             }
         }
         self.current = false;
-        let Ok(mut seen) = tip(backend) else {
-            publish(self.sync(), None);
+        let Ok(tip) = tip(backend) else {
+            publish(self.sync(), None, false);
             return (vec![], false);
         };
         let mut inactive_scan = match self.collect(backend) {
@@ -390,51 +391,23 @@ impl<C: Pending> Refresher<C> {
             }
         };
         let at = self.cache.as_ref().map(|cache| &cache.anchor);
-        self.current = at == Some(&seen);
+        self.current = at == Some(&tip);
         // Remove a disconnected anchor from service before any potentially slow repair work.
         let active = self.current
             || at.is_some_and(|anchor| anchor.active(backend).is_ok_and(|active| active));
-        publish(self.sync(), self.cache.as_ref().filter(|_| active));
+        publish(
+            self.sync(),
+            self.cache.as_ref().filter(|_| active),
+            active && self.served,
+        );
         // The wallet work starts from a scan only after its publication.
         if let Some((seed, installed)) = self.seed.take() {
             self.wallet.offer(seed, installed);
         }
-        let proved = self.wallet.proved();
-        let served = self.cache.as_ref().is_some_and(|cache| cache.wallet);
-        if let Some(proved) = proved.filter(|_| !self.current || !served) {
-            let reader = backend.wallet(self.wallet.name());
-            match self.wallet.read(&reader, &proved, &seen) {
-                Ok(Reading::Coins(next)) => {
-                    self.cache = Some(Arc::new(next));
-                    self.current = true;
-                }
-                Ok(Reading::Moved) => {}
-                Ok(Reading::Unseated) => {
-                    say(REPAIR.into());
-                    self.wallet.latch();
-                }
-                Err(error) => {
-                    say(format!(
-                        "WARNING: the wallet {} could not be read ({error}): the vault's coins \
-                         come from scans and blocks",
-                        self.wallet.name()
-                    ));
-                    self.wallet.suspend();
-                }
-            }
-            // A block that arrived during a discarded read is walked too.
-            if !self.current && !self.wallet.replacing() {
-                match tip(backend) {
-                    Ok(newer) => seen = newer,
-                    Err(_) => {
-                        publish(self.sync(), None);
-                        return (vec![], false);
-                    }
-                }
-            }
-        }
-        let tip = seen;
-        if self.wallet.wants_scan() {
+        self.adopt(&tip);
+        let asked = !(self.current && self.served) && self.wallet.ask(&tip);
+        // A finished scan that waits for its check is still the one that is wanted.
+        if self.wallet.wants_scan() && self.scanned.is_none() {
             self.scan.want(backend);
         } else if self.current {
             self.scan.forgo_retry();
@@ -442,9 +415,11 @@ impl<C: Pending> Refresher<C> {
         // Until the scan of a repair is published, nothing else moves the cache (`WTC-9`).
         if self.current || self.wallet.replacing() {
             self.repair_base = None;
+            let shown = active || self.current;
             publish(
                 self.sync(),
-                self.cache.as_ref().filter(|_| active || self.current),
+                self.cache.as_ref().filter(|_| shown),
+                shown && self.served,
             );
             return (vec![], false);
         }
@@ -459,17 +434,21 @@ impl<C: Pending> Refresher<C> {
             .ok_or_else(|| bad("no cache"))
             .and_then(|base| self.walk(backend, &tip, base.clone()));
         // Without a cache to walk from, or after a walk that was discarded whole, only a scan
-        // helps for certain. The next refresh tries the walk again while it runs.
-        if walked.is_err() && self.scanned.is_none() {
+        // helps for certain. The next refresh tries the walk again while it runs. A usable wallet
+        // that was asked just now has until then to make the scan needless.
+        if walked.is_err() && self.scanned.is_none() && !asked {
             self.scan.want(backend);
         }
         match walked {
             // The wallet work can find that a repair is due while the walk is under way.
             Ok(_) if self.wallet.replacing() => (vec![], true),
             Ok((next, spends)) => {
-                self.current = next.anchor == tip;
-                self.cache = Some(Arc::new(next));
-                publish(self.sync(), self.cache.as_ref());
+                // The wallet can have answered during the walk, and it is the preferred source.
+                if !self.adopt(&tip) {
+                    self.current = next.anchor == tip;
+                    self.serve(next, false);
+                }
+                publish(self.sync(), self.cache.as_ref(), self.served);
                 (spends, !self.current)
             }
             Err(error) => {
@@ -485,10 +464,29 @@ impl<C: Pending> Refresher<C> {
                 }
                 self.scanned = self.scanned.take().or(inactive_scan);
                 say(format!("the vault cache walk will be retried: {error}"));
-                publish(self.sync(), None);
+                publish(self.sync(), None, false);
                 (vec![], false)
             }
         }
+    }
+
+    /// Put this inventory in service. One that equals the cache leaves it in place, because an Escape
+    /// in progress is bound to that very cache.
+    fn serve(&mut self, next: Cache, wallet: bool) {
+        if self.cache.as_deref() != Some(&next) {
+            self.cache = Some(Arc::new(next));
+        }
+        self.served = wallet;
+    }
+
+    /// Serve the wallet's coins if it has answered for this tip.
+    fn adopt(&mut self, tip: &Anchor) -> bool {
+        let Some(next) = self.wallet.answer(tip) else {
+            return false;
+        };
+        self.serve(next, true);
+        self.current = true;
+        true
     }
 
     /// Install an active scan at its own block, or return an inactive scan for private repair.
@@ -508,7 +506,7 @@ impl<C: Pending> Refresher<C> {
         if let Some((scanned, seed)) = self.scanned.take() {
             self.seed = Some((seed, wins));
             if wins {
-                self.cache = Some(Arc::new(scanned));
+                self.serve(scanned, false);
             }
         }
         Ok(None)
@@ -520,7 +518,6 @@ impl<C: Pending> Refresher<C> {
         tip: &Anchor,
         mut next: Cache,
     ) -> Result<(Cache, Vec<VaultSpend>)> {
-        next.wallet = false;
         disconnect(backend, &mut next, &self.wallet.script)?;
         let from = next.anchor.height;
         if from >= tip.height {

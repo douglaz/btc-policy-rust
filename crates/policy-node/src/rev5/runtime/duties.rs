@@ -55,10 +55,11 @@ impl Runtime {
         let mut refresher = Refresher::new(Arc::clone(&self.wallet), self.limits);
         let mut shown = None;
         loop {
-            let mut publish = |sync: ChainSync, cache: Option<&Arc<Cache>>| {
-                *self.vault.lock().expect("vault cache") = cache.cloned();
-                let served = cache.is_some_and(|cache| cache.wallet);
+            let mut publish = |sync: ChainSync, cache: Option<&Arc<Cache>>, served: bool| {
+                let mut vault = self.vault.lock().expect("vault cache");
                 self.wallet_serving.store(served, Ordering::Release);
+                *vault = cache.cloned();
+                drop(vault);
                 self.sync.store(sync.pack(), Ordering::Release);
             };
             let pass = catch_unwind(AssertUnwindSafe(|| {
@@ -71,7 +72,7 @@ impl Runtime {
                 }
                 Err(_) => {
                     refresher = Refresher::new(Arc::clone(&self.wallet), self.limits);
-                    publish(refresher.sync(), None);
+                    publish(refresher.sync(), None, false);
                     false
                 }
             };
@@ -88,15 +89,15 @@ impl Runtime {
         }
     }
 
-    /// Create, import and repair the descriptor wallet. The work can take hours, so nothing waits
-    /// for it, and it reads no PIN, request or Lockdown state.
+    /// Create, import, repair and read the descriptor wallet. The work can take hours, so nothing
+    /// waits for it, and it reads no PIN, request or Lockdown state.
     pub(super) fn import(&self) {
         let mut say = voice();
         let mut importer = Importer::new(Arc::clone(&self.wallet), self.limits);
         loop {
             let pass = catch_unwind(AssertUnwindSafe(|| importer.pass(&self.rpc, &mut say)));
             if !matches!(pass, Ok(true)) {
-                thread::sleep(REFRESH);
+                self.wallet.pause(REFRESH);
             }
         }
     }

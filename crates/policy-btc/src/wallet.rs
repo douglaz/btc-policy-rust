@@ -6,8 +6,9 @@
 //! blocks, and an inert completion marker. The plan and its checkpoints are the label of the
 //! vault's address, so they live and die with the wallet and are not among its descriptors.
 //!
-//! [`Importer`] does this work on a thread of its own. The cache refresher reads the finished
-//! wallet. They meet in [`VaultWallet`], whose lock is never held during a backend call.
+//! [`Importer`] does this work on a thread of its own, and then reads the finished wallet there for
+//! the cache refresher, which never waits for it. They meet in [`VaultWallet`], whose lock is never
+//! held during a backend call.
 
 use crate::chain::{bad, outpoint, vault_blocks, Anchor, Cache, SCAN_LIMIT};
 use crate::rev5::sats;
@@ -16,7 +17,8 @@ use crate::BtcError;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// How far below the scan's block an import settles.
 const SETTLED: u64 = 10;
@@ -60,6 +62,9 @@ struct Shared {
     seed: Option<Seed>,
     /// The wallet is complete, with its history proved through this block.
     proved: Option<Anchor>,
+    /// The tip at which the refresher wants the coins, until the wallet has answered for it.
+    asked: Option<Anchor>,
+    answer: Option<Cache>,
 }
 
 impl Shared {
@@ -78,6 +83,7 @@ pub struct VaultWallet {
     owner: String,
     pub(crate) script: String,
     shared: Mutex<Shared>,
+    bell: Condvar,
 }
 
 struct Marker {
@@ -103,7 +109,10 @@ impl Held {
     }
 }
 
-pub(crate) enum Reading {
+enum Outcome {
+    /// The import is complete, with the history proved through this block.
+    Ready(Anchor),
+    Unplanned(Need),
     Coins(Cache),
     /// The tip moved, which says nothing about the wallet.
     Moved,
@@ -140,6 +149,7 @@ impl VaultWallet {
             owner,
             script: hex::encode(script),
             shared: Mutex::default(),
+            bell: Condvar::new(),
         }
     }
 
@@ -151,9 +161,30 @@ impl VaultWallet {
         self.shared.lock().expect("vault wallet state")
     }
 
-    /// The block through which a usable wallet has proved its history.
-    pub(crate) fn proved(&self) -> Option<Anchor> {
-        self.shared().proved.clone()
+    /// Ask for the coins at this tip. Whether a usable wallet has only now heard of it, or has just
+    /// answered.
+    pub(crate) fn ask(&self, tip: &Anchor) -> bool {
+        let mut shared = self.shared();
+        if (shared.answer.as_ref()).is_some_and(|cache| cache.anchor == *tip) {
+            return true;
+        }
+        if shared.asked.as_ref() == Some(tip) {
+            return false;
+        }
+        shared.asked = Some(tip.clone());
+        self.bell.notify_one();
+        shared.proved.is_some()
+    }
+
+    /// The coins that the wallet listed at exactly this tip. An older answer is dropped.
+    pub(crate) fn answer(&self, tip: &Anchor) -> Option<Cache> {
+        let answer = self.shared().answer.take();
+        answer.filter(|cache| cache.anchor == *tip)
+    }
+
+    /// Pause the wallet work for so long, or until the refresher asks for a new tip.
+    pub fn pause(&self, time: Duration) {
+        drop(self.bell.wait_timeout(self.shared(), time));
     }
 
     /// Only a new full scan may move the cache.
@@ -164,15 +195,6 @@ impl VaultWallet {
     pub(crate) fn wants_scan(&self) -> bool {
         let shared = self.shared();
         shared.replace || shared.need == Need::Scan
-    }
-
-    pub(crate) fn latch(&self) {
-        self.shared().latch();
-    }
-
-    /// Stop reading a wallet that failed. The importer looks at it again.
-    pub(crate) fn suspend(&self) {
-        self.shared().proved = None;
     }
 
     /// Hand a scan to the wallet work, once the cache has been published. A repair takes only a
@@ -261,29 +283,24 @@ impl VaultWallet {
         backend: &impl Backend,
         proved: &Anchor,
         tip: &Anchor,
-    ) -> Result<Option<Reading>> {
+    ) -> Result<Option<Outcome>> {
         let processed = self.processed(backend)?;
         let held = self.held(backend)?;
         if held.since.is_none() || held.markers.is_empty() {
             return Err(bad("it lacks a descriptor or a completion marker"));
         }
         if !held.covers(backend, u64::MAX)? {
-            return Ok(Some(Reading::Unseated));
+            return Ok(Some(Outcome::Unseated));
         }
         if !proved.active(backend)? {
             return Err(bad("the last block of its proved history was replaced"));
         }
-        Ok((processed != *tip).then_some(Reading::Moved))
+        Ok((processed != *tip).then_some(Outcome::Moved))
     }
 
     /// The vault's confirmed coins at `tip`, from one unspent listing and a since-block
     /// reconciliation. Supplies nothing unless the wallet stands at that tip before and after.
-    pub(crate) fn read(
-        &self,
-        backend: &impl Backend,
-        proved: &Anchor,
-        tip: &Anchor,
-    ) -> Result<Reading> {
+    fn read(&self, backend: &impl Backend, proved: &Anchor, tip: &Anchor) -> Result<Outcome> {
         if let Some(other) = self.standing(backend, proved, tip)? {
             return Ok(other);
         }
@@ -335,13 +352,12 @@ impl VaultWallet {
             }
         }
         if since["lastblock"] != *tip.hash {
-            return Ok(Reading::Moved);
+            return Ok(Outcome::Moved);
         }
         let after = self.standing(backend, proved, tip)?;
-        Ok(after.unwrap_or(Reading::Coins(Cache {
+        Ok(after.unwrap_or(Outcome::Coins(Cache {
             anchor: tip.clone(),
             coins,
-            wallet: true,
         })))
     }
 }
@@ -398,19 +414,16 @@ impl Plan {
     }
 }
 
-enum Outcome {
-    Ready(Anchor),
-    Unseated,
-    Unplanned(Need),
-}
-
-/// The one worker that creates, imports and repairs the wallet.
+/// The one worker that creates, imports, repairs and reads the wallet.
 pub struct Importer<C> {
     wallet: Arc<VaultWallet>,
     long: Scan<C>,
     limits: Limits,
+    /// It starts again only after a whole read, because a wallet can import well and never list.
     backoff: Backoff,
     percent: Option<u64>,
+    /// The last read was whole.
+    reads: bool,
 }
 
 impl<C: Pending> Importer<C> {
@@ -422,33 +435,49 @@ impl<C: Pending> Importer<C> {
             limits,
             backoff: Backoff::new(limits),
             percent: None,
+            reads: false,
         }
     }
 
-    /// One attempt at the wallet work, from what the wallet holds now. It lasts as long as the
-    /// work does. Returns false when there is nothing to do.
+    /// One attempt at the wallet work, from what the wallet holds now, or one read of the finished
+    /// wallet. It lasts as long as the work does. Returns false when there is nothing to do yet.
     pub fn pass(&mut self, backend: &impl Backend<Call = C>, say: &mut dyn FnMut(String)) -> bool {
         let wallet = Arc::clone(&self.wallet);
-        let (seed, latched) = {
+        let (seed, latched, proved, asked) = {
             let shared = wallet.shared();
-            if shared.proved.is_some() || shared.replace || shared.need != Need::Nothing {
+            if shared.replace || shared.need != Need::Nothing {
                 return false;
             }
-            (shared.seed.clone(), shared.latched)
+            let (proved, asked) = (shared.proved.clone(), shared.asked.clone());
+            (shared.seed.clone(), shared.latched, proved, asked)
         };
         let backend = backend.wallet(&wallet.name);
-        let outcome = self.advance(&backend, seed.as_ref(), latched, say);
+        let outcome = match (proved, asked) {
+            (Some(_), None) => return false,
+            (Some(proved), Some(tip)) => wallet.read(&backend, &proved, &tip),
+            (None, _) => self.advance(&backend, seed.as_ref(), latched, say),
+        };
         match outcome {
             Ok(Outcome::Ready(proved)) => {
-                self.backoff = Backoff::new(self.limits);
-                say(format!("the vault wallet {} is complete", wallet.name));
                 let mut shared = wallet.shared();
                 shared.latched = false;
                 shared.proved = Some(proved);
             }
+            Ok(Outcome::Coins(cache)) => {
+                self.backoff = Backoff::new(self.limits);
+                if !std::mem::replace(&mut self.reads, true) {
+                    say(format!("the vault wallet {} is complete", wallet.name));
+                }
+                let mut shared = wallet.shared();
+                if shared.asked.as_ref() == Some(&cache.anchor) {
+                    shared.asked = None;
+                }
+                shared.answer = Some(cache);
+            }
+            Ok(Outcome::Moved) => return false,
             Ok(Outcome::Unseated) => {
                 say(REPAIR.into());
-                wallet.latch();
+                wallet.shared().latch();
             }
             Ok(Outcome::Unplanned(need)) => {
                 let mut shared = wallet.shared();
@@ -459,9 +488,11 @@ impl<C: Pending> Importer<C> {
                 }
             }
             Err(error) => {
+                self.reads = false;
+                wallet.shared().proved = None;
                 let delay = self.backoff.next();
                 say(format!(
-                    "WARNING: the wallet {} is not usable yet ({error}): the vault's coins come \
+                    "WARNING: the wallet {} cannot be used now ({error}): the vault's coins come \
                      from scans and blocks, next try in {} s",
                     wallet.name,
                     delay.as_secs()
@@ -715,6 +746,6 @@ fn with_checksum(backend: &impl Backend, descriptor: &str) -> Result<String> {
     text(&backend.quick("getdescriptorinfo", json!([descriptor]))?["descriptor"])
 }
 
-pub(crate) const REPAIR: &str =
-    "WARNING: a reorganization passed the vault wallet's settled block: \
-    a new full scan starts, and Automatic Escape is unavailable until it has finished";
+const REPAIR: &str = "WARNING: a reorganization passed the vault wallet's settled block: \
+    a new full scan starts, and Automatic Escape is unavailable from the next block until it has \
+    finished";

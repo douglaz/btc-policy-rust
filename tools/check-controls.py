@@ -332,7 +332,7 @@ RUST_CONTROLS = [
         "policy-btc",
         "policy-btc/src/chain.rs",
         "        let at = self.cache.as_ref().map(|cache| &cache.anchor);",
-        "        if let Some(scan) = &inactive_scan { publish(self.sync(), Some(&Arc::new(scan.0.clone()))); }\n"
+        "        if let Some(scan) = &inactive_scan { publish(self.sync(), Some(&Arc::new(scan.0.clone())), false); }\n"
         "        let at = self.cache.as_ref().map(|cache| &cache.anchor);",
         "scripted::a_scan_outside_the_disconnect_limit_is_discarded",
     ),
@@ -510,6 +510,22 @@ RUST_CONTROLS = [
         '            _ if self.wallet.replacing() => true,\n',
         '',
         "scripted::wallet::a_new_guardian_repairs_the_wallet_that_an_earlier_one_left",
+    ),
+    (
+        "walk-waits-for-the-wallet",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        "        if self.current || self.wallet.replacing() {\n",
+        "        if self.current || asked || self.wallet.replacing() {\n",
+        "scripted::wallet::a_wallet_that_does_not_answer_holds_up_no_walk_and_is_asked_ever_less_often",
+    ),
+    (
+        "second-scan-beside-a-finished-one",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        "if self.wallet.wants_scan() && self.scanned.is_none() {",
+        "if self.wallet.wants_scan() {",
+        "scripted::wallet::a_replaced_settled_block_latches_a_repair_that_only_a_new_scan_starts",
     ),
     (
         "skipped-blocks-behind-the-descriptor-time",
