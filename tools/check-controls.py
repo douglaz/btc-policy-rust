@@ -213,9 +213,9 @@ RUST_CONTROLS = [
         "scan-progress-blocks-the-walk",
         "policy-btc",
         "policy-btc/src/scan.rs",
-        '            let status = backend.call_quick("scantxoutset", json!(["status"]));\n'
+        '            let status = backend.call_quick(method, params);\n'
         '            self.progress = Some((status, true));',
-        '            let status = backend.quick("scantxoutset", json!(["status"]));\n'
+        '            let status = backend.quick(method, params);\n'
         '            self.observe(now, status, say);',
         "scripted::a_slow_progress_read_cannot_hold_up_the_walk",
     ),
@@ -332,7 +332,7 @@ RUST_CONTROLS = [
         "policy-btc",
         "policy-btc/src/chain.rs",
         "        let at = self.cache.as_ref().map(|cache| &cache.anchor);",
-        "        if let Some(scan) = &inactive_scan { publish(self.sync(), Some(&Arc::new(scan.clone()))); }\n"
+        "        if let Some(scan) = &inactive_scan { publish(self.sync(), Some(&Arc::new(scan.0.clone()))); }\n"
         "        let at = self.cache.as_ref().map(|cache| &cache.anchor);",
         "scripted::a_scan_outside_the_disconnect_limit_is_discarded",
     ),
@@ -423,6 +423,101 @@ RUST_CONTROLS = [
         "                    due(id)\n",
         "                    !candidate.settled && due(id)\n",
         "rev5::runtime::drills::an_escape_that_the_network_loses_is_sent_again_inside_its_window",
+    ),
+    (
+        "marker-precedes-the-proof",
+        "policy-btc",
+        "policy-btc/src/wallet.rs",
+        '        let proved = self.prove(backend, &address, &mut plan, say)?;\n',
+        '        self.import(backend, &wallet.marker(&plan)?, None, say)?;\n'
+        '        let proved = self.prove(backend, &address, &mut plan, say)?;\n',
+        "scripted::wallet::an_interrupted_import_goes_on_from_what_the_wallet_holds",
+    ),
+    (
+        "birthday-ignores-the-scanned-coins",
+        "policy-btc",
+        "policy-btc/src/wallet.rs",
+        'spent.chain(seed.lowest).fold(height, u64::min)',
+        'spent.fold(height, u64::min)',
+        "scripted::wallet::an_interrupted_import_goes_on_from_what_the_wallet_holds",
+    ),
+    (
+        "birthday-ignores-the-spent-coins",
+        "policy-btc",
+        "policy-btc/src/wallet.rs",
+        'let spent = blocks.iter().filter_map(|block| block.oldest);',
+        'let spent = blocks.iter().filter_map(|_| None);',
+        "scripted::wallet::the_wallet_serves_only_a_history_proved_from_its_birthday",
+    ),
+    (
+        "import-stops-at-the-first-tip",
+        "policy-btc",
+        "policy-btc/src/wallet.rs",
+        '        loop {\n'
+        '            let processed = self.wallet.processed(backend)?;\n'
+        '            let first = match plan.proved.last() {\n'
+        '                Some(done) if *done == processed',
+        '        let processed = self.wallet.processed(backend)?;\n'
+        '        loop {\n'
+        '            let first = match plan.proved.last() {\n'
+        '                Some(done) if done.height == processed.height',
+        "scripted::wallet::the_wallet_serves_only_a_history_proved_from_its_birthday",
+    ),
+    (
+        "short-history-range-counts",
+        "policy-btc",
+        "policy-btc/src/wallet.rs",
+        'if !whole || !linked',
+        'if !linked',
+        "scripted::wallet::an_interrupted_import_goes_on_from_what_the_wallet_holds",
+    ),
+    (
+        "inactive-marker-accepted",
+        "policy-btc",
+        "policy-btc/src/wallet.rs",
+        'if marker.birthday <= birthday && marker.settled.active(backend)? {',
+        'if marker.birthday <= birthday {',
+        "scripted::wallet::a_replaced_settled_block_latches_a_repair_that_only_a_new_scan_starts",
+    ),
+    (
+        "wallet-hides-the-coins-of-lost-spends",
+        "policy-btc",
+        "policy-btc/src/wallet.rs",
+        'if row["category"] == "send" && row["confirmations"] == 0 {',
+        'if false && row["category"] == "send" {',
+        "scripted::wallet::the_wallet_serves_only_a_history_proved_from_its_birthday",
+    ),
+    (
+        "repair-without-a-latch",
+        "policy-btc",
+        "policy-btc/src/wallet.rs",
+        '            replace: true,\n',
+        '            replace: false,\n',
+        "scripted::wallet::a_replaced_settled_block_latches_a_repair_that_only_a_new_scan_starts",
+    ),
+    (
+        "walk-moves-a-latched-cache",
+        "policy-btc",
+        "policy-btc/src/wallet.rs",
+        "        self.shared().replace\n",
+        "        false\n",
+        "scripted::wallet::a_replaced_settled_block_latches_a_repair_that_only_a_new_scan_starts",
+    ),
+    (
+        "repair-keeps-the-old-cache",
+        "policy-btc",
+        "policy-btc/src/chain.rs",
+        '            _ if self.wallet.replacing() => true,\n',
+        '',
+        "scripted::wallet::a_new_guardian_repairs_the_wallet_that_an_earlier_one_left",
+    ),
+    (
+        "skipped-blocks-behind-the-descriptor-time",
+        "policy-btc",
+        "policy-btc/src/wallet.rs",
+        "is_none_or(|time| time + GRACE < since)",
+        "is_none_or(|_| since == u64::MAX)",
+        "scripted::wallet::an_interrupted_import_goes_on_from_what_the_wallet_holds",
     ),
 ]
 

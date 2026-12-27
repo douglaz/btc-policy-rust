@@ -1,6 +1,7 @@
-//! One supervisor for Bitcoin Core's full UTXO-set scan (`WTC-4`).
+//! One supervisor for Bitcoin Core's long operations (`WTC-4`): the full UTXO-set scan, and the load,
+//! the import and the history scans of the vault wallet.
 //!
-//! The scan runs on its own connection with no total deadline, and only that connection brings a
+//! The work runs on its own connection with no total deadline, and only that connection brings a
 //! result. Separate quick calls read the progress. The owner calls [`Scan::poll`] from its own
 //! loop, so no thread, lock or caller waits for the scan. A scan is never aborted: Core's abort
 //! names no owner, so it could stop another program's scan.
@@ -19,8 +20,10 @@ pub trait Pending {
 }
 
 /// What the supervised readers need from the outside. Tests script it with their own clock.
-pub trait Backend {
+pub trait Backend: Sized {
     type Call: Pending;
+    /// The same backend at the endpoint of one of its wallets. It serves every other call too.
+    fn wallet(&self, name: &str) -> Self;
     /// Monotonic time since any fixed moment.
     fn now(&self) -> Duration;
     fn sleep(&self, time: Duration);
@@ -55,6 +58,10 @@ pub(crate) fn text(value: &Value) -> Result<String, BtcError> {
 
 impl Backend for BitcoinRpcClient {
     type Call = LongCall;
+
+    fn wallet(&self, name: &str) -> Self {
+        self.at_wallet(name)
+    }
 
     fn now(&self) -> Duration {
         static START: OnceLock<Instant> = OnceLock::new();
@@ -144,8 +151,41 @@ struct Still {
     running: bool,
 }
 
+/// One long call. Only the full scan is repeated here: wallet work is first compared with what the
+/// wallet holds (`WTC-7`).
+#[derive(Clone, PartialEq)]
+pub(crate) struct Work {
+    pub name: &'static str,
+    pub method: &'static str,
+    pub params: Value,
+}
+
+const FULL_SCAN: &str = "scantxoutset";
+/// How often a caller that waits for wallet work looks for its reply.
+const TICK: Duration = Duration::from_millis(50);
+
+impl Work {
+    fn progress(&self) -> (&'static str, Value) {
+        match self.method {
+            FULL_SCAN => (FULL_SCAN, json!(["status"])),
+            _ => ("getwalletinfo", json!([])),
+        }
+    }
+
+    /// What one progress reply shows: nothing running, or a whole percentage. No reading at all if
+    /// the reply says neither.
+    fn sample(&self, value: &Value) -> Option<Option<u8>> {
+        let percent = match (self.method, value, &value["scanning"]) {
+            (FULL_SCAN, Value::Null, _) | (_, _, Value::Bool(false)) => return Some(None),
+            (FULL_SCAN, ..) => value["progress"].as_u64()?,
+            (_, _, scanning) => (scanning["progress"].as_f64()? * 100.0) as u64,
+        };
+        Some(Some(percent.min(100) as u8))
+    }
+}
+
 pub struct Scan<C> {
-    descriptor: String,
+    work: Work,
     /// The reply cap. A scan reply grows with the number of coins.
     cap: usize,
     limits: Limits,
@@ -164,8 +204,14 @@ pub struct Scan<C> {
 
 impl<C: Pending> Scan<C> {
     pub fn new(script: &[u8], cap: usize, limits: Limits) -> Self {
+        let descriptor = format!("raw({})", hex::encode(script));
+        let work = Work {
+            name: "the full scan",
+            method: FULL_SCAN,
+            params: json!(["start", [descriptor]]),
+        };
         Self {
-            descriptor: format!("raw({})", hex::encode(script)),
+            work,
             cap,
             limits,
             phase: Phase::Idle,
@@ -177,6 +223,30 @@ impl<C: Pending> Scan<C> {
             reached: None,
             still: None,
             stalled: false,
+        }
+    }
+
+    /// Do one piece of wallet work and wait for its reply, however long it takes. A failure is not
+    /// repeated here. The stall window goes on growing while the same work fails.
+    pub(crate) fn run(
+        &mut self,
+        backend: &impl Backend<Call = C>,
+        work: Work,
+        say: &mut dyn FnMut(String),
+    ) -> Result<Value, BtcError> {
+        if self.work != work {
+            self.work = work;
+            self.reset();
+        }
+        self.open(backend);
+        loop {
+            backend.sleep(TICK);
+            if let Some(reply) = self.poll(backend, say) {
+                return reply;
+            }
+            if !self.open_now() {
+                return Err(BtcError::Network("the backend sent no reply".into()));
+            }
         }
     }
 
@@ -235,8 +305,8 @@ impl<C: Pending> Scan<C> {
         // after the start.
         self.sampled = backend.now();
         self.settle_down();
-        let params = json!(["start", [self.descriptor]]);
-        self.phase = Phase::Open(backend.call_long("scantxoutset", params, self.cap));
+        let (method, params) = (self.work.method, self.work.params.clone());
+        self.phase = Phase::Open(backend.call_long(method, params, self.cap));
     }
 
     fn wait(&mut self, now: Duration, busy: bool, stall_retry: bool) -> Duration {
@@ -276,7 +346,8 @@ impl<C: Pending> Scan<C> {
         }
         if self.progress.is_none() && now.saturating_sub(self.sampled) >= self.limits.sample {
             self.sampled = now;
-            let status = backend.call_quick("scantxoutset", json!(["status"]));
+            let (method, params) = self.work.progress();
+            let status = backend.call_quick(method, params);
             self.progress = Some((status, true));
         }
         if let Some(status) = self.take_progress() {
@@ -298,6 +369,15 @@ impl<C: Pending> Scan<C> {
         reply: Result<Value, BtcError>,
         say: &mut dyn FnMut(String),
     ) -> Option<Result<Value, BtcError>> {
+        if self.work.method != FULL_SCAN {
+            match reply {
+                Ok(_) => self.reset(),
+                Err(_) => {
+                    self.wait(now, false, self.stalled);
+                }
+            }
+            return Some(reply);
+        }
         let error = match reply {
             Ok(value) => match value["success"].as_bool() {
                 Some(true) => {
@@ -334,15 +414,10 @@ impl<C: Pending> Scan<C> {
         status: Result<Value, BtcError>,
         say: &mut dyn FnMut(String),
     ) {
-        let progress = |value: &Value| value["progress"].as_u64().map(|done| done.min(100) as u8);
-        let percent = match status {
-            Ok(Value::Null) => None,
-            Ok(value) if progress(&value).is_some() => progress(&value),
-            _ => {
-                self.percent = None;
-                self.still = None;
-                return;
-            }
+        let Some(percent) = status.ok().and_then(|value| self.work.sample(&value)) else {
+            self.percent = None;
+            self.still = None;
+            return;
         };
         self.percent = percent;
         if !self.open_now() {
@@ -352,7 +427,7 @@ impl<C: Pending> Scan<C> {
         if advanced && self.reached.replace(percent.unwrap_or(0)).is_some() {
             self.still = None;
             if std::mem::take(&mut self.stalled) {
-                say("the full scan advances again".into());
+                say(format!("{} advances again", self.work.name));
             }
         }
         let running = percent.is_some();
@@ -373,12 +448,13 @@ impl<C: Pending> Scan<C> {
             let delay = self.wait(now, false, true);
             say(format!(
                 "WARNING: Bitcoin Core has run no scan for {minutes} min and sent no reply: \
-                 the connection counts as lost, new scan in {} s",
+                 the connection counts as lost, next try in {} s",
                 delay.as_secs()
             ));
         } else if !std::mem::replace(&mut self.stalled, true) {
             say(format!(
-                "WARNING: the full scan has not advanced for {minutes} min: still waiting for it"
+                "WARNING: {} has not advanced for {minutes} min: still waiting for it",
+                self.work.name
             ));
         }
     }

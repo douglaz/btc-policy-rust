@@ -3,6 +3,7 @@
 
 use crate::rev5::sats;
 use crate::scan::{text, Backend, Limits, Pending, Scan};
+use crate::wallet::{Reading, Seed, VaultWallet, REPAIR};
 use crate::BtcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +15,7 @@ use std::sync::Arc;
 const BLOCK_LIMIT: usize = 32 * 1024 * 1024;
 /// Some 150 000 coins. A guardian whose scan reply is refused has no Automatic Escape, so sending it
 /// dust must not get there cheaply.
-const SCAN_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const SCAN_LIMIT: usize = 64 * 1024 * 1024;
 const WALK: u64 = 32;
 const PASS: u64 = 144;
 const UNDO: usize = 100;
@@ -54,6 +55,8 @@ pub fn tip(backend: &impl Backend) -> Result<Anchor> {
 pub struct Cache {
     pub anchor: Anchor,
     pub coins: BTreeMap<String, u64>,
+    /// The descriptor wallet served these coins (`API-19`).
+    pub wallet: bool,
 }
 
 /// The coins of a complete scan with the height each was confirmed at, at the scan's own block.
@@ -80,7 +83,7 @@ pub(crate) fn scan_rows(value: &Value) -> Result<(Anchor, Vec<(String, u64, u64)
     Ok((anchor, rows))
 }
 
-fn outpoint(value: &Value) -> Option<String> {
+pub(crate) fn outpoint(value: &Value) -> Option<String> {
     let (txid, vout) = (value["txid"].as_str()?, value["vout"].as_u64()?);
     Some(format!("{txid}:{vout}"))
 }
@@ -97,10 +100,12 @@ fn list(value: &Value) -> Result<&Vec<Value>> {
     rows.ok_or_else(|| bad("block transaction field missing"))
 }
 
-struct VaultBlock {
-    anchor: Anchor,
+pub(crate) struct VaultBlock {
+    pub anchor: Anchor,
     spends: Vec<VaultSpend>,
     deposits: Vec<(String, u64)>,
+    /// The lowest height at which a coin that this block spends was made.
+    pub oldest: Option<u64>,
 }
 
 fn block_by_hash(backend: &impl Backend, anchor: &Anchor) -> Result<Value> {
@@ -148,7 +153,7 @@ fn vault_block(
     {
         return Err(bad("watched block does not follow on the active chain"));
     }
-    let (mut spends, mut deposits) = (Vec::new(), Vec::new());
+    let (mut spends, mut deposits, mut oldest) = (Vec::new(), Vec::new(), None);
     for tx in list(&value["tx"])? {
         let txid = text(&tx["txid"])?;
         for input in list(&tx["vin"])? {
@@ -161,6 +166,10 @@ fn vault_block(
             if paid.ok_or_else(|| bad("block input lacks its previous output"))? != script {
                 continue;
             }
+            // An unknown height counts as the lowest one, which only makes an import longer.
+            let made = input.pointer("/prevout/height").and_then(Value::as_u64);
+            let made = made.unwrap_or(0);
+            oldest = Some(oldest.map_or(made, |known: u64| known.min(made)));
             let witness = list(&input["txinwitness"])?;
             spends.push(VaultSpend {
                 txid: txid.clone(),
@@ -176,6 +185,7 @@ fn vault_block(
         anchor,
         spends,
         deposits,
+        oldest,
     })
 }
 
@@ -218,7 +228,7 @@ fn disconnect(backend: &impl Backend, cache: &mut Cache, script: &str) -> Result
 }
 
 /// Read every block from `first` through `last` and prove that they form a contiguous chain.
-fn vault_blocks(
+pub(crate) fn vault_blocks(
     backend: &impl Backend,
     first: u64,
     last: u64,
@@ -283,14 +293,20 @@ impl ChainSync {
     }
 }
 
+/// A complete scan, and what the wallet work needs of it.
+type Scanned = (Cache, Seed);
+
 /// The owner of the vault-coin cache. It alone runs the full scan.
 pub struct Refresher<C> {
-    script: String,
+    wallet: Arc<VaultWallet>,
     scan: Scan<C>,
     /// A complete scan whose block has not been checked yet.
-    scanned: Option<Cache>,
+    scanned: Option<Scanned>,
+    /// What the wallet work needs of an active scan, until the cache has been published, and
+    /// whether that scan is now the cache.
+    seed: Option<(Seed, bool)>,
     /// An inactive scan held across an unanswered repair read.
-    repair_base: Option<Cache>,
+    repair_base: Option<Scanned>,
     cache: Option<Arc<Cache>>,
     /// The cache matches the tip of the last successful tip read.
     current: bool,
@@ -300,11 +316,13 @@ pub struct Refresher<C> {
 pub type Publish<'a> = &'a mut dyn FnMut(ChainSync, Option<&Arc<Cache>>);
 
 impl<C: Pending> Refresher<C> {
-    pub fn new(script: &[u8], limits: Limits) -> Self {
+    pub fn new(wallet: Arc<VaultWallet>, limits: Limits) -> Self {
+        let script = hex::decode(&wallet.script).expect("the vault script");
         Self {
-            script: hex::encode(script),
-            scan: Scan::new(script, SCAN_LIMIT, limits),
+            wallet,
+            scan: Scan::new(&script, SCAN_LIMIT, limits),
             scanned: None,
+            seed: None,
             repair_base: None,
             cache: None,
             current: false,
@@ -330,8 +348,9 @@ impl<C: Pending> Refresher<C> {
         }
     }
 
-    /// One refresh: collect a finished scan, look at the tip and walk at most 32 blocks towards
-    /// it. Returns the vault spends of the walked blocks, and whether to go on at once.
+    /// One refresh: collect a finished scan, look at the tip, then read the wallet, or walk at most
+    /// 32 blocks towards the tip. Returns the vault spends of the walked blocks, and whether to go
+    /// on at once.
     pub fn pass(
         &mut self,
         backend: &impl Backend<Call = C>,
@@ -341,17 +360,23 @@ impl<C: Pending> Refresher<C> {
         if let Some(Ok(value)) = self.scan.poll(backend, say) {
             match scan_rows(&value) {
                 Ok((anchor, rows)) => {
+                    let seed = Seed {
+                        anchor: anchor.clone(),
+                        lowest: rows.iter().map(|(_, height, _)| *height).min(),
+                    };
                     let coins = rows.into_iter().map(|(coin, _, amount)| (coin, amount));
-                    self.scanned = Some(Cache {
+                    let cache = Cache {
                         anchor,
                         coins: coins.collect(),
-                    });
+                        wallet: false,
+                    };
+                    self.scanned = Some((cache, seed));
                 }
                 Err(error) => say(format!("WARNING: unusable full scan: {error}")),
             }
         }
         self.current = false;
-        let Ok(tip) = tip(backend) else {
+        let Ok(mut seen) = tip(backend) else {
             publish(self.sync(), None);
             return (vec![], false);
         };
@@ -365,22 +390,70 @@ impl<C: Pending> Refresher<C> {
             }
         };
         let at = self.cache.as_ref().map(|cache| &cache.anchor);
-        self.current = at == Some(&tip);
-        if self.current {
-            self.repair_base = None;
-            publish(self.sync(), self.cache.as_ref());
+        self.current = at == Some(&seen);
+        // Remove a disconnected anchor from service before any potentially slow repair work.
+        let active = self.current
+            || at.is_some_and(|anchor| anchor.active(backend).is_ok_and(|active| active));
+        publish(self.sync(), self.cache.as_ref().filter(|_| active));
+        // The wallet work starts from a scan only after its publication.
+        if let Some((seed, installed)) = self.seed.take() {
+            self.wallet.offer(seed, installed);
+        }
+        let proved = self.wallet.proved();
+        let served = self.cache.as_ref().is_some_and(|cache| cache.wallet);
+        if let Some(proved) = proved.filter(|_| !self.current || !served) {
+            let reader = backend.wallet(self.wallet.name());
+            match self.wallet.read(&reader, &proved, &seen) {
+                Ok(Reading::Coins(next)) => {
+                    self.cache = Some(Arc::new(next));
+                    self.current = true;
+                }
+                Ok(Reading::Moved) => {}
+                Ok(Reading::Unseated) => {
+                    say(REPAIR.into());
+                    self.wallet.latch();
+                }
+                Err(error) => {
+                    say(format!(
+                        "WARNING: the wallet {} could not be read ({error}): the vault's coins \
+                         come from scans and blocks",
+                        self.wallet.name()
+                    ));
+                    self.wallet.suspend();
+                }
+            }
+            // A block that arrived during a discarded read is walked too.
+            if !self.current && !self.wallet.replacing() {
+                match tip(backend) {
+                    Ok(newer) => seen = newer,
+                    Err(_) => {
+                        publish(self.sync(), None);
+                        return (vec![], false);
+                    }
+                }
+            }
+        }
+        let tip = seen;
+        if self.wallet.wants_scan() {
+            self.scan.want(backend);
+        } else if self.current {
             self.scan.forgo_retry();
+        }
+        // Until the scan of a repair is published, nothing else moves the cache (`WTC-9`).
+        if self.current || self.wallet.replacing() {
+            self.repair_base = None;
+            publish(
+                self.sync(),
+                self.cache.as_ref().filter(|_| active || self.current),
+            );
             return (vec![], false);
         }
-        // Remove a disconnected anchor from service before any potentially slow repair work.
-        let active = at.is_some_and(|anchor| anchor.active(backend).is_ok_and(|active| active));
-        publish(self.sync(), self.cache.as_ref().filter(|_| active));
         let repair_base = self.repair_base.take().or_else(|| inactive_scan.take());
         let base = self
             .cache
             .as_deref()
             .filter(|_| active)
-            .or(repair_base.as_ref())
+            .or(repair_base.as_ref().map(|(cache, _)| cache))
             .or(self.cache.as_deref());
         let walked = base
             .ok_or_else(|| bad("no cache"))
@@ -391,6 +464,8 @@ impl<C: Pending> Refresher<C> {
             self.scan.want(backend);
         }
         match walked {
+            // The wallet work can find that a repair is due while the walk is under way.
+            Ok(_) if self.wallet.replacing() => (vec![], true),
             Ok((next, spends)) => {
                 self.current = next.anchor == tip;
                 self.cache = Some(Arc::new(next));
@@ -418,19 +493,24 @@ impl<C: Pending> Refresher<C> {
 
     /// Install an active scan at its own block, or return an inactive scan for private repair.
     /// An unanswered check retains the result and a better active cache stays in place.
-    fn collect(&mut self, backend: &impl Backend) -> Result<Option<Cache>> {
-        let Some(scanned) = &self.scanned else {
+    fn collect(&mut self, backend: &impl Backend) -> Result<Option<Scanned>> {
+        let Some((scanned, _)) = &self.scanned else {
             return Ok(None);
         };
         if !scanned.anchor.active(backend)? {
             return Ok(self.scanned.take());
         }
         let wins = match self.cache.as_deref().map(|cache| &cache.anchor) {
+            _ if self.wallet.replacing() => true,
             Some(held) if held.height > scanned.anchor.height => !held.active(backend)?,
             _ => true,
         };
-        let scanned = self.scanned.take().filter(|_| wins);
-        self.cache = scanned.map(Arc::new).or(self.cache.take());
+        if let Some((scanned, seed)) = self.scanned.take() {
+            self.seed = Some((seed, wins));
+            if wins {
+                self.cache = Some(Arc::new(scanned));
+            }
+        }
         Ok(None)
     }
 
@@ -440,7 +520,8 @@ impl<C: Pending> Refresher<C> {
         tip: &Anchor,
         mut next: Cache,
     ) -> Result<(Cache, Vec<VaultSpend>)> {
-        disconnect(backend, &mut next, &self.script)?;
+        next.wallet = false;
+        disconnect(backend, &mut next, &self.wallet.script)?;
         let from = next.anchor.height;
         if from >= tip.height {
             if next.anchor != *tip || !next.anchor.active(backend)? {
@@ -450,7 +531,7 @@ impl<C: Pending> Refresher<C> {
         }
         let parent = Some(next.anchor.hash.clone());
         let last = tip.height.min(from + WALK);
-        let blocks = vault_blocks(backend, from + 1, last, parent, &self.script)?;
+        let blocks = vault_blocks(backend, from + 1, last, parent, &self.wallet.script)?;
         prove_active_end(backend, &blocks)?;
         if last == tip.height && blocks.last().map(|block| &block.anchor) != Some(tip) {
             return Err(bad("the cache walk did not end at the captured tip"));

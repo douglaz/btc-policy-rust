@@ -8,6 +8,7 @@ use policy_btc::rev5::{
     standalone_rate, Acceptance, Item, Role, Rules, Spend,
 };
 use policy_btc::scan::{Limits, Pending};
+use policy_btc::wallet::VaultWallet;
 use policy_btc::{tx::BitcoinTx, BitcoinRpcClient, LongCall, MAX_RPC_RESPONSE_BYTES};
 use policy_crypto::rev5::{random, tagged_hash, verify, Key};
 use policy_fed::rev5::{
@@ -567,6 +568,8 @@ struct Runtime {
     heartbeat: AtomicU64,
     /// The cache refresher's packed `ChainSync`.
     sync: AtomicU32,
+    /// The descriptor wallet served the published cache.
+    wallet_serving: AtomicBool,
     links: Vec<Link>,
     limits: Limits,
     local: u16,
@@ -574,6 +577,9 @@ struct Runtime {
     /// The vault's coins at one block. Written by the cache refresher alone, and held only to copy
     /// the pointer.
     vault: Mutex<Option<Arc<Cache>>>,
+    /// The state of the descriptor wallet, which only the cache refresher and the wallet's own
+    /// worker use.
+    wallet: Arc<VaultWallet>,
     /// What the cache refresher saw spent and the release pass has yet to record.
     spends: Mutex<Vec<VaultSpend>>,
     state: Mutex<State>,
@@ -2117,6 +2123,8 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         workers,
     } = ready;
     let links = manifest.nodes.iter().map(|_| Link::default()).collect();
+    let script = &checked.vault.script.script_pubkey;
+    let wallet = Arc::new(VaultWallet::new(&checked.wallet, local, script));
     let runtime = Arc::new(Runtime {
         sign_permits: Permits::new(2),
         sign_timeout,
@@ -2133,11 +2141,13 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         locked: Arc::clone(&state.locked),
         heartbeat: AtomicU64::new(0),
         sync: AtomicU32::new(ChainSync::default().pack()),
+        wallet_serving: AtomicBool::new(false),
         links,
         limits,
         local,
         held,
         vault: Mutex::new(None),
+        wallet,
         spends: Mutex::new(Vec::new()),
         state: Mutex::new(state),
         changed: Condvar::new(),
@@ -2161,9 +2171,10 @@ impl Workers {
         let mut workers = Self(Vec::new());
         let end = Instant::now() + START_PATIENCE;
         // A guardian that lacks one of these, the deadline driver above all, must not serve.
-        let duties: [(&str, fn(&Runtime)); 4] = [
+        let duties: [(&str, fn(&Runtime)); 5] = [
             ("deadline", Runtime::drive_deadline),
             ("vault-coins", Runtime::refresh),
+            ("vault-wallet", Runtime::import),
             ("watchtower", Runtime::watch),
             ("release", Runtime::release),
         ];

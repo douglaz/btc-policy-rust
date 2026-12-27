@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
+mod wallet;
+
 const LIMITS: Limits = Limits {
     sample: Duration::from_millis(100),
     stall: Duration::from_secs(2),
@@ -38,6 +40,15 @@ type Answer =
     dyn Fn(&str, &Value) -> Option<std::result::Result<Value, i64>> + std::marker::Send + Sync;
 
 fn backend(answer: Arc<Answer>) -> SocketAddr {
+    backend_at(Arc::new(move |_, method, params| answer(method, params)))
+}
+
+/// `Answer` with the path of the call, which names a wallet.
+type AnswerAt = dyn Fn(&str, &str, &Value) -> Option<std::result::Result<Value, i64>>
+    + std::marker::Send
+    + Sync;
+
+fn backend_at(answer: Arc<AnswerAt>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -49,12 +60,16 @@ fn backend(answer: Arc<Answer>) -> SocketAddr {
     address
 }
 
-fn answer_one(mut stream: TcpStream, answer: &Answer) -> Option<()> {
-    let body = read_body(&mut BufReader::new(stream.try_clone().ok()?))?;
+fn answer_one(mut stream: TcpStream, answer: &AnswerAt) -> Option<()> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut head = String::new();
+    reader.read_line(&mut head).ok()?;
+    let path = head.split(' ').nth(1)?.to_owned();
+    let body = read_body(&mut reader)?;
     let ask: Value = serde_json::from_slice(&body).ok()?;
     let one = |ask: &Value| {
         let id = &ask["id"];
-        Some(match answer(ask["method"].as_str()?, &ask["params"])? {
+        Some(match answer(&path, ask["method"].as_str()?, &ask["params"])? {
             Ok(result) => json!({"id": id, "result": result, "error": null}),
             Err(code) => {
                 json!({"id": id, "result": null, "error": {"code": code, "message": "refused"}})
@@ -1056,6 +1071,7 @@ fn due_escape(federation: &Federation, script: &Script) -> Arc<Spend> {
             (format!("{}:0", COIN.0), COIN.2),
             (format!("{}:1", COIN.0), 1000),
         ]),
+        wallet: false,
     }));
     spend
 }
@@ -1528,7 +1544,7 @@ const CORE_PASSWORD: &str = "pass";
 
 struct Core {
     process: std::process::Child,
-    _folder: Folder,
+    folder: Folder,
     address: String,
 }
 
@@ -1545,7 +1561,24 @@ impl Core {
         let port = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = port.local_addr().unwrap().to_string();
         drop(port);
-        let process = std::process::Command::new(bitcoind)
+        let core = Self {
+            process: Self::spawn(bitcoind, &folder.0, &address, 0),
+            folder,
+            address,
+        };
+        core.until_up();
+        core.call("", "createwallet", json!(["miner"]));
+        core
+    }
+
+    fn until_up(&self) {
+        until(30, "Bitcoin Core", || {
+            self.rpc("").get_blockchain_info().ok()
+        });
+    }
+
+    fn spawn(bitcoind: &str, folder: &Path, address: &str, mocktime: u64) -> std::process::Child {
+        std::process::Command::new(bitcoind)
             .args([
                 "-regtest",
                 "-server",
@@ -1557,20 +1590,11 @@ impl Core {
             .arg(format!("-rpcuser={CORE_USER}"))
             .arg(format!("-rpcpassword={CORE_PASSWORD}"))
             .arg(format!("-rpcport={}", address.rsplit(':').next().unwrap()))
-            .arg(format!("-datadir={}", folder.0.display()))
+            .arg(format!("-datadir={}", folder.display()))
+            .arg(format!("-mocktime={mocktime}"))
             .stdout(std::process::Stdio::null())
             .spawn()
-            .unwrap();
-        let core = Self {
-            process,
-            _folder: folder,
-            address,
-        };
-        until(30, "Bitcoin Core", || {
-            core.rpc("").get_blockchain_info().ok()
-        });
-        core.call("", "createwallet", json!(["miner"]));
-        core
+            .unwrap()
     }
 
     fn rpc(&self, wallet: &str) -> BitcoinRpcClient {

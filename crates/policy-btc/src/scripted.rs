@@ -5,6 +5,7 @@ use crate::chain::{Cache, ChainSync, Refresher, SyncState, VaultSpend, Watchtowe
 use crate::inventory::{Inventory, Reader};
 use crate::scan::{Backend, Limits, Pending};
 use crate::tx::{push_compact_size, BitcoinTx, TxInput};
+use crate::wallet::VaultWallet;
 use crate::BtcError;
 use policy_ffi::TxOut;
 use serde_json::{json, Value};
@@ -14,6 +15,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+
+mod wallet;
+use wallet::CoreWallet;
 
 const VAULT: [u8; 34] = [0x20; 34];
 const OTHER: [u8; 22] = [0x14; 22];
@@ -80,6 +84,7 @@ struct World {
     /// The open call takes a reply with its long strings cut.
     cut: Cell<bool>,
     salt: Cell<u32>,
+    wallet: RefCell<CoreWallet>,
 }
 
 struct Call {
@@ -126,6 +131,10 @@ impl Pending for Call {
 impl Backend for Rc<World> {
     type Call = Call;
 
+    fn wallet(&self, _: &str) -> Self {
+        Rc::clone(self)
+    }
+
     fn now(&self) -> Duration {
         self.now.get()
     }
@@ -159,7 +168,10 @@ impl Backend for Rc<World> {
     }
 
     fn call_long(&self, method: &str, params: Value, limit: usize) -> Call {
-        assert_eq!((method, &params[0]), ("scantxoutset", &json!("start")));
+        if method != "scantxoutset" {
+            return self.call_quick(method, params);
+        }
+        assert_eq!(params[0], "start");
         let busy = self.running().is_some();
         self.calls
             .borrow_mut()
@@ -226,7 +238,10 @@ impl World {
                     }
                 }
             }
-            other => panic!("unexpected call {other}"),
+            other => {
+                drop(chain);
+                return self.wallet_reply(other, &params);
+            }
         })
     }
 }
@@ -249,6 +264,7 @@ impl World {
             size: Cell::new(0),
             cut: Cell::new(false),
             salt: Cell::new(0),
+            wallet: RefCell::default(),
         });
         for _ in 0..blocks {
             world.mine(&OTHER, vec![]);
@@ -313,6 +329,7 @@ impl World {
         }
         let hash = hex::encode(hash);
         chain.push(Block { hash, raw, txs });
+        self.wallet.borrow_mut().connect(chain.last().unwrap());
         point
     }
 
@@ -357,10 +374,12 @@ impl World {
         let paid = |input: &TxInput| {
             let name = point(input);
             let (txid, vout) = name.split_once(':').unwrap();
-            let mut txs = chain.iter().flat_map(|block| &block.txs);
-            let tx = txs.find(|tx| tx.txid_display_hex() == txid).unwrap();
+            let blocks = chain.iter().enumerate();
+            let mut txs = blocks.flat_map(|(at, block)| block.txs.iter().map(move |tx| (at, tx)));
+            let made = txs.find(|(_, tx)| tx.txid_display_hex() == txid);
+            let (at, tx) = made.unwrap();
             let out = &tx.outputs[vout.parse::<usize>().unwrap()];
-            json!({"value": out.amount as f64 / 1e8,
+            json!({"height": at, "value": out.amount as f64 / 1e8,
                 "scriptPubKey": {"hex": hex::encode(&out.script_pubkey)}})
         };
         let txs = chain[height].txs.iter().enumerate().map(|(index, tx)| {
@@ -434,6 +453,7 @@ fn missing<T>() -> Result<T, BtcError> {
 struct Guardian {
     world: Rc<World>,
     refresher: Refresher<Call>,
+    wallet: Arc<VaultWallet>,
     caches: Vec<Arc<Cache>>,
     states: Vec<ChainSync>,
     said: Vec<String>,
@@ -441,9 +461,11 @@ struct Guardian {
 
 impl Guardian {
     fn new(world: &Rc<World>) -> Self {
+        let wallet = Arc::new(VaultWallet::new(&[1; 32], 0, &VAULT));
         Self {
             world: Rc::clone(world),
-            refresher: Refresher::new(&VAULT, Limits::FIXED),
+            refresher: Refresher::new(Arc::clone(&wallet), Limits::FIXED),
+            wallet,
             caches: vec![],
             states: vec![],
             said: vec![],

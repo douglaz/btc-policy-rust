@@ -13,6 +13,7 @@ pub mod tx;
 pub mod descriptor;
 pub mod escape;
 pub mod vault_script;
+pub mod wallet;
 
 use policy_ffi::{bip143_digest, dust_threshold, Action, TxOut};
 use serde::{Deserialize, Serialize};
@@ -252,6 +253,14 @@ impl BitcoinRpcClient {
             .split_once(':')
             .ok_or_else(|| BtcError::Protocol("malformed .cookie file".into()))?;
         Ok(Self::with_credentials(host_port, user, pass, wallet_name))
+    }
+
+    /// The same backend at the endpoint of one of its wallets.
+    pub(crate) fn at_wallet(&self, name: &str) -> Self {
+        Self {
+            wallet_path: format!("/wallet/{name}"),
+            ..self.clone()
+        }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {

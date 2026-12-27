@@ -1,9 +1,10 @@
 //! The guardian's background duties (`STO-13`): the Lockdown deadline driver, the refresher of the
-//! vault-coin cache and the watchtower. Each has its own thread, so none waits for another, and
+//! vault-coin cache, the builder of its descriptor wallet and the watchtower. Each has its own thread, so none waits for another, and
 //! none makes a backend call while it holds the policy state.
 
 use super::*;
 use policy_btc::chain::{Refresher, Watchtower};
+use policy_btc::wallet::Importer;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 const REFRESH: Duration = Duration::from_secs(1);
@@ -50,13 +51,14 @@ impl Runtime {
     }
 
     pub(super) fn refresh(&self) {
-        let script = &self.checked.vault.script.script_pubkey;
         let mut say = voice();
-        let mut refresher = Refresher::new(script, self.limits);
+        let mut refresher = Refresher::new(Arc::clone(&self.wallet), self.limits);
         let mut shown = None;
         loop {
             let mut publish = |sync: ChainSync, cache: Option<&Arc<Cache>>| {
                 *self.vault.lock().expect("vault cache") = cache.cloned();
+                let served = cache.is_some_and(|cache| cache.wallet);
+                self.wallet_serving.store(served, Ordering::Release);
                 self.sync.store(sync.pack(), Ordering::Release);
             };
             let pass = catch_unwind(AssertUnwindSafe(|| {
@@ -68,7 +70,7 @@ impl Runtime {
                     behind
                 }
                 Err(_) => {
-                    refresher = Refresher::new(script, self.limits);
+                    refresher = Refresher::new(Arc::clone(&self.wallet), self.limits);
                     publish(refresher.sync(), None);
                     false
                 }
@@ -81,6 +83,19 @@ impl Runtime {
                 });
             }
             if !behind {
+                thread::sleep(REFRESH);
+            }
+        }
+    }
+
+    /// Create, import and repair the descriptor wallet. The work can take hours, so nothing waits
+    /// for it, and it reads no PIN, request or Lockdown state.
+    pub(super) fn import(&self) {
+        let mut say = voice();
+        let mut importer = Importer::new(Arc::clone(&self.wallet), self.limits);
+        loop {
+            let pass = catch_unwind(AssertUnwindSafe(|| importer.pass(&self.rpc, &mut say)));
+            if !matches!(pass, Ok(true)) {
                 thread::sleep(REFRESH);
             }
         }
@@ -192,8 +207,7 @@ impl Runtime {
             locked_down: self.locked.load(Ordering::Acquire),
             last_deadline_tick: (tick > 0).then_some(tick),
             generation_claimed: true,
-            // This guardian has no descriptor wallet, so its cache always comes from scans.
-            vault_wallet_serving: false,
+            vault_wallet_serving: self.wallet_serving.load(Ordering::Acquire),
             vault_chain_sync: Some(ChainSync::unpack(self.sync.load(Ordering::Acquire)).into()),
             peers: matches!(self.network, Network::Routable { .. }).then(|| {
                 let links = self.links.iter().enumerate();
