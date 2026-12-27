@@ -108,6 +108,27 @@ below changes.
   should you: an aborted scan starts from zero.
 - Every other backend call has 60 seconds in total. A failed one is retried.
 
+After its first full scan the guardian builds a **vault wallet** in the same Bitcoin
+Core and then reads the vault's coins from it, so a later block or a short
+reorganization needs no full scan. The wallet is named
+`btc-policy-vault-<32 hexadecimal characters>`, after the vault, the guardian and the
+vault's script. It watches that script and holds no key.
+
+- The import scans the chain in ranges of up to 144 blocks from the oldest block that
+  matters. It can take hours, prints its progress, and holds nothing up. After a
+  failure or a restart of Bitcoin Core it goes on from the last proved range.
+- Until the wallet is complete, or whenever it cannot be read, the coins come from the
+  full scan and the walk of new blocks. The guardian prints the reason and tries
+  the wallet again at least once a minute.
+- The import rests on a block about ten below the full scan that it started from. If a
+  reorganization replaces that block, the wallet needs a repair: the guardian starts a
+  new full scan, and Automatic Escape is unavailable until that scan has finished.
+- No signature, Lockdown or Escape waits for the wallet, and a request never causes a
+  wallet call.
+
+The [operator guide](operator-guide.md#the-vault-wallet) says what to do with this
+wallet in Bitcoin Core.
+
 The watchtower starts 144 blocks below the startup tip, or at genesis on a
 shorter chain. It proves ranges of up to 144 blocks and immediately continues
 when it has more to read. A spend confirmed before the start height raises no
@@ -126,7 +147,7 @@ any other work hangs.
 | --- | --- |
 | `locked_down` | Lockdown is latched |
 | `last_deadline_tick` | Last second, in steps of 10, at which the Lockdown deadline was checked. If it stops, the guardian has failed closed |
-| `vault_wallet_serving` | Always false. The guardian uses a scan-backed cache |
+| `vault_wallet_serving` | The vault wallet served the current coins. False while they come from a full scan or a walk of new blocks, or are unknown |
 | `vault_chain_sync` | The state of the coins, below |
 | `peers` | Delivery report for each other member. Routable endpoints only |
 

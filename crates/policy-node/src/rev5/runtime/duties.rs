@@ -1,6 +1,6 @@
 //! The guardian's background duties (`STO-13`): the Lockdown deadline driver, the refresher of the
-//! vault-coin cache, the builder of its descriptor wallet and the watchtower. Each has its own thread, so none waits for another, and
-//! none makes a backend call while it holds the policy state.
+//! vault-coin cache, the builder of its descriptor wallet and the watchtower. Each has its own
+//! thread, so none waits for another, and none makes a backend call while it holds the policy state.
 
 use super::*;
 use policy_btc::chain::{Refresher, Watchtower};

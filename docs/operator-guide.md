@@ -68,7 +68,7 @@ btc-policy-operator-rs retire 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783
 A revision-five Rust guardian watches from 144 blocks below its startup tip,
 clamped to genesis. A spend confirmed before that height raises no alert on
 startup. A reorganization can lower the watch range. A guardian can repair its
-scan-backed cache after disconnecting up to 100 blocks when Core has their
+cache without its wallet after disconnecting up to 100 blocks when Core has their
 original prevouts. Escape coverage uses two agreeing collections of named data
 and retained inputs. Those samples can miss intervening changes.
 
@@ -81,6 +81,31 @@ With a Bitcoin Core address and cookie file, `watch` also counts the vault's con
 - An unanswered call during the walk or bracket is repeated. A malformed scan reply or another terminal refusal ends the read with a warning in the report, no coin count and exit code 1.
 - Ctrl-C ends the command with exit code 1. Bitcoin Core may then still be finishing the scan. Its result is lost, and a later run waits for it to end.
 - The guardians are asked after the scan, so their reports are fresh. Run `watch` without the last two arguments for an immediate answer.
+
+### The vault wallet
+
+A revision-five guardian keeps one wallet in its own Bitcoin Core, named
+`btc-policy-vault-` and 32 hexadecimal characters. `listwallets` shows it.
+
+- It holds **no key** and cannot spend. It records the vault's coins, so that the
+  guardian needs no new full scan for each reorganization.
+- Leave it alone: import nothing into it, and do not rescan it by hand. A guardian
+  refuses a wallet with a foreign descriptor and says so.
+- If you **unload** it, the guardian loads it again at the next block. It is not loaded
+  when Bitcoin Core starts, and the guardian does that too.
+- If you **delete** it, no coin is at risk. The guardian creates it again and imports
+  the history from its last full scan. If the block of that scan has left the chain,
+  the guardian serves without the wallet until it needs another full scan.
+- To replace a wallet that the guardian refuses, run
+  `bitcoin-cli unloadwallet <name>`, then delete its folder in Bitcoin Core's wallet
+  directory.
+- If your Bitcoin Core has no wallet support (`-disablewallet`), the guardian works
+  without the wallet and repeats a warning.
+- After you retire a vault, its wallet serves nothing and can be deleted.
+
+While the wallet cannot be used, the guardian goes on from full scans and new blocks, and `/healthz` reports
+`"vault_wallet_serving": false`. Signing, Lockdown and Automatic Escape do not depend
+on the wallet.
 
 ## 7. Timelocked BIP-68 CSV Recovery (`recover-plan`)
 
