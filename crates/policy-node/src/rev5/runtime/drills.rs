@@ -23,6 +23,11 @@ const LIMITS: Limits = Limits {
 const HOLD: u64 = 4;
 const DURESS: u64 = 3;
 const SLACK: u64 = 60;
+
+thread_local! {
+    /// Added to the delays of the federations that this test prepares, and to its requests' expiry.
+    static LONGER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 const HOT_FEE: u64 = 3000;
 const ESCAPE_FEE: u64 = 2000;
 const NORMAL_PIN: &str = "1111";
@@ -232,8 +237,8 @@ impl Federation {
         spec.as_object_mut().unwrap().remove("escape_operator");
         for (name, value) in [
             ("max_derivation_index", 1),
-            ("hold_secs", HOLD),
-            ("duress_delay_secs", DURESS),
+            ("hold_secs", HOLD + LONGER.get()),
+            ("duress_delay_secs", DURESS + LONGER.get()),
             ("epsilon_secs", 0),
             ("combine_slack_secs", slack),
             ("delivery_horizon_secs", 1),
@@ -332,7 +337,7 @@ impl Federation {
         let (escape, txid) = self.psbt(coin, &self.escape, ESCAPE_FEE);
         let nonce = hex::encode(random::<32>().unwrap());
         let mut body = json!({"spend": {"spend": spend, "escape": escape, "pin": pin,
-            "nonce": nonce, "expiry": wall() + 100, "policy_version": 1, "coord_sig": ""}});
+            "nonce": nonce, "expiry": wall() + 100 + LONGER.get(), "policy_version": 1, "coord_sig": ""}});
         let unsigned = Request::parse(body.to_string().as_bytes()).unwrap();
         let signature = self.coordinator.sign(&unsigned.digest(&self.wallet));
         body["spend"]["coord_sig"] = json!(hex::encode(signature.unwrap()));

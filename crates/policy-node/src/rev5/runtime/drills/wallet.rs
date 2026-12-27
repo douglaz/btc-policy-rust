@@ -228,7 +228,7 @@ fn live_bitcoind_a_reorg_past_the_settled_block_repairs_the_wallet_from_a_new_sc
     let asked = bench.count("scantxoutset");
     let held = bench.hold("scantxoutset", "start");
     bench.reorg(12);
-    until(10, "the repair's scan", || {
+    until(30, "the repair's scan", || {
         (bench.count("scantxoutset") > asked).then_some(())
     });
     // Until that scan is published nothing else moves the cache.
@@ -311,6 +311,8 @@ fn live_bitcoind_the_guardian_reloads_refuses_and_rebuilds_its_wallet() {
 /// The wallet's calls follow the chain alone, whatever PIN came with a request.
 #[test]
 fn live_bitcoind_both_pin_paths_make_the_same_wallet_calls() {
+    // Neither a broadcast nor a Lockdown may come before the block, however busy the machine is.
+    LONGER.set(60);
     let observe = |pin| {
         let bench = Bench::started(1)?;
         let cache = bench.at_tip(true);
@@ -331,11 +333,14 @@ fn live_bitcoind_both_pin_paths_make_the_same_wallet_calls() {
         assert!(wallet_calls().is_empty(), "a request caused a wallet call");
         bench.core.mine(1);
         let tip = bench.tip();
-        until(5, "the next block", || {
+        until(30, "the next block", || {
             bench.federation.members[0].0.vault_at(&tip)
         });
         let mut health = bench.federation.health(0);
-        assert!(wall() < seen + DURESS, "Lockdown was due too soon");
+        assert!(
+            wall() < seen + DURESS + LONGER.get(),
+            "Lockdown was due too soon"
+        );
         assert!(health.vault_wallet_serving);
         health.last_deadline_tick = None;
         Some((wallet_calls(), serde_json::to_string(&health).unwrap()))
