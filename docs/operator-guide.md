@@ -96,11 +96,13 @@ A revision-five guardian keeps one wallet in its own Bitcoin Core, named
 - If you **delete** it, no coin is at risk. The guardian creates it again and imports
   the history from its last full scan. If the block of that scan has left the chain,
   the guardian serves without the wallet until it needs another full scan.
-- To replace a wallet that the guardian refuses, run
-  `bitcoin-cli unloadwallet <name>`, then delete its folder in Bitcoin Core's wallet
-  directory.
+- To delete it, or to replace one that the guardian refuses, stop Bitcoin Core, delete the
+  wallet's folder in Bitcoin Core's wallet directory, and start Bitcoin Core again. Leave
+  the guardian running. Do not use `unloadwallet` for this: the guardian can load the
+  wallet again before you delete it. No Escape can be sent while Bitcoin Core is stopped,
+  so keep the stop short.
 - If your Bitcoin Core has no wallet support (`-disablewallet`), the guardian works
-  without the wallet and repeats a warning.
+  without the wallet. It prints a warning until its retries settle at one a minute.
 - After you retire a vault, its wallet serves nothing and can be deleted.
 
 While the wallet cannot be used, the guardian goes on from full scans and new blocks, and `/healthz` reports

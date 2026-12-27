@@ -119,10 +119,17 @@ vault's script. It watches that script and holds no key.
   failure or a restart of Bitcoin Core it goes on from the last proved range.
 - Until the wallet is complete, or whenever it cannot be read, the coins come from the
   full scan and the walk of new blocks. The guardian prints the reason and tries
-  the wallet again at least once a minute.
+  the wallet again, at most a minute after each failure.
+- At a new block the guardian asks the wallet and walks the block at the same time. It
+  takes the wallet's answer if that is there first. Otherwise the walk serves, and
+  `vault_wallet_serving` is false until the answer comes.
+- One listing of the wallet holds about 38 000 coins, because the reply may have 64 MiB
+  and each coin repeats the wallet's label, where the import keeps its record. Above
+  that the wallet cannot be read. A full scan has room for about 150 000 coins.
 - The import rests on a block about ten below the full scan that it started from. If a
   reorganization replaces that block, the wallet needs a repair: the guardian starts a
-  new full scan, and Automatic Escape is unavailable until that scan has finished.
+  new full scan, and Automatic Escape is unavailable from the next block until that scan
+  has finished.
 - No signature, Lockdown or Escape waits for the wallet, and a request never causes a
   wallet call.
 
@@ -190,7 +197,12 @@ After a reorganization, an Escape that Core has returned to the mempool is
 already visible to the guardian. An absent Escape can be sent again once the
 cache reaches the active tip, including after a bounded disconnect repair.
 
-A Hot spend or a refresh that has been broadcast is not sent again.
+The guardian does not send a Hot spend or a refresh again after its broadcast.
+
+Bitcoin Core can do so by itself. The vault wallet records every transaction that spends
+a vault coin, and Core puts an unconfirmed one that left the mempool back when it loads
+the wallet, and sends it again from time to time. That holds for an Escape too, also after
+its window.
 
 ## Escape operator
 
