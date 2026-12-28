@@ -20,4 +20,5 @@ signal-hook = "0.3.18"
 zeroize.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 rustix.workspace = true

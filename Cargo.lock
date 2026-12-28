@@ -590,6 +590,7 @@ dependencies = [
 name = "policy-operator"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "hex",
  "policy-btc",
  "policy-crypto",

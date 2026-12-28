@@ -659,3 +659,6 @@ impl Sender {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

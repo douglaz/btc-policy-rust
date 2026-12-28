@@ -370,6 +370,13 @@ pub fn split_outpoint(point: &str) -> Option<(&str, u32)> {
     Some((txid, vout.parse().ok()?))
 }
 
+/// The id of one serialized transaction.
+pub fn transaction_id(raw: &[u8]) -> Option<String> {
+    let mut bytes = Bytes(raw);
+    let (id, _) = bytes.transaction()?;
+    bytes.0.is_empty().then(|| display(id))
+}
+
 /// One output of a serialized transaction with this id, and whether the transaction is a coinbase.
 /// Nothing if the bytes are not exactly that transaction.
 pub fn created_output(raw: &[u8], txid: &str, vout: u32) -> Option<(TxOut, bool)> {

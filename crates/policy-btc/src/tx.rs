@@ -251,7 +251,7 @@ mod tests {
 }
 
 impl BitcoinTx {
-    pub(crate) fn deserialize_unsigned(bytes: &[u8]) -> Result<Self, BtcError> {
+    pub fn deserialize_unsigned(bytes: &[u8]) -> Result<Self, BtcError> {
         use crate::psbt::read_compact_size;
         use crate::rev5::error;
 

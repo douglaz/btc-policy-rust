@@ -1,0 +1,534 @@
+//! The commands on a scripted backend. Its chain has the median time past `512 * height`, so a lock
+//! of 4 units lasts exactly four blocks. The live drill is in `tests/recover.rs`.
+
+use super::*;
+use policy_btc::inventory::created_output;
+use policy_btc::psbt::PsbtV0;
+use policy_btc::rev5::vault_descriptor;
+use policy_btc::tx::{BitcoinTx, TxInput};
+use policy_crypto::rev5::{random, Key};
+use policy_ffi::TxOut;
+use std::io::{BufRead, BufReader, Read};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+const TIP: u64 = 300;
+const TO: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+
+struct Deposit {
+    parent: BitcoinTx,
+    vout: u32,
+    height: u64,
+}
+
+impl Deposit {
+    fn point(&self) -> String {
+        format!("{}:{}", self.parent.txid_display_hex(), self.vout)
+    }
+
+    fn amount(&self) -> u64 {
+        self.parent.outputs[self.vout as usize].amount
+    }
+}
+
+struct Desk {
+    folder: PathBuf,
+    keys: Vec<Key>,
+    vault: Vault,
+    descriptor: String,
+    deposits: Arc<Vec<Deposit>>,
+    core: String,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn block(height: u64) -> String {
+    format!("{height:064x}")
+}
+
+impl Desk {
+    /// A vault with coins at these heights. The first transaction makes two of them.
+    fn new(heights: &[u64]) -> Self {
+        let mut keys: Vec<_> = (0..7).map(|_| Key::generate().unwrap()).collect();
+        keys[1..4].sort_by_key(|key| key.public_key());
+        let hex_keys: Vec<_> = keys
+            .iter()
+            .map(|key| hex::encode(key.public_key()))
+            .collect();
+        let descriptor =
+            vault_descriptor(&hex_keys[0], 2, &hex_keys[1..4], 0x0040_0004, &hex_keys[4..]);
+        let descriptor = descriptor.unwrap();
+        let vault = Vault::parse_cold(&descriptor).unwrap();
+        let mut deposits = Vec::new();
+        for (index, height) in heights.iter().enumerate() {
+            let vouts: &[u32] = if index == 0 { &[0, 2] } else { &[0] };
+            for vout in vouts {
+                let parent = funding(index as u8 + 1, &vault);
+                deposits.push(Deposit {
+                    parent,
+                    vout: *vout,
+                    height: *height,
+                });
+            }
+        }
+        let folder = std::env::temp_dir().join(format!("rec-{}", hex::encode(random::<8>().unwrap())));
+        std::fs::create_dir(&folder).unwrap();
+        create_file(&folder.join("cookie"), "user:pass").unwrap();
+        let (deposits, calls) = (Arc::new(deposits), Arc::default());
+        let script = hex::encode(&vault.script.script_pubkey);
+        let core = serve(Arc::clone(&deposits), script, Arc::clone(&calls));
+        let desk = Self {
+            folder,
+            keys,
+            vault,
+            descriptor,
+            deposits,
+            core,
+            calls,
+        };
+        desk.backup("regtest");
+        desk
+    }
+
+    fn backup(&self, network: &str) {
+        let text = json!({"vault_descriptor": self.descriptor, "network": network});
+        std::fs::write(self.folder.join("backup.json"), text.to_string()).unwrap();
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.folder.join(name).to_str().unwrap().into()
+    }
+
+    /// Run one command with the shared arguments. Returns its status and both streams.
+    fn run(&self, command: &str, own: &[&str]) -> (u8, String, String) {
+        self.calls.lock().unwrap().clear();
+        let (backup, cookie) = (self.path("backup.json"), self.path("cookie"));
+        let shared = ["--backup", &backup, "--core", &self.core, "--core-auth", &cookie];
+        run_all(&[&[command], &shared[..], own].concat())
+    }
+
+    fn called(&self, method: &str) -> Vec<Value> {
+        let calls = self.calls.lock().unwrap();
+        let calls = calls.iter().filter(|(name, _)| name == method);
+        calls.map(|(_, params)| params.clone()).collect()
+    }
+
+    /// Plan a Recovery of all coins, and read the artifact as a holder does.
+    fn planned(&self) -> PsbtV0 {
+        let out = self.path("plan");
+        let _ = std::fs::remove_file(&out);
+        let (status, _, errors) = self.run("plan", &["--to", TO, "--out", &out]);
+        assert_eq!(status, 0, "{errors}");
+        decode(&out)
+    }
+
+    fn sign(&self, psbt: &mut PsbtV0, holders: &[usize]) {
+        let tx = unsigned(psbt);
+        for (index, input) in psbt.inputs.iter_mut().enumerate() {
+            let amount = input.witness_utxo.as_ref().unwrap().amount;
+            let script = &self.vault.script.witness_script;
+            let digest = tx.bip143_sighash(index as u32, script, amount, 1).unwrap();
+            for key in holders.iter().map(|holder| &self.keys[4 + holder]) {
+                let mut signature = key.sign(&digest).unwrap();
+                signature.push(1);
+                input.partial_sigs.insert(key.public_key(), signature);
+            }
+        }
+    }
+
+    fn finalize(&self, psbt: &PsbtV0, more: &[&str]) -> (u8, String, String) {
+        let (signed, out) = (self.path("signed"), self.path("final"));
+        std::fs::write(&signed, psbt.to_base64()).unwrap();
+        let _ = std::fs::remove_file(&out);
+        let own = ["--psbt", &signed, "--out", &out];
+        self.run("finalize", &[&own[..], more].concat())
+    }
+}
+
+fn run_all(args: &[&str]) -> (u8, String, String) {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let status = run(&args, &mut out, &mut err, &|_| ());
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (status, text(out), text(err))
+}
+
+fn funding(salt: u8, vault: &Vault) -> BitcoinTx {
+    let mut input = TxInput::from_display_txid_hex(&hex::encode([salt; 32]), 0, 0).unwrap();
+    input.witness = vec![vec![salt; 40]];
+    let pay = |amount, script: &[u8]| TxOut {
+        amount,
+        script_pubkey: script.to_vec(),
+    };
+    let own = &vault.script.script_pubkey;
+    let change = pay(7_000, &script_of(TO, "regtest").unwrap());
+    let outputs = vec![pay(50_000 + u64::from(salt), own), change, pay(90_000, own)];
+    BitcoinTx::new_v2(vec![input], outputs, 0)
+}
+
+fn decode(path: &str) -> PsbtV0 {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let text = std::fs::read_to_string(path).unwrap();
+    PsbtV0::deserialize(&STANDARD.decode(text.trim()).unwrap()).unwrap()
+}
+
+/// The transaction of a one-payment artifact, read field by field.
+fn unsigned(psbt: &PsbtV0) -> BitcoinTx {
+    BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).unwrap()
+}
+
+fn serve(
+    deposits: Arc<Vec<Deposit>>,
+    script: String,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = size.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let ask: Value = serde_json::from_slice(&body).unwrap();
+            let (method, params) = (ask["method"].as_str().unwrap(), &ask["params"]);
+            calls.lock().unwrap().push((method.into(), params.clone()));
+            let result = answer(&deposits, &script, method, params);
+            let reply = json!({"result": result, "error": null}).to_string();
+            let size = reply.len();
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{reply}");
+        }
+    });
+    address
+}
+
+fn answer(deposits: &[Deposit], script: &str, method: &str, params: &Value) -> Value {
+    match method {
+        "getblockchaininfo" => json!({"chain": "regtest", "blocks": TIP,
+            "bestblockhash": block(TIP), "initialblockdownload": false}),
+        "getbestblockhash" => json!(block(TIP)),
+        "getblockhash" => json!(block(params[0].as_u64().unwrap())),
+        "getblockheader" => {
+            let height = u64::from_str_radix(params[0].as_str().unwrap(), 16).unwrap();
+            json!({"hash": block(height), "height": height, "confirmations": TIP + 1 - height,
+                "mediantime": 512 * height, "previousblockhash": block(height - 1)})
+        }
+        "scantxoutset" => {
+            let coins = deposits.iter().map(|coin| {
+                json!({"txid": coin.parent.txid_display_hex(), "vout": coin.vout,
+                    "height": coin.height, "amount": coin.amount() as f64 / 1e8,
+                    "scriptPubKey": script})
+            });
+            json!({"success": true, "height": TIP, "bestblock": block(TIP),
+                "unspents": coins.collect::<Vec<_>>()})
+        }
+        "getrawtransaction" => {
+            let mut coins = deposits.iter();
+            let coin = coins.find(|coin| coin.parent.txid_display_hex() == params[0]);
+            json!(hex::encode(coin.unwrap().parent.serialize_wire()))
+        }
+        "estimatesmartfee" => json!({"feerate": 0.00002001, "blocks": 6}),
+        "getmempoolinfo" => json!({"incrementalrelayfee": 0.000001, "mempoolminfee": 0.00001}),
+        "testmempoolaccept" => json!([{"txid": txid(&params[0][0]), "allowed": true}]),
+        "sendrawtransaction" => json!(txid(&params[0])),
+        other => panic!("unexpected call {other}"),
+    }
+}
+
+/// The id of a final transaction, from its bytes without the witness.
+fn txid(raw: &Value) -> String {
+    let raw = hex::decode(raw.as_str().unwrap()).unwrap();
+    policy_btc::inventory::transaction_id(&raw).unwrap()
+}
+
+#[test]
+fn a_plan_spends_only_mature_coins() {
+    // The lock counts from the block before the coin's: 297 matures at this tip and 298 does not.
+    let desk = Desk::new(&[200, 297, 298]);
+    let out = desk.path("plan");
+    let (status, report, errors) = desk.run("plan", &["--to", TO, "--out", &out]);
+    assert_eq!(status, 1);
+    assert!(errors.contains("1 of the 4 coins to spend are immature"), "{errors}");
+    assert!(errors.contains("512 s"), "{errors}");
+    assert!(!Path::new(&out).exists());
+    let young = desk.deposits[3].point();
+    assert!(!errors.contains(&young[..64]), "a refusal names no outpoint");
+    let line = report.lines().find(|line| line.contains(&young)).unwrap();
+    assert!(line.contains(&format!("due at median time past {}", 512 * 301)), "{line}");
+    let first = format!("earliest maturity: median time past {}, reached", 512 * 203);
+    assert!(report.contains(&first), "{report}");
+
+    let points: Vec<_> = desk.deposits[..3].iter().map(Deposit::point).collect();
+    let mut own = vec!["--to", TO, "--out", &out];
+    for point in &points {
+        own.extend(["--coin", point]);
+    }
+    let (status, report, errors) = desk.run("plan", &own);
+    assert_eq!(status, 0, "{errors}");
+    let psbt = decode(&out);
+    let tx = unsigned(&psbt);
+    let spent: Vec<_> = tx
+        .inputs
+        .iter()
+        .map(|input| format!("{}:{}", policy_btc::rev5::display_prev(input), input.prev_vout))
+        .collect();
+    let mut sorted = points.clone();
+    sorted.sort();
+    assert_eq!(spent, sorted);
+    assert_eq!((tx.version, tx.locktime, tx.outputs.len()), (2, 0, 1));
+    assert!(tx.inputs.iter().all(|input| input.sequence == 0x0040_0004));
+    assert_eq!(tx.outputs[0].script_pubkey, script_of(TO, "regtest").unwrap());
+    for (point, input) in spent.iter().zip(&psbt.inputs) {
+        let (txid, vout) = split_outpoint(point).unwrap();
+        let parent = input.non_witness_utxo.as_ref().unwrap();
+        let (coin, _) = created_output(parent, txid, vout).unwrap();
+        assert_eq!(input.witness_utxo.as_ref(), Some(&coin));
+    }
+    // The estimate of 2,001 sat/kvB rounds up to 3 sat/vB.
+    let held: u64 = desk.deposits[..3].iter().map(Deposit::amount).sum();
+    let fee = held - tx.outputs[0].amount;
+    assert!(report.contains(&format!("fee {fee} sat")) && fee % 3 == 0, "{report}");
+
+    // A used path, a coin of nobody and an address of another network.
+    let stranger = format!("{}:0", "ab".repeat(32));
+    let other = desk.path("other");
+    let foreign = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    for (own, reason) in [
+        (["--to", TO, "--out", &out, "--coin", &points[0]], "exists already"),
+        (["--to", TO, "--out", &other, "--coin", &stranger], "not an unspent confirmed coin"),
+        (["--to", foreign, "--out", &other, "--coin", &points[0]], "not a regtest address"),
+    ] {
+        let (status, _, errors) = desk.run("plan", &own);
+        assert_eq!(status, 1);
+        assert!(errors.contains(reason), "{errors}");
+    }
+    assert!(!Path::new(&other).exists());
+}
+
+#[test]
+fn another_chain_is_refused_before_any_other_read() {
+    let desk = Desk::new(&[200]);
+    let mut psbt = desk.planned();
+    desk.sign(&mut psbt, &[0, 1]);
+    for network in ["signet", "bitcoin"] {
+        desk.backup(network);
+        let out = desk.path("other");
+        let to = if network == "signet" {
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+        } else {
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        };
+        let plan = desk.run("plan", &["--to", to, "--out", &out]);
+        assert_eq!(desk.calls.lock().unwrap().len(), 1);
+        let finalize = desk.finalize(&psbt, &["--broadcast", "yes"]);
+        assert_eq!(desk.calls.lock().unwrap().len(), 1);
+        for (status, _, errors) in [plan, finalize] {
+            assert_eq!(status, 1);
+            assert!(errors.contains("follows another network"), "{errors}");
+        }
+    }
+    for network in ["testnet", "main", ""] {
+        desk.backup(network);
+        let (status, _, errors) = desk.finalize(&psbt, &[]);
+        assert_eq!((status, desk.calls.lock().unwrap().len()), (1, 0));
+        assert!(errors.contains("not bitcoin, signet or regtest"), "{errors}");
+    }
+}
+
+#[test]
+fn finalize_sends_only_when_it_is_told_to() {
+    let desk = Desk::new(&[200, 297]);
+    let mut psbt = desk.planned();
+    desk.sign(&mut psbt, &[2, 0]);
+    let (status, report, errors) = desk.finalize(&psbt, &[]);
+    assert_eq!(status, 0, "{errors}");
+    assert!(report.contains(&format!("sat to {TO}")), "{report}");
+    assert!(report.contains("Nothing was sent"), "{report}");
+    let raw = std::fs::read_to_string(desk.path("final")).unwrap();
+    let raw = raw.trim();
+    assert_eq!(desk.called("testmempoolaccept"), [json!([[raw]])]);
+    assert!(desk.called("sendrawtransaction").is_empty());
+
+    let (status, report, errors) = desk.finalize(&psbt, &["--broadcast", "yes"]);
+    assert_eq!(status, 0, "{errors}");
+    assert!(report.contains("sent:"), "{report}");
+    assert_eq!(desk.called("sendrawtransaction"), [json!([raw])]);
+    let calls = desk.calls.lock().unwrap();
+    let last: Vec<_> = calls.iter().rev().take(2).map(|call| &call.0[..]).collect();
+    assert_eq!(last, ["sendrawtransaction", "testmempoolaccept"]);
+}
+
+#[test]
+fn finalize_refuses_every_altered_artifact() {
+    type Change = fn(&mut BitcoinTx, &mut PsbtV0);
+    let desk = Desk::new(&[200, 297]);
+    let planned = desk.planned();
+    // The change, whether the holders then sign what it made, and the reason of the refusal.
+    let changes: [(Change, bool, &str); 14] = [
+        (|tx, _| tx.outputs[0].script_pubkey[5] ^= 1, false, "0 valid recovery signatures of 2"),
+        (|tx, _| tx.outputs[0].amount -= 1, false, "0 valid recovery signatures of 2"),
+        (|tx, _| tx.inputs[0].sequence = 0x0040_0003, true, "sequence is not the lock"),
+        (|tx, _| tx.inputs[0].sequence = u32::MAX, true, "sequence is not the lock"),
+        (|tx, _| tx.version = 1, true, "version 2"),
+        (|tx, _| tx.locktime = 1, true, "no lock time"),
+        (|tx, _| tx.outputs.push(tx.outputs[0].clone()), true, "one payment"),
+        (|tx, _| tx.outputs[0].amount = 1 << 40, true, "above what the coins hold"),
+        (|tx, psbt| {
+            // A coin of the vault that this chain does not hold.
+            let mut parent = tx.clone();
+            parent.outputs[0] = psbt.inputs[0].witness_utxo.clone().unwrap();
+            tx.inputs[0] =
+                TxInput::from_display_txid_hex(&parent.txid_display_hex(), 0, 0x0040_0004).unwrap();
+            psbt.inputs[0].non_witness_utxo = Some(parent.serialize_wire());
+        }, true, "input 0 is not an unspent confirmed coin"),
+        (|tx, psbt| {
+            // The output of the same transaction that pays somebody else.
+            tx.inputs[0].prev_vout = 1;
+            psbt.inputs[0].witness_utxo.as_mut().unwrap().amount = 7_000;
+        }, true, "not a coin of this vault"),
+        (|tx, psbt| {
+            tx.inputs[1] = tx.inputs[0].clone();
+            psbt.inputs[1] = psbt.inputs[0].clone();
+        }, true, "the same coin"),
+        (|_, psbt| psbt.inputs[0].witness_utxo.as_mut().unwrap().amount += 1, true, "stated amount"),
+        (|_, psbt| psbt.inputs[1].non_witness_utxo = None, true, "input 1: the previous transaction is missing"),
+        (|_, psbt| {
+            let parent = psbt.inputs[1].non_witness_utxo.as_mut().unwrap();
+            let last = parent.len() - 1;
+            parent[last] ^= 1;
+        }, true, "does not make this coin"),
+    ];
+    for (change, signed_after, reason) in changes {
+        let mut psbt = planned.clone();
+        if !signed_after {
+            desk.sign(&mut psbt, &[0, 1]);
+        }
+        let mut tx = unsigned(&psbt);
+        change(&mut tx, &mut psbt);
+        psbt.unsigned_tx_bytes = tx.serialize_legacy();
+        psbt.output_count = tx.outputs.len();
+        if signed_after {
+            desk.sign(&mut psbt, &[0, 1]);
+        }
+        refused(&desk, &psbt, reason);
+    }
+
+    // The signatures: one holder, a broken one, another sighash type, a key of another role.
+    let mut one = planned.clone();
+    desk.sign(&mut one, &[1]);
+    refused(&desk, &one, "1 valid recovery signatures of 1");
+    let mut two = planned.clone();
+    desk.sign(&mut two, &[0, 1]);
+    let holder = desk.keys[5].public_key();
+    let break_one = |change: fn(&mut Vec<u8>)| {
+        let mut psbt = two.clone();
+        change(psbt.inputs[1].partial_sigs.get_mut(&holder).unwrap());
+        psbt
+    };
+    refused(&desk, &break_one(|signature| signature[20] ^= 1), "input 1: 1 valid recovery signatures of 2");
+    refused(&desk, &break_one(|signature| *signature.last_mut().unwrap() = 2), "input 1: 1 valid");
+    let mut user = two.clone();
+    let signature = user.inputs[0].partial_sigs.remove(&holder).unwrap();
+    user.inputs[0].partial_sigs.insert(desk.keys[0].public_key(), signature);
+    refused(&desk, &user, "input 0: 1 valid recovery signatures of 1");
+    assert_eq!(desk.finalize(&two, &[]).0, 0);
+}
+
+#[track_caller]
+fn refused(desk: &Desk, psbt: &PsbtV0, reason: &str) {
+    let (status, _, errors) = desk.finalize(psbt, &["--broadcast", "yes"]);
+    assert!(status == 1 && errors.contains(reason), "{reason}: {errors}");
+    assert!(!Path::new(&desk.path("final")).exists(), "{reason}");
+    assert!(desk.called("sendrawtransaction").is_empty(), "{reason}");
+}
+
+#[test]
+fn a_wrong_command_line_exits_2_and_help_exits_0_without_any_access() {
+    let nowhere = ["--backup", "/nowhere", "--core", "127.0.0.1:1", "--core-auth", "/nowhere"];
+    let with = |command: &'static str, own: &[&'static str]| {
+        run_all(&[&[command], &nowhere[..], own].concat())
+    };
+    let coin = "abababababababababababababababababababababababababababababababab:0";
+    let wrong = [
+        run_all(&[]),
+        run_all(&["now"]),
+        run_all(&["plan"]),
+        with("plan", &["--to", TO]),
+        with("plan", &["--to", TO, "--out"]),
+        with("plan", &["--to", TO, "--out", "a", "b"]),
+        with("plan", &["--to", TO, "--out", "a", "--out", "b"]),
+        with("plan", &["--to", TO, "--out", "a", "--sealed", "b"]),
+        with("plan", &["--to", TO, "--out", "a", "--psbt", "b"]),
+        with("plan", &["--to", TO, "--out", "a", "--coin", "ab:0"]),
+        with("plan", &["--to", TO, "--out", "a", "--coin", coin, "--coin", coin]),
+        with("finalize", &["--psbt", "a", "--out", "b", "--broadcast", "no"]),
+        with("finalize", &["--psbt", "a", "--out", "b", "--broadcast", "YES"]),
+        run_all(&["plan", "--backup", "a", "--core", "localhost:1", "--core-auth", "b", "--to", TO, "--out", "c"]),
+    ];
+    for (index, (status, out, err)) in wrong.iter().enumerate() {
+        assert_eq!((*status, out.len()), (2, 0), "{index}: {err}");
+        assert!(err.contains(USAGE), "{index}");
+    }
+    for args in [&["--help"][..], &["plan", "--help"], &["finalize", "--backup", "a", "--help"]] {
+        let (status, out, err) = run_all(args);
+        assert_eq!((status, err.len()), (0, 0));
+        assert!(out.contains(USAGE) && out.contains("OPS-11") && out.contains("/healthz"));
+    }
+}
+
+#[test]
+fn a_cold_set_is_read_whatever_later_rule_it_breaks() {
+    let desk = Desk::new(&[]);
+    let read = |change: &dyn Fn(&mut Value, &mut Value), descriptor: &str| {
+        let folder = desk.folder.join("sealed");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir(&folder).unwrap();
+        let lock = Vault::parse_cold(descriptor).unwrap().recovery_lock;
+        let wallet = hex::encode(sha256(descriptor.as_bytes()));
+        // Two guardians share a channel key, which the current revision refuses for a live vault.
+        let node = json!({"channel_pubkey": "02"});
+        let mut manifest = json!({"protocol_version": 5, "network": "regtest", "wallet_id": wallet,
+            "vault_descriptor": descriptor, "recovery_timelock": lock, "nodes": [node, node]});
+        let mut backup = json!({"vault_descriptor": descriptor, "network": "regtest"});
+        change(&mut manifest, &mut backup);
+        let write = |name: &str, text: String| std::fs::write(folder.join(name), text).unwrap();
+        write("manifest.json", manifest.to_string());
+        write("descriptor.txt", format!("{descriptor}\n"));
+        write("wallet-id.txt", format!("{wallet}\n"));
+        write("descriptor-backup.json", backup.to_string());
+        Source::Sealed(folder).read()
+    };
+    let own = desk.descriptor.as_str();
+    assert_eq!(read(&|_, _| (), own).unwrap().network, "regtest");
+    let older = |manifest: &mut Value, _: &mut Value| *manifest = json!({"protocol_version": 4});
+    read(&older, own).unwrap();
+    // Revision 4 sealed a lock of zero units (`ADR-0030`).
+    let keys: Vec<_> = desk.keys.iter().map(|key| hex::encode(key.public_key())).collect();
+    let open = vault_descriptor(&keys[0], 2, &keys[1..4], 0x0040_0000, &keys[4..]).unwrap();
+    assert_eq!(read(&older, &open).unwrap().vault.recovery_wait(), 0);
+    assert!(Vault::parse(&open).is_err(), "no live vault has it");
+
+    let changes: [fn(&mut Value, &mut Value); 7] = [
+        |manifest, _| manifest["protocol_version"] = json!(3),
+        |manifest, _| manifest["protocol_version"] = json!(6),
+        |manifest, _| manifest["vault_descriptor"] = json!("wsh()"),
+        |manifest, _| manifest["recovery_timelock"] = json!(0x0040_0005),
+        |manifest, _| manifest["network"] = json!("signet"),
+        |_, backup| backup["vault_descriptor"] = json!("wsh()"),
+        |_, backup| backup["more"] = json!(1),
+    ];
+    for (index, change) in changes.iter().enumerate() {
+        assert!(read(change, own).is_err(), "change {index}");
+    }
+}
