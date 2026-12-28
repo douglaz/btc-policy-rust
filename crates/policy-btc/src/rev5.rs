@@ -419,15 +419,25 @@ impl Spend {
             || self.tx.validate_outputs_above_dust().is_err()
     }
 
+    /// `CHN-34`: the maximum finalized vsize. A composer that knows no signature yet computes the same
+    /// number, so a fee of exactly a rate times this size is never read as below that rate.
     pub fn upper_vsize(&self, vault: &VaultScript) -> u64 {
-        self.witness_vsize(vault, 73)
+        self.witness_vsize(vault, LONGEST_SIGNATURE, |_| LONGEST_SIGNATURE)
     }
 
+    /// `CHN-34`: the minimum finalized vsize, which takes the user's signatures as they are.
     pub fn lower_vsize(&self, vault: &VaultScript) -> u64 {
-        self.witness_vsize(vault, 9)
+        self.witness_vsize(vault, 9, |index| {
+            self.user_signatures.get(index).map_or(0, Vec::len)
+        })
     }
 
-    fn witness_vsize(&self, vault: &VaultScript, guardian_sig_size: usize) -> u64 {
+    fn witness_vsize(
+        &self,
+        vault: &VaultScript,
+        guardian_sig_size: usize,
+        user_sig_size: impl Fn(usize) -> usize,
+    ) -> u64 {
         fn prefixed(size: usize) -> usize {
             size + if size < 253 {
                 1
@@ -442,10 +452,8 @@ impl Spend {
             + usize::from(vault.threshold) * prefixed(guardian_sig_size)
             + 2
             + prefixed(vault.witness_script.len());
-        let witness: usize = self
-            .user_signatures
-            .iter()
-            .map(|signature| fixed + prefixed(signature.len()))
+        let witness: usize = (0..self.tx.inputs.len())
+            .map(|index| fixed + prefixed(user_sig_size(index)))
             .sum();
         (self.tx.serialize_legacy().len() * 4 + 2 + witness).div_ceil(4) as u64
     }
@@ -689,6 +697,9 @@ pub fn refresh_coins(rpc: &BitcoinRpcClient, inputs: &[TxInput]) -> Result<Vec<C
         .collect()
 }
 
+/// 71 bytes of DER at most, since `S` is low, and the sighash byte (`CHN-34`).
+const LONGEST_SIGNATURE: usize = 72;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,7 +709,11 @@ mod tests {
     const ESCAPE: [u8; 22] = [0x22; 22];
 
     fn vault(user: &Key) -> VaultScript {
-        let keys = || (0..3).map(|_| Key::generate().unwrap().public_key()).collect();
+        let keys = || {
+            (0..3)
+                .map(|_| Key::generate().unwrap().public_key())
+                .collect()
+        };
         VaultScript::compile_time_recovery(user.public_key(), 2, keys(), 0x0040_0004, keys())
             .unwrap()
     }
@@ -771,6 +786,68 @@ mod tests {
             (0x08, &[1, 1, 0x51]),
         ] {
             assert!(decode(Some((kind, value))).is_err(), "{kind:#x} {value:?}");
+        }
+    }
+
+    /// `CHN-34`'s two formulas, in weight units, written out from the specification.
+    #[test]
+    fn the_size_bounds_are_the_ones_a_composer_computes() {
+        let user = Key::generate().unwrap();
+        for (threshold, nodes) in [(2, 3), (3, 5)] {
+            let keys = |count| {
+                (0..count)
+                    .map(|_| Key::generate().unwrap().public_key())
+                    .collect()
+            };
+            let vault = VaultScript::compile_time_recovery(
+                user.public_key(),
+                threshold as u8,
+                keys(nodes),
+                0x0040_0004,
+                keys(3),
+            )
+            .unwrap();
+            for inputs in [1, 2, 3, 24] {
+                for user_size in [70, 71, 72] {
+                    let input = |byte| TxInput {
+                        prev_txid_le: [byte; 32],
+                        prev_vout: 0,
+                        script_sig: vec![],
+                        sequence: 0xffff_fffd,
+                        witness: vec![],
+                    };
+                    let coin = TxOut {
+                        amount: 1_000_000,
+                        script_pubkey: vault.script_pubkey.clone(),
+                    };
+                    let spend = Spend {
+                        tx: BitcoinTx::new_v2(
+                            (0..inputs).map(input).collect(),
+                            vec![coin.clone()],
+                            0,
+                        ),
+                        psbt_hash: [0; 32],
+                        digests: vec![],
+                        user_signatures: vec![vec![0; user_size]; usize::from(inputs)],
+                        prevouts: vec![coin; usize::from(inputs)],
+                        fee: 0,
+                        missing: vec![],
+                        derived_outputs: vec![],
+                        wrong_sighash: false,
+                    };
+                    let base = 4 * spend.tx.serialize_legacy().len() + 2;
+                    let size =
+                        |witness: usize| (base + usize::from(inputs) * witness).div_ceil(4) as u64;
+                    assert_eq!(
+                        spend.upper_vsize(&vault),
+                        size(73 * threshold + 34 * nodes + 232)
+                    );
+                    assert_eq!(
+                        spend.lower_vsize(&vault),
+                        size(10 * threshold + user_size + 34 * nodes + 160)
+                    );
+                }
+            }
         }
     }
 
