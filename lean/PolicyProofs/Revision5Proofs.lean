@@ -4,21 +4,36 @@ namespace PolicyProofs
 
 open PolicyCore.Revision5
 
+section
+variable (s : State) (input other : Command) (endsAt : Nat)
+
+/-! Taking a nonce changes the nonce log and its high-water, and nothing else. -/
+@[simp] private theorem consume_config : (s.consume input endsAt).config = s.config := rfl
+@[simp] private theorem consume_wall : (s.consume input endsAt).wall = s.wall := rfl
+@[simp] private theorem consume_candidates :
+    (s.consume input endsAt).candidates = s.candidates := rfl
+@[simp] private theorem consume_charges : (s.consume input endsAt).charges = s.charges := rfl
+@[simp] private theorem consume_acceptances :
+    (s.consume input endsAt).acceptances = s.acceptances := rfl
+@[simp] private theorem consume_acceptance :
+    (s.consume input endsAt).acceptance other = s.acceptance other := rfl
+@[simp] private theorem consume_liveCharges :
+    (s.consume input endsAt).liveCharges other = s.liveCharges other := rfl
+end
+
 theorem revision5_lockdown_irreversible (s : State) (now : Nat) (h : s.locked = true) :
     (s.advance now).locked = true := by
   simp [State.advance, h]
 
-/-- Before `T` an armed node answers as an unarmed one, whatever `T` either of them holds. -/
+/-- Before `T` an armed node answers as an unarmed one, whatever `T` either of them holds. `T` reads
+the ratchet beside the effective time (`DUR-7`). -/
 theorem revision5_pre_horizon_silence (s : State) (now cutoff other : Nat)
-    (before : max s.wall now < cutoff) :
+    (before : max s.ratchet (max s.highWater now) < cutoff) :
     ({ s with armed := true, deadline := cutoff }.advance now).observe "ok" =
       ({ s with armed := false, deadline := other }.advance now).observe "ok" := by
-  have notReached : ¬ cutoff ≤ max s.wall now := Nat.not_le.mpr before
-  simp only [State.advance, State.observe, State.pending, List.filter_filter]
-  simp only [notReached, decide_false, Bool.and_false, Bool.false_and, Bool.or_false]
-  congr 3
-  funext c
-  by_cases live : max s.wall now ≤ c.expiry <;> simp [live]
+  have notReached : ¬ cutoff ≤ max s.ratchet (max s.highWater now) := Nat.not_le.mpr before
+  have open_ : ¬ cutoff + s.config.slack < max s.highWater now := by omega
+  simp [State.advance, State.observe, State.pending, State.keeps, notReached, open_]
 
 /-- The refusal of a Refresh does not read the arm (`SPN-45`). -/
 theorem revision5_refresh_refusal_ignores_the_arm (s : State) (input : Command) (armed : Bool) :
@@ -63,24 +78,69 @@ state that the guardian reaches meets the premise (`revision5_windows_held`). -/
 theorem revision5_escape_row_lives_to_its_close (s : State) (c : Candidate) (now : Nat)
     (held : WindowsHeld s) (known : c ∈ s.candidates) (spend : c.refresh = false)
     (opened : c.opened = true) (selected : c.duress = true)
-    (within : max s.wall now ≤ s.deadline + s.config.slack) :
+    (within : max s.highWater now ≤ s.deadline + s.config.slack) :
     c ∈ (s.advance now).candidates := by
   have bound := (held c known spend opened selected).2
-  have kept : max s.wall now ≤ c.decidedAt + s.config.duressDelay + s.config.slack := by omega
-  have still : ¬ s.deadline + s.config.slack < max s.wall now := Nat.not_lt.mpr within
-  simp only [State.advance, List.mem_filter]
-  exact ⟨known, by simp only [spend, opened, kept, still]; simp⟩
+  have inside : max s.highWater now ≤ c.decidedAt + s.config.duressDelay + s.config.slack := by omega
+  have still : ¬ s.deadline + s.config.slack < max s.highWater now := Nat.not_lt.mpr within
+  have kept : s.keeps (max s.highWater now) c = true := by
+    simp [State.keeps, spend, opened, inside, still]
+  simp only [State.advance, List.mem_map, List.mem_filter]
+  exact ⟨c, ⟨known, by simp [kept]⟩, by simp [kept]⟩
 
-/-- A row leaves by its own times, however often other decisions move `T`. -/
+/-- A row leaves the registry by its own times, however often other decisions move `T`. What stays
+is a record that releases nothing, and only while its commitment could come back (`SPN-32`). -/
 theorem revision5_row_leaves_by_its_own_times (s : State) (c : Candidate) (now : Nat)
     (kept : c ∈ (s.advance now).candidates) :
-    max s.wall now ≤ max c.expiry (c.decidedAt + s.config.duressDelay + s.config.slack) := by
-  simp only [State.advance, List.mem_filter, Bool.or_eq_true, Bool.and_eq_true,
-    decide_eq_true_eq] at kept
-  omega
+    max s.highWater now ≤ max c.expiry (c.decidedAt + s.config.duressDelay + s.config.slack) ∨
+      (c.admitted = false ∧ s.highWater < c.expiry) := by
+  simp only [State.advance, List.mem_map, List.mem_filter] at kept
+  obtain ⟨old, ⟨_, stays⟩, same⟩ := kept
+  cases held : s.keeps (max s.highWater now) old with
+  | true =>
+    simp only [held, if_true] at same
+    subst same
+    simp only [State.keeps, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at held
+    omega
+  | false =>
+    simp only [held, Bool.false_eq_true, if_false] at same
+    subst same
+    simp only [held, Bool.false_or, decide_eq_true_eq] at stays
+    exact .inr ⟨rfl, stays⟩
+
+/-- `SPN-13`: a clock that ran ahead and is corrected leaves this node at the corrected time, or at
+the expiry of the last nonce that an accept pruned meanwhile. -/
+theorem revision5_a_corrected_clock_is_followed (s : State) (ahead now : Nat) :
+    ((s.advance ahead).advance now).wall = max s.highWater now := rfl
+
+/-- `SPN-13`: no clock step brings a pruned nonce back. Its expiry has passed for good. -/
+theorem revision5_pruned_nonce_stays_expired (s : State) (input : Command) (endsAt now : Nat)
+    (row : Consumed) (known : row ∈ s.consumed) :
+    row ∈ (s.consume input endsAt).consumed ∨
+      row.expiry ≤ ((s.consume input endsAt).advance now).wall := by
+  cases live : row.live s.wall input.elapsed with
+  | true => exact .inl (List.mem_cons_of_mem _ (List.mem_filter.mpr ⟨known, live⟩))
+  | false =>
+    right
+    have grows : ∀ (rows : List Consumed) (water : Nat),
+        water ≤ rows.foldl (fun water row => max water row.expiry) water ∧
+          ∀ r ∈ rows, r.expiry ≤ rows.foldl (fun water row => max water row.expiry) water := by
+      intro rows
+      induction rows with
+      | nil => intro water; exact ⟨Nat.le_refl _, by simp⟩
+      | cons first rest ih =>
+        intro water
+        have next := ih (max water first.expiry)
+        refine ⟨Nat.le_trans (Nat.le_max_left _ _) next.1, fun r member => ?_⟩
+        rcases List.mem_cons.mp member with same | later
+        · subst same; exact Nat.le_trans (Nat.le_max_right _ _) next.1
+        · exact next.2 r later
+    have spent : row ∈ s.consumed.filter (fun r => !r.live s.wall input.elapsed) :=
+      List.mem_filter.mpr ⟨known, by simp [live]⟩
+    exact Nat.le_trans ((grows _ s.highWater).2 row spent) (Nat.le_max_left _ _)
 
 theorem revision5_computed_deadline_bound (s : State) (c : Candidate) :
-    s.computeDeadline c ≤ s.wall + s.config.duressDelay := by
+    s.computeDeadline c ≤ s.latest + s.config.duressDelay := by
   have lowered : ∀ (rows : List Candidate) (pick : Candidate → Bool) (value : Candidate → Nat)
       (start : Nat), rows.foldl (fun least row =>
         if pick row then min least (value row) else least) start ≤ start := by
@@ -94,12 +154,13 @@ theorem revision5_computed_deadline_bound (s : State) (c : Candidate) :
       split <;> omega
   unfold State.computeDeadline
   dsimp only
-  refine Nat.max_le.mpr ⟨Nat.le_add_right _ _, ?_⟩
+  refine Nat.max_le.mpr ⟨Nat.le_trans (Nat.le_max_right _ _) (Nat.le_add_right _ _), ?_⟩
   exact Nat.le_trans (lowered _ _ _ _) (Nat.add_le_add_right (lowered _ _ _ _) _)
 
 theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
-    (held : WindowsHeld s) (early : s.armed = true → s.wall < s.deadline) :
+    (held : WindowsHeld s) (early : s.armed = true → s.latest < s.deadline) :
     WindowsHeld (s.noteHolder c peer) := by
+  have reached : s.wall ≤ s.latest := Nat.le_max_right _ _
   have computed := revision5_computed_deadline_bound s c
   unfold State.noteHolder
   split
@@ -167,10 +228,11 @@ theorem revision5_pin_keeps_rows (s : State) (input : Command) :
 
 theorem revision5_remember_holds_windows (s : State) (input : Command) (gate : Gate)
     (duress : Bool) (delay : Nat) (held : WindowsHeld s)
-    (early : s.armed = true → s.wall < s.deadline) :
+    (early : s.armed = true → s.latest < s.deadline) :
     WindowsHeld (s.remember input gate duress delay).1 := by
+  have reached : s.wall ≤ s.latest := Nat.le_max_right _ _
   unfold State.remember
-  dsimp only
+  dsimp only [State.consume]
   split
   · exact held
   · intro row known spend opened selected
@@ -179,9 +241,12 @@ theorem revision5_remember_holds_windows (s : State) (input : Command) (gate : G
     · subst new; simp_all
     · have before := held row old spend opened selected
       have ahead := early before.1
-      refine ⟨before.1, ?_⟩
-      dsimp only
-      split <;> omega
+      have capped : ∀ (moves : Prop) [Decidable moves] (cap : Nat),
+          (if moves then max s.wall (min s.deadline cap) else s.deadline) ≤ max s.wall s.deadline := by
+        intro moves _ cap
+        split <;> omega
+      have room : max s.wall s.deadline ≤ row.decidedAt + s.config.duressDelay := by omega
+      exact ⟨before.1, Nat.le_trans (capped _ _) room⟩
 
 /-- `DUR-13`: once armed, no holder decision moves `T` later. -/
 theorem revision5_armed_cutoff_never_extends (s : State) (c : Candidate) (peer : Nat)
@@ -244,13 +309,16 @@ theorem revision5_branches_exclusive (s : State) (hot escape : Candidate) (first
 /-- No step takes a selected Escape's bound away. -/
 theorem revision5_step_holds_windows (s : State) (input : Command) (held : WindowsHeld s) :
     WindowsHeld (step s input).1 := by
-  have advanced : WindowsHeld (s.advance input.now) := fun row known =>
-    held row (List.mem_filter.mp known).1
+  have advanced : WindowsHeld (s.advance input.now) := by
+    intro row known spend opened selected
+    simp only [State.advance, List.mem_map, List.mem_filter] at known
+    obtain ⟨old, ⟨resident, _⟩, same⟩ := known
+    split at same <;> subst same <;> exact held old resident spend opened selected
   have early : (s.advance input.now).locked = false → (s.advance input.now).armed = true →
-      (s.advance input.now).wall < (s.advance input.now).deadline := by
+      (s.advance input.now).latest < (s.advance input.now).deadline := by
     intro free armed
-    simp only [State.advance, Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not]
-      at free armed ⊢
+    simp only [State.advance, State.latest, Bool.or_eq_false_iff, Bool.and_eq_false_iff,
+      decide_eq_false_iff_not] at free armed ⊢
     rcases free.2 with other | other
     · simp [armed] at other
     · omega

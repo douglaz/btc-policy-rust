@@ -83,6 +83,8 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_windows_held
   , ``PolicyProofs.revision5_row_leaves_by_its_own_times
   , ``PolicyProofs.revision5_armed_cutoff_never_extends
+  , ``PolicyProofs.revision5_a_corrected_clock_is_followed
+  , ``PolicyProofs.revision5_pruned_nonce_stays_expired
   , ``PolicyProofs.revision5_refresh_refusal_ignores_the_arm
   , ``PolicyProofs.revision5_spend_relay_gates
   , ``PolicyProofs.revision5_staged_gates_relay

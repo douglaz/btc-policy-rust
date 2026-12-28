@@ -726,8 +726,8 @@ def main() -> int:
             '  if !input.resident.all (c.replaces input.fee) then return reject "replacement"\n'
             '  return (s, s.observe',
             '  if !input.resident.all (c.replaces input.fee) then return reject "replacement"\n'
-            '  if s.consumed.any (fun row => c.coins.contains row.1) then return reject "equivocation"\n'
-            '  return ({ s with consumed := c.coins.map (·, 2 ^ 63) ++ s.consumed }, s.observe',
+            '  if s.consumed.any (fun row => c.coins.contains row.nonce) then return reject "equivocation"\n'
+            '  return ({ s with consumed := c.coins.map (⟨·, 2 ^ 63, 0⟩) ++ s.consumed }, s.observe',
             ["lake", "build", "PolicyProofs.Revision5Proofs"],
             "Revision5Proofs",
         ),
@@ -750,16 +750,32 @@ def main() -> int:
         (
             "escape-row-dies-with-its-commitment",
             "PolicyCore/Revision5.lean",
-            "      now ≤ c.expiry || (!c.refresh && c.opened &&",
-            "      now ≤ c.expiry && (!c.refresh || c.opened ||",
+            "  now ≤ c.expiry || (!c.refresh && c.opened &&",
+            "  now ≤ c.expiry && (!c.refresh || c.opened ||",
             ["lake", "build", "PolicyProofs.Revision5Proofs"],
             "Revision5Proofs",
         ),
         (
             "later-decisions-keep-an-opened-row",
             "PolicyCore/Revision5.lean",
-            "        now ≤ c.decidedAt + s.config.duressDelay",
-            "        now ≤ max s.deadline c.decidedAt + s.config.duressDelay",
+            "    now ≤ c.decidedAt + s.config.duressDelay",
+            "    now ≤ max s.deadline c.decidedAt + s.config.duressDelay",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
+            "clock-spike-lasts",
+            "PolicyCore/Revision5.lean",
+            "  let now := max s.highWater raw\n",
+            "  let now := max s.wall raw\n",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
+            "pruned-nonce-leaves-no-high-water",
+            "PolicyCore/Revision5.lean",
+            "(fun water row => max water row.expiry) s.highWater",
+            "(fun water _ => water) s.highWater",
             ["lake", "build", "PolicyProofs.Revision5Proofs"],
             "Revision5Proofs",
         ),

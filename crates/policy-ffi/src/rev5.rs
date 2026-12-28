@@ -624,6 +624,105 @@ mod tests {
     }
 
     #[test]
+    fn a_corrected_clock_brings_the_guardian_back() {
+        let engine = engine();
+        let ahead = plain("tick", "", 5000);
+        code(&engine, &ahead);
+        let envelope = Command {
+            peer: Some(1),
+            timestamp: 1010,
+            ..plain("channel", "", 1010)
+        };
+        assert_eq!(code(&engine, &envelope), "ok");
+        let duress = Command {
+            pin: 2,
+            ..at(1010, spend("a"))
+        };
+        open(&engine, &duress);
+        // The spend itself fires at 1025, which caps `T`.
+        assert_eq!(locks_at(&engine), 24);
+        // The arm is for good, so a cutoff that the wrong clock reached stays reached.
+        let armed = self::engine();
+        open(&armed, &duress);
+        code(&armed, &ahead);
+        assert!(armed.step(&plain("tick", "", 1011), true).unwrap().locked_down);
+    }
+
+    #[test]
+    fn a_commitment_that_a_wrong_clock_removed_stays_out_and_keeps_its_duress_bit() {
+        let engine = engine();
+        let first = Command {
+            pin: 2,
+            ..at(1000, spend("a"))
+        };
+        assert_eq!(code(&engine, &first), "accepted");
+        code(&engine, &plain("tick", "", 5000));
+        let again = Command {
+            now: 1020,
+            seen: 1020,
+            elapsed: 20_000,
+            nonce: "b".into(),
+            pin: 1,
+            ..first
+        };
+        assert_eq!(code(&engine, &again), "identity");
+        code(&engine, &relayed(1021, &again));
+        assert_eq!(code(&engine, &release("id-a", 1022)), "unknown");
+        assert_eq!(locks_at(&engine), 60);
+    }
+
+    #[test]
+    fn the_ratchet_closes_a_hot_window_and_brings_a_later_cutoff_forward() {
+        let engine = engine();
+        open(&engine, &at(2000, spend("ahead")));
+        open(&engine, &at(1001, spend("a")));
+        assert_eq!(code(&engine, &release("id-a", 1020)), "closed");
+        let duress = Command {
+            pin: 2,
+            hot_charge: 0,
+            ..at(1021, spend("b"))
+        };
+        assert_eq!(code(&engine, &duress), "accepted");
+        let decided = engine.step(&relayed(1021, &duress), true).unwrap();
+        assert!(decided.locked_down);
+    }
+
+    #[test]
+    fn a_nonce_is_pruned_by_an_accept_after_both_its_clocks_and_never_returns() {
+        let run = |elapsed| {
+            let engine = engine();
+            let first = at(1000, spend("a"));
+            assert_eq!(code(&engine, &first), "accepted");
+            let ahead = Command {
+                elapsed,
+                ..at(5000, spend("b"))
+            };
+            assert_eq!(code(&engine, &ahead), "accepted");
+            let back = Command {
+                now: 1010,
+                seen: 1010,
+                elapsed,
+                ..first
+            };
+            code(&engine, &back)
+        };
+        assert_eq!((run(299_999), run(300_000)), ("replay".into(), "expiry".into()));
+
+        // A peer's copy makes a holder only before the monotonic deadline of its Carrier.
+        for (elapsed, answer) in [(299_999, "release"), (300_000, "waiting")] {
+            let engine = engine();
+            let first = at(1000, spend("a"));
+            assert_eq!(code(&engine, &first), "accepted");
+            let receipt = Command {
+                elapsed,
+                ..relayed(1010, &first)
+            };
+            code(&engine, &receipt);
+            assert_eq!(code(&engine, &release("id-a", 1015)), answer);
+        }
+    }
+
+    #[test]
     fn both_pins_get_the_same_answers_until_the_cutoff() {
         let run = |pin| {
             let engine = engine();

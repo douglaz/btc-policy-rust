@@ -68,7 +68,7 @@ private def exhibitGuardian : Revision5.State :=
 holder quorum. The commitment lives 30 seconds. -/
 private def exhibitDecision (nonce : String) (now : Nat) : List Revision5.Command :=
   let admit : Revision5.Command :=
-    { kind := "admit", now, elapsed := 0, id := "", escape := "", nonce, carrier := ""
+    { kind := "admit", now, elapsed := 1000 * now, id := "", escape := "", nonce, carrier := ""
       signature := nonce, claim := "", outerStale := false, seen := now, peer := none
       timestamp := 0, pin := 1, expiry := now + 30, coins := [], escapeCoins := [], fee := 0
       hotCharge := 0, age := 0, size := 0, present := false, escapeAmount := 0, vaultAmount := 0
