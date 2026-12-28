@@ -224,6 +224,14 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         assert_eq!(code, 0, "{signature}");
         fs::write(assembly.join(format!("endorsement-{id}.txt")), signature).unwrap();
     }
+    // An endorsement is worth its text only, so one that cannot be printed has failed.
+    let unprinted = Command::new(BIN)
+        .args(["--v2", "--endorse"])
+        .args([&guardians[0].folder, &assembly.join("node-0.unsigned.toml")])
+        .stdout(File::options().write(true).open("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(unprinted.status.code(), Some(128));
     seal(&assembly).unwrap();
 
     let guardian = &guardians[0];
