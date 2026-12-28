@@ -1,6 +1,6 @@
 use super::http::{self, Reply, Route};
 use super::transport::{self, DeadlineSocket, Permit, Permits, Trouble, NET_TIMEOUT};
-use super::{fail, Held, Result as StartResult};
+use super::{fail, log, Held, Result as StartResult};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use policy_btc::chain::{Anchor, Cache, ChainSync, VaultSpend};
 use policy_btc::rev5::{
@@ -432,10 +432,7 @@ impl Candidate {
             _ => return,
         };
         if self.refusals.insert(reason) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "the release of {id} was refused: {reason}"
-            );
+            log::ERR.say(format!("the release of {id} was refused: {reason}"));
         }
     }
 }
@@ -2036,11 +2033,10 @@ impl Runtime {
         let Some(delivery) = delivery else {
             return Ok(());
         };
-        let _ = writeln!(
-            std::io::stdout(),
+        log::OUT.say(format!(
             "escape_export recipient {} txid {txid} {delivery:?}",
             operator.link.recipient
-        );
+        ));
         if delivery == Delivery::Delivered {
             if let Some(candidate) = self.state().candidates.get_mut(id) {
                 candidate.export_after = wall() + 10;
@@ -2213,9 +2209,24 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
 }
 
 pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
+    log::take_panics();
     let (runtime, listener, workers) = assembled(held, ready);
     workers.release(&runtime);
     run(runtime, &listener)
+}
+
+/// Start what needs a thread, and try again until `end` while the machine is short of them.
+fn spawned<T>(name: &str, end: Instant, start: impl Fn() -> std::io::Result<T>) -> Result<T> {
+    let mut trouble = Trouble::default();
+    loop {
+        match start() {
+            Ok(started) => return Ok(started),
+            Err(err) if Instant::now() >= end => {
+                return Err(format!("the {name} thread did not start: {err}"));
+            }
+            Err(err) => trouble.wait("starting a thread", &err),
+        }
+    }
 }
 
 /// A start owns every worker's gate. Dropping a failed attempt disconnects them all.
@@ -2225,6 +2236,7 @@ impl Workers {
     fn prepare(manifest: &Manifest, local: u16) -> Result<Self> {
         let mut workers = Self(Vec::new());
         let end = Instant::now() + START_PATIENCE;
+        spawned("log", end, log::start)?;
         // A guardian that lacks one of these, the deadline driver above all, must not serve.
         let duties: [(&str, fn(&Runtime)); 5] = [
             ("deadline", Runtime::drive_deadline),
@@ -2261,25 +2273,19 @@ impl Workers {
     ) -> Result<()> {
         #[cfg(test)]
         drills::before_thread(name)?;
-        let mut trouble = Trouble::default();
-        loop {
+        let gate = spawned(name, end, || {
             let (send, gate) = mpsc::sync_channel::<Arc<Runtime>>(1);
             let work = work.clone();
-            match thread::Builder::new().name(name.into()).spawn(move || {
+            let thread = thread::Builder::new().name(name.into());
+            thread.spawn(move || {
                 if let Ok(runtime) = gate.recv() {
                     work(&runtime);
                 }
-            }) {
-                Ok(_) => {
-                    self.0.push(send);
-                    return Ok(());
-                }
-                Err(err) if Instant::now() >= end => {
-                    return Err(format!("the {name} thread did not start: {err}"));
-                }
-                Err(err) => trouble.wait("starting a thread", &err),
-            }
-        }
+            })?;
+            Ok(send)
+        })?;
+        self.0.push(gate);
+        Ok(())
     }
 
     fn release(&self, runtime: &Arc<Runtime>) {
@@ -2292,18 +2298,16 @@ impl Workers {
 /// Serve until the process dies. Passing listener or handler shortages keep it alive.
 fn run(runtime: Arc<Runtime>, listener: &TcpListener) -> Result<String> {
     let local = runtime.local;
-    let _ = writeln!(
-        std::io::stderr(),
+    log::ERR.say(
         "WARNING: Automatic Escape is unavailable until the first full scan of the vault's coins has finished"
+            .into(),
     );
-    // A closed or full standard output costs these lines only.
-    let _ = writeln!(
-        std::io::stdout(),
+    log::OUT.say(format!(
         "node_id {local}\nsigning_pubkey {}\nchannel_pubkey {}\nmanifest_hash {}\nserving point reached",
         hex::encode(runtime.held.signing.public_key()),
         hex::encode(runtime.held.channel.public_key()),
         runtime.manifest.manifest_hash
-    );
+    ));
     let connections = Permits::new(128);
     let mut trouble = Trouble::default();
     loop {

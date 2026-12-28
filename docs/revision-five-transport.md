@@ -208,6 +208,10 @@ prints the commitment and the reason once on standard error: the window has clos
 another transaction has spent one of its coins, a transaction in the mempool cannot be replaced, Bitcoin Core does not accept it, or an
 Escape covers too little or pays too little.
 
+A stalled reader of standard output or standard error cannot hold up the guardian. Each
+stream has a thread that writes, and 256 lines wait for it. Later lines are dropped, and
+their number is printed once the output is read again.
+
 Bitcoin Core can do so by itself. The vault wallet records every transaction that spends
 a vault coin, and Core puts an unconfirmed one that left the mempool back when it loads
 the wallet, and sends it again from time to time. That holds for an Escape too, also after

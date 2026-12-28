@@ -409,6 +409,14 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::a_silent_backend_holds_up_no_reader_and_no_request",
     ),
     (
+        "refusal-printed-under-the-state-lock",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        '            log::ERR.say(format!("the release of {id} was refused: {reason}"));',
+        '            let _ = writeln!(std::io::stderr(), "the release of {id} was refused: {reason}");',
+        "rev5::runtime::drills::a_stalled_log_reader_stops_neither_lockdown_nor_the_escape",
+    ),
+    (
         "failed-accept-ends-the-guardian",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",

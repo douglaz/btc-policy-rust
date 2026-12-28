@@ -118,6 +118,7 @@ requirements:
     controls:
       - no-deadline-driver
       - failed-accept-ends-the-guardian
+      - refusal-printed-under-the-state-lock
   - id: SPN-39
     status: partial
     limits: a send does not mark its charge as exposed, because no charge is refunded

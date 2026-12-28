@@ -435,13 +435,18 @@ struct Script {
 impl Script {
     /// Two guardians at the tip of this chain.
     fn federation(self: &Arc<Self>, slack: u64) -> Federation {
+        let federation = self.prepared(slack);
+        federation.serve();
+        federation.until_ready(10);
+        federation
+    }
+
+    fn prepared(self: &Arc<Self>, slack: u64) -> Federation {
         self.tip.store(5, Ordering::SeqCst);
         let fake = Arc::clone(self);
         let rpc = backend(Arc::new(move |method, params| fake.answer(method, params)));
         let federation = Federation::prepared(rpc, 2, slack);
         *self.vault.lock().unwrap() = hex::encode(&federation.vault.script_pubkey);
-        federation.serve();
-        federation.until_ready(10);
         federation
     }
 
@@ -982,6 +987,103 @@ fn a_lockdown_whose_attribute_cannot_be_stored_still_sends_the_escape() {
     for (runtime, ..) in &federation.members {
         assert!(!runtime.poisoned() && runtime.health().locked_down);
     }
+}
+
+/// Fill a new pipe and put it behind standard output and standard error, as a terminal does that
+/// was stopped or a log reader that hangs.
+fn stall_output() -> std::io::PipeReader {
+    use rustix::fs::{fcntl_setfl, OFlags};
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    fcntl_setfl(&writer, OFlags::NONBLOCK).unwrap();
+    for block in [4096, 1] {
+        while writer.write(&vec![b'.'; block]).is_ok() {}
+    }
+    fcntl_setfl(&writer, OFlags::empty()).unwrap();
+    rustix::stdio::dup2_stdout(&writer).unwrap();
+    rustix::stdio::dup2_stderr(&writer).unwrap();
+    reader
+}
+
+/// `DUR-7` and `STO-13`: nobody reads what the guardians print from their start on. Lockdown still
+/// lands at `T`, the Escape reaches the backend, and a panic still fails closed. The drill runs in
+/// its own process, because the output streams belong to the whole process.
+#[test]
+fn a_stalled_log_reader_stops_neither_lockdown_nor_the_escape() {
+    const ALONE: &str = "BTC_POLICY_STALLED_LOG_DRILL";
+    if std::env::var_os(ALONE).is_none() {
+        let name =
+            "rev5::runtime::drills::a_stalled_log_reader_stops_neither_lockdown_nor_the_escape";
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{said}");
+        return;
+    }
+    let script = Arc::new(Script::default());
+    let federation = script.prepared(SLACK);
+    let mut shown = File::from(rustix::io::dup(std::io::stderr()).unwrap());
+    let mut reader = stall_output();
+    let mut late = reader.try_clone().unwrap();
+    let step = Arc::new(Mutex::new("the start"));
+    let at = Arc::clone(&step);
+    thread::spawn(move || {
+        // A stalled process cannot say what is wrong. Read what it printed so far.
+        thread::sleep(Duration::from_secs(25));
+        let _ = writeln!(shown, "stuck at {}", at.lock().unwrap());
+        thread::spawn(move || std::io::copy(&mut late, &mut shown));
+        thread::sleep(Duration::from_secs(1));
+        std::process::exit(1);
+    });
+    log::take_panics();
+    federation.serve();
+    federation.until_ready(10);
+
+    // An armed guardian refuses an expired spend, and has a line to print, before `T`.
+    *step.lock().unwrap() = "the submission";
+    *script.next.lock().unwrap() = federation.psbt(COIN, &federation.escape, ESCAPE_FEE).1;
+    federation.submit(COIN, DURESS_PIN);
+    let (psbt, id) = federation.psbt((COIN.0, 1, COIN.2), &federation.hot, HOT_FEE);
+    for (runtime, ..) in &federation.members {
+        let spend = Spend::decode(&psbt, &federation.vault).unwrap();
+        let expired = Candidate::new(spend, wall() - 1, false, 0);
+        runtime.state().candidates.insert(id.clone(), expired);
+    }
+    *step.lock().unwrap() = "Lockdown";
+    until(DURESS + 2, "Lockdown", || {
+        federation.health(0).locked_down.then_some(())
+    });
+    *step.lock().unwrap() = "the Escape";
+    script.until_sent_after(0);
+
+    *step.lock().unwrap() = "the panic";
+    let broken = Arc::clone(&federation.members[0].0);
+    let panicked = thread::spawn(move || {
+        let _state = broken.state();
+        panic!("planted");
+    });
+    assert!(panicked.join().is_err());
+    until(3, "a poisoned guardian", || {
+        federation.members[0].0.poisoned().then_some(())
+    });
+
+    // What waited comes out once somebody reads again, with the number of the lines that did not.
+    *step.lock().unwrap() = "the waiting lines";
+    for _ in 0..=log::WAITING {
+        log::ERR.say("one more".into());
+    }
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains("lines were dropped") {
+        let mut part = [0; 4096];
+        let size = reader.read(&mut part).unwrap();
+        seen.extend(&part[..size]);
+    }
+    let seen = String::from_utf8(seen).unwrap();
+    assert!(seen.contains(&format!("the release of {id} was refused")));
+    assert!(seen.contains("planted"));
+    std::process::exit(0);
 }
 
 /// `SPN-39` and `DUR-31`: an Escape is never done inside its window. Each pass reads the network

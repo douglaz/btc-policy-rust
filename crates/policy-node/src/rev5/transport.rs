@@ -26,10 +26,9 @@ impl Trouble {
     pub fn wait(&mut self, action: &str, error: &io::Error) {
         if self.reported.is_none_or(|at| at.elapsed() >= Self::QUIET) {
             self.reported = Some(Instant::now());
-            let _ = writeln!(
-                io::stderr(),
+            super::log::ERR.say(format!(
                 "WARNING: {action} failed and is tried again: {error}"
-            );
+            ));
         }
         // A connection that its peer gave up is no shortage, and must not slow down the others.
         if error.kind() != io::ErrorKind::ConnectionAborted {

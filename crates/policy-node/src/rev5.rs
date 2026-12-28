@@ -1,4 +1,5 @@
 pub(crate) mod http;
+mod log;
 mod runtime;
 pub(crate) mod transport;
 

@@ -15,7 +15,7 @@ fn voice() -> impl FnMut(String) {
     let mut last = String::new();
     move |text| {
         if text != last {
-            let _ = writeln!(std::io::stderr(), "{text}");
+            log::ERR.say(text.clone());
             last = text;
         }
     }
