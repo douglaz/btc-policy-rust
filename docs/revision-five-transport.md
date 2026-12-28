@@ -204,8 +204,8 @@ refresh accepted later over the same ordered coins with a higher fee replaces a
 refresh that is still in the mempool.
 
 The guardian signs each accepted spend on its own. When it refuses to release one, it
-prints the commitment and the reason once on standard error: the window has closed, a
-transaction in the mempool cannot be replaced, Bitcoin Core does not accept it, or an
+prints the commitment and the reason once on standard error: the window has closed,
+another transaction has spent one of its coins, a transaction in the mempool cannot be replaced, Bitcoin Core does not accept it, or an
 Escape covers too little or pays too little.
 
 Bitcoin Core can do so by itself. The vault wallet records every transaction that spends

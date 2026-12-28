@@ -164,9 +164,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if !insecure_demo {
-        return Err("without --v2 this program is an insecure demonstration that protects no vault: \
+        return Err(
+            "without --v2 this program is an insecure demonstration that protects no vault: \
                     use --v2, or accept that with --insecure-demo"
-            .into());
+                .into(),
+        );
     }
     eprintln!("{DEMO_WARNING}");
 

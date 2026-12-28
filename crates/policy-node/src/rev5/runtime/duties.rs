@@ -176,8 +176,11 @@ impl Runtime {
                     "outpoint": spend.outpoint, "script": script}));
             }
         }
-        let coins = spends.iter().map(|spend| spend.outpoint.clone()).collect();
-        self.defeat(&mut state, &coins)?;
+        let spent = spends
+            .iter()
+            .map(|spend| (spend.outpoint.clone(), spend.txid.clone()))
+            .collect();
+        self.defeat(&mut state, &spent)?;
         let escapes: Vec<_> = state
             .candidates
             .iter()

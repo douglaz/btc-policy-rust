@@ -365,7 +365,11 @@ fn settle_step(
     reply: &[u8],
 ) -> Result<StepReply, FfiError> {
     let reply = decode_step_reply(reply);
-    let unused = if commit && reply.is_ok() { states.insert(id, next) } else { Some(next) };
+    let unused = if commit && reply.is_ok() {
+        states.insert(id, next)
+    } else {
+        Some(next)
+    };
     if let Some(unused) = unused {
         unsafe { policy_session_free(unused) };
     }

@@ -428,8 +428,8 @@ RUST_CONTROLS = [
         "settlement-leaves-a-rival-spend-due",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
-        "        self.defeat(state, &coins)?;\n",
-        "        let _ = coins;\n",
+        "        self.defeat(state, &spent)?;\n",
+        "        let _: BTreeMap<String, String> = spent;\n",
         "rev5::runtime::drills::a_hot_spend_that_the_network_loses_is_not_sent_again",
     ),
     (

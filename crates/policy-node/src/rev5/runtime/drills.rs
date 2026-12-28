@@ -1039,6 +1039,10 @@ fn a_hot_spend_that_the_network_loses_is_not_sent_again() {
     assert!(reply["accepted"].is_object(), "{reply}");
     script.until_sent_after(0);
     federation.until_settled();
+    let (_, rival) = federation.psbt(COIN, &federation.hot, HOT_FEE + 1);
+    federation.until_row("a report of the defeat", &rival, |row| {
+        row.settled && !row.refusals.is_empty()
+    });
     let sent = script.evict();
     thread::sleep(Duration::from_secs(HOLD) + 3 * RETRY);
     assert_eq!(script.count("sendrawtransaction"), sent);
@@ -1049,7 +1053,9 @@ fn a_hot_spend_that_the_network_loses_is_not_sent_again() {
 fn an_escape_is_kept_until_the_last_window_it_can_have() {
     LONGER.set(7200);
     let script = Script::default();
-    let rpc = backend(Arc::new(move |method, params| script.answer(method, params)));
+    let rpc = backend(Arc::new(move |method, params| {
+        script.answer(method, params)
+    }));
     let federation = Federation::prepared(rpc, 1, SLACK);
     let runtime = &federation.members[0].0;
     for (id, age) in [("kept", 7000), ("dropped", 7400)] {

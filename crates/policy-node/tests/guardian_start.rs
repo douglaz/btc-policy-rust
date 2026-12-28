@@ -350,12 +350,19 @@ fn the_demonstration_guardian_starts_only_when_asked() {
     let run = |args: &[&str]| {
         let output = Command::new(BIN).args(args).output().unwrap();
         let text = |bytes| String::from_utf8(bytes).unwrap();
-        (output.status.success(), text(output.stdout), text(output.stderr))
+        (
+            output.status.success(),
+            text(output.stdout),
+            text(output.stderr),
+        )
     };
     for args in [&["--enroll"][..], &[], &["--config", "none.toml"]] {
         let (started, out, err) = run(args);
         assert!(!started && out.is_empty(), "{args:?}: {out}");
-        assert!(err.contains("--insecure-demo") && !err.contains("WARNING"), "{err}");
+        assert!(
+            err.contains("--insecure-demo") && !err.contains("WARNING"),
+            "{err}"
+        );
     }
     let (started, out, err) = run(&["--insecure-demo", "--enroll"]);
     assert!(started && serde_json::from_str::<Value>(&out).is_ok());

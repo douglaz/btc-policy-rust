@@ -495,7 +495,7 @@ def State.release (s : State) (input : Command) : State × Reply := Id.run do
     | return reject "unknown"
   let escape := c.escape == input.id
   if !s.eligible c escape input.elapsed || !input.present then
-    -- Only `closed` is told to the operator. It must not depend on the arm.
+    -- The operator is told of `closed`, which must not depend on the arm, and not of `waiting`.
     return reject (if !escape && c.close s.config < s.wall then "closed" else "waiting")
   if escape && input.escapeAmount * 100 < input.vaultAmount * s.config.coverage then
     return reject "coverage"

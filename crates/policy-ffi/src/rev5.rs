@@ -610,7 +610,13 @@ mod tests {
         let run = |pin| {
             let engine = engine();
             let old = at(1000, spend("old"));
-            let first = at(1030, Command { pin, ..of_coin("a") });
+            let first = at(
+                1030,
+                Command {
+                    pin,
+                    ..of_coin("a")
+                },
+            );
             let again = Command {
                 nonce: "again".into(),
                 ..first.clone()

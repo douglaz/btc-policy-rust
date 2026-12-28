@@ -421,6 +421,7 @@ impl Candidate {
     fn refuse(&mut self, id: &str, code: &str) {
         let reason = match code {
             "closed" => "its release window has closed",
+            "defeated" => "another transaction has spent one of its coins",
             "replacement" => {
                 "a transaction in the mempool spends its coins, and only a Refresh of the same \
                  coins with a higher fee can replace it"
@@ -1633,26 +1634,31 @@ impl Runtime {
         if known.settled && !confirmed {
             return Ok(());
         }
-        let coins: BTreeSet<_> = outpoints(&known.spend).into_iter().collect();
-        self.defeat(state, &coins)?;
+        let txid = known.spend.tx.txid_display_hex();
+        let coins = outpoints(&known.spend).into_iter();
+        let spent = coins.map(|coin| (coin, txid.clone())).collect();
+        self.defeat(state, &spent)?;
         self.mark_settled(state, id, kind)
     }
 
-    /// End each open Hot spend and Refresh that spends one of these coins.
-    fn defeat(&self, state: &mut State, coins: &BTreeSet<String>) -> Result<()> {
-        let defeated: Vec<_> = state
+    /// End each open Hot spend and Refresh of a spent coin. `spent` pairs each coin with the
+    /// transaction that took it.
+    fn defeat(&self, state: &mut State, spent: &BTreeMap<String, String>) -> Result<()> {
+        let ended: Vec<_> = state
             .candidates
             .iter()
             .filter(|(_, candidate)| !candidate.is_escape && !candidate.settled)
-            .filter(|(_, candidate)| {
-                outpoints(&candidate.spend)
-                    .iter()
-                    .any(|coin| coins.contains(coin))
+            .filter_map(|(id, candidate)| {
+                let coins = outpoints(&candidate.spend);
+                let by = coins.iter().find_map(|coin| spent.get(coin))?;
+                Some((id.clone(), *by != candidate.spend.tx.txid_display_hex()))
             })
-            .map(|(id, _)| id.clone())
             .collect();
-        for id in defeated {
+        for (id, rival) in ended {
             self.mark_settled(state, &id, "settle")?;
+            if let Some(candidate) = state.candidates.get_mut(&id).filter(|_| rival) {
+                candidate.refuse(&id, "defeated");
+            }
         }
         Ok(())
     }
@@ -1682,9 +1688,12 @@ impl Runtime {
                 keys.retain(|key| now <= key.expires);
                 !keys.is_empty()
             });
-            state
-                .candidates
-                .retain(|_, candidate| now <= candidate.expires.saturating_add(kept));
+            state.candidates.retain(|id, candidate| {
+                if !candidate.is_escape && !candidate.settled && candidate.expires < now {
+                    candidate.refuse(id, "closed");
+                }
+                now <= candidate.expires.saturating_add(kept)
+            });
             // Ask the core before spending any backend time on an Escape. Amounts and the
             // current view are checked again at assembly and at the final fence.
             let due = |id: &str| {
