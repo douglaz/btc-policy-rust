@@ -697,6 +697,12 @@ mod tests {
     const HOT: [u8; 22] = [0x11; 22];
     const ESCAPE: [u8; 22] = [0x22; 22];
 
+    fn vault(user: &Key) -> VaultScript {
+        let keys = || (0..3).map(|_| Key::generate().unwrap().public_key()).collect();
+        VaultScript::compile_time_recovery(user.public_key(), 2, keys(), 0x0040_0004, keys())
+            .unwrap()
+    }
+
     fn sign(spend: &mut Spend, vault: &VaultScript, user: &Key) {
         spend.user_signatures = (0..spend.tx.inputs.len())
             .map(|index| {
@@ -719,8 +725,7 @@ mod tests {
     #[test]
     fn decoding_refuses_final_fields_and_a_foreign_witness_script() {
         let user = Key::generate().unwrap();
-        let guardians = (0..3).map(|_| Key::generate().unwrap().public_key());
-        let vault = VaultScript::compile(user.public_key(), 2, guardians.collect(), 4).unwrap();
+        let vault = vault(&user);
         let input = |byte| TxInput {
             prev_txid_le: [byte; 32],
             prev_vout: 0,
@@ -772,8 +777,7 @@ mod tests {
     #[test]
     fn a_refusal_keeps_its_cause_and_its_items() {
         let user = Key::generate().unwrap();
-        let guardians = (0..3).map(|_| Key::generate().unwrap().public_key());
-        let vault = VaultScript::compile(user.public_key(), 2, guardians.collect(), 4).unwrap();
+        let vault = vault(&user);
         let (hot, escape) = (
             BTreeSet::from([HOT.to_vec()]),
             BTreeSet::from([ESCAPE.to_vec()]),

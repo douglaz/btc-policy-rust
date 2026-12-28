@@ -5,7 +5,7 @@ use super::{frame, tls, REVISION};
 use crate::object_only;
 use policy_btc::rev5::{destination, hex_bytes, pubkey, Destination, Vault};
 use policy_crypto::rev5::{tagged_hash, verify};
-use policy_crypto::secp256k1::sha256;
+use policy_crypto::sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

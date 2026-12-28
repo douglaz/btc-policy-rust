@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Pure-std Bitcoin Core JSON-RPC client, supervised full UTXO-set scan with the readers built on
-//! it, chain-tip reorg tracker, and verified Lean `BtcCodec` dust/BIP-143 bridge.
+//! it, vault scripts and transactions.
 
 pub mod chain;
 pub mod inventory;
@@ -15,10 +15,8 @@ pub mod escape;
 pub mod vault_script;
 pub mod wallet;
 
-use policy_ffi::{bip143_digest, dust_threshold, Action, TxOut};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -127,12 +125,6 @@ impl BlockchainInfo {
                 None => network != "signet",
             }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TipSnapshot {
-    pub height: u64,
-    pub block_hash: String,
 }
 
 /// A socket whose every operation is limited to what is left until one deadline, if it has one.
@@ -534,108 +526,12 @@ impl BitcoinRpcClient {
         serde_json::from_value(v).map_err(|e| BtcError::Protocol(e.to_string()))
     }
 
-    pub fn get_block_hash(&self, height: u64) -> Result<String, BtcError> {
-        let v = self.call("getblockhash", json!([height]))?;
-        v.as_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| BtcError::Protocol("getblockhash non-string".into()))
-    }
-
-    pub fn get_raw_transaction_hex(&self, txid_hex: &str) -> Result<String, BtcError> {
-        let v = self.call("getrawtransaction", json!([txid_hex, false]))?;
-        v.as_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| BtcError::Protocol("getrawtransaction non-string".into()))
-    }
-
-    pub fn test_mempool_accept(&self, raw_tx_hex: &str) -> Result<bool, BtcError> {
-        let v = self.call("testmempoolaccept", json!([[raw_tx_hex]]))?;
-        let allowed = v
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|o| o.get("allowed"))
-            .and_then(|b| b.as_bool())
-            .ok_or_else(|| BtcError::Protocol("malformed testmempoolaccept response".into()))?;
-        Ok(allowed)
-    }
-
     pub fn send_raw_transaction(&self, raw_tx_hex: &str) -> Result<String, BtcError> {
         let v = self.call("sendrawtransaction", json!([raw_tx_hex]))?;
         v.as_str()
             .map(ToOwned::to_owned)
             .ok_or_else(|| BtcError::Protocol("sendrawtransaction non-string".into()))
     }
-}
-
-/// Tracks observed chain tips and emits `Action::ChainReorg` whenever a stored ancestor
-/// block hash changes or tip height regresses.
-#[derive(Debug, Default)]
-pub struct ReorgTracker {
-    known_hashes: HashMap<u64, String>,
-    best_height: u64,
-}
-
-impl ReorgTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn observe_tip(
-        &mut self,
-        tip: TipSnapshot,
-        evicted_txids: Vec<Vec<u8>>,
-        now: u64,
-    ) -> Option<Action> {
-        let prev_hash_at_height = self.known_hashes.get(&tip.height).cloned();
-        let is_reorg = match prev_hash_at_height {
-            Some(prev) => prev != tip.block_hash,
-            None => tip.height < self.best_height,
-        };
-        if is_reorg {
-            self.known_hashes.retain(|h, _| *h < tip.height);
-        }
-        self.known_hashes.insert(tip.height, tip.block_hash);
-        self.best_height = tip.height;
-        if is_reorg {
-            Some(Action::ChainReorg {
-                new_height: tip.height,
-                evicted_txids,
-                now,
-            })
-        } else {
-            None
-        }
-    }
-
-    pub fn best_height(&self) -> u64 {
-        self.best_height
-    }
-}
-
-/// Check every output against Bitcoin Core's script-specific dust threshold via Lean `BtcCodec`.
-pub fn check_outputs_above_dust(outputs: &[TxOut]) -> Result<bool, BtcError> {
-    for out in outputs {
-        let floor = dust_threshold(&out.script_pubkey).map_err(|e| BtcError::Ffi(e.to_string()))?;
-        if out.amount < floor {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Compute concrete BIP-143 sighash digest through verified Lean `BtcCodec`.
-pub fn verified_bip143_sighash(
-    raw_tx_hex: &str,
-    input_idx: u32,
-    script_code_hex: &str,
-    amount_sats: u64,
-    hash_type: u32,
-) -> Result<[u8; 32], BtcError> {
-    let raw_tx = hex::decode(raw_tx_hex).map_err(|e| BtcError::Protocol(e.to_string()))?;
-    let script_code =
-        hex::decode(script_code_hex).map_err(|e| BtcError::Protocol(e.to_string()))?;
-    bip143_digest(&raw_tx, input_idx, &script_code, amount_sats, hash_type)
-        .map_err(|e| BtcError::Ffi(e.to_string()))
 }
 
 /// Read the raw response through EOF or one byte past the cap, including the headers. This keeps
@@ -864,49 +760,6 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
-
-    #[test]
-    fn reorg_tracker_detects_hash_flip_and_height_drop() {
-        let mut tracker = ReorgTracker::new();
-        assert!(tracker
-            .observe_tip(
-                TipSnapshot {
-                    height: 100,
-                    block_hash: "aaaa".into()
-                },
-                vec![],
-                1000
-            )
-            .is_none());
-        assert!(tracker
-            .observe_tip(
-                TipSnapshot {
-                    height: 101,
-                    block_hash: "bbbb".into()
-                },
-                vec![],
-                1010
-            )
-            .is_none());
-
-        // Same height with different block hash -> reorg!
-        let reorg = tracker.observe_tip(
-            TipSnapshot {
-                height: 101,
-                block_hash: "cccc".into(),
-            },
-            vec![vec![0x99; 32]],
-            1020,
-        );
-        assert_eq!(
-            reorg,
-            Some(Action::ChainReorg {
-                new_height: 101,
-                evicted_txids: vec![vec![0x99; 32]],
-                now: 1020,
-            })
-        );
-    }
 
     #[test]
     fn a_signet_backend_must_name_the_public_challenge() {

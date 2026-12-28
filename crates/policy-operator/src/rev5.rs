@@ -1,7 +1,7 @@
 use crate::independence;
 use policy_btc::rev5::{canonical_destination, vault_descriptor};
 use policy_crypto::rev5::{random, Key};
-use policy_crypto::secp256k1::sha256;
+use policy_crypto::sha256;
 use policy_fed::object_only;
 use policy_fed::rev5::{
     artifact_json, check_template, endpoint, object, quote, read_artifact, read_ceremony,

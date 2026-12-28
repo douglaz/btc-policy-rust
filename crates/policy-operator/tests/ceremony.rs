@@ -2,7 +2,7 @@
 
 use policy_btc::descriptor::base58check_encode;
 use policy_crypto::rev5::{public_child, random, Key};
-use policy_crypto::secp256k1::sha256;
+use policy_crypto::sha256;
 use policy_fed::rev5::{read_ceremony, GuardianConfig, Manifest};
 use policy_operator::rev5::{assemble, check_backup, seal};
 use serde_json::{json, Value};
