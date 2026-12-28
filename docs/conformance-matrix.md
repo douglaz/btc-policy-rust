@@ -70,8 +70,8 @@ rows below refer to specification commit `74e9401eb9e15f7e09813ee3c0c1e9b455536a
 
 ## Signing, the Hot window and the Escape window
 
-These rows are for the revision-five guardian and refer to specification commit
-`800692b`. `rev5::tests` are the engine tests in `policy-ffi`.
+These rows are for the revision-five guardian. `rev5::tests` are the engine tests in
+`policy-ffi`.
 
 | Requirement | Implementation | Theorem and test | Limits |
 | --- | --- | --- | --- |

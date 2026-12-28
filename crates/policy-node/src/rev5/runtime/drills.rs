@@ -1114,6 +1114,10 @@ fn an_escape_that_the_network_loses_is_sent_again_inside_its_window() {
     let sent = script.evict();
     thread::sleep(3 * RETRY);
     assert_eq!(script.count("sendrawtransaction"), sent, "it is confirmed");
+    let epoch = || federation.members[0].0.state().authority_epoch;
+    let settled = epoch();
+    thread::sleep(2 * RETRY);
+    assert_eq!(epoch(), settled, "a confirmation is recorded once");
     script.fork.store(1, Ordering::SeqCst);
     script.mined.store(false, Ordering::SeqCst);
     script.until_sent_after(sent);
@@ -1141,6 +1145,19 @@ fn a_hot_spend_that_the_network_loses_is_not_sent_again() {
     assert!(reply["accepted"].is_object(), "{reply}");
     script.until_sent_after(0);
     federation.until_settled();
+    {
+        // The watchtower can settle the spend before its sender records the send.
+        let (runtime, ..) = &federation.members[0];
+        let mut state = runtime.state();
+        let sent = script.next.lock().unwrap().clone();
+        let mut rows = state.candidates.iter();
+        let id = rows.find(|(_, row)| row.spend.tx.txid_display_hex() == sent);
+        let (id, epoch) = (id.unwrap().0.clone(), state.authority_epoch);
+        runtime.settle(&mut state, &id, "settle", false).unwrap();
+        assert_eq!(state.authority_epoch, epoch);
+        runtime.settle(&mut state, &id, "sent", false).unwrap();
+        assert_eq!(state.authority_epoch, epoch + 1, "the send is recorded");
+    }
     let (_, rival) = federation.psbt(COIN, &federation.hot, HOT_FEE + 1);
     federation.until_row("a report of the defeat", &rival, |row| {
         row.settled && !row.refusals.is_empty()
@@ -1400,6 +1417,9 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
         0,
         "a release queried unrelated residents"
     );
+    // Only a coverage that falls short is told. The backend has refused nothing.
+    let told = !runtime.state().candidates["escape"].refusals.is_empty();
+    assert_eq!(told, drift == Drift::Retained(true), "{drift:?}");
     let released = runtime.state().candidates["escape"].released;
     let sent = script.count("sendrawtransaction") == 1;
     (

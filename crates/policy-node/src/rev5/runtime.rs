@@ -387,6 +387,8 @@ struct Candidate {
     /// The policy core knows that the network showed this transaction. That ends a Hot spend or a
     /// Refresh. An Escape stays due while its window is open (`DUR-31`).
     settled: bool,
+    /// This guardian has recorded the confirmation, too.
+    confirmed: bool,
     /// No further export before this time, once the escape operator has the parent.
     export_after: u64,
     /// The refusals the operator has been told of.
@@ -411,6 +413,7 @@ impl Candidate {
             partials,
             released: false,
             settled: false,
+            confirmed: false,
             export_after: 0,
             refusals: BTreeSet::new(),
         }
@@ -1629,14 +1632,24 @@ impl Runtime {
         let Some(known) = state.candidates.get(id) else {
             return Ok(());
         };
-        if known.settled && !confirmed {
+        let recorded = if confirmed {
+            known.confirmed
+        } else {
+            // The watchtower can settle a spend before its sender records the send.
+            known.settled && kind != "sent"
+        };
+        if recorded {
             return Ok(());
         }
         let txid = known.spend.tx.txid_display_hex();
         let coins = outpoints(&known.spend).into_iter();
         let spent = coins.map(|coin| (coin, txid.clone())).collect();
         self.defeat(state, &spent)?;
-        self.mark_settled(state, id, kind)
+        self.mark_settled(state, id, kind)?;
+        if let Some(candidate) = state.candidates.get_mut(id) {
+            candidate.confirmed |= confirmed;
+        }
+        Ok(())
     }
 
     /// End each open Hot spend and Refresh of a spent coin. `spent` pairs each coin with the
@@ -1863,29 +1876,30 @@ impl Runtime {
                     || u128::from(command.fee)
                         < u128::from(vsize) * u128::from(self.manifest.escape_feerate_floor)
                 {
-                    return Ok(Acceptance::Refused);
+                    return Ok(None);
                 }
             }
-            Ok(verdict)
+            Ok(Some(verdict))
         })?;
         match accepted {
-            Acceptance::Accepted if !below => {
+            Some(Acceptance::Accepted) if !below => {
                 let fenced = self.fence(&command, &view, &fresh, false)?;
                 if fenced.map(drop).is_some() && self.rpc.send_raw_transaction(&raw).is_ok() {
                     self.settle(&mut self.state(), id, "sent", false)?;
                 }
             }
-            Acceptance::BelowFee if below => {
+            Some(Acceptance::BelowFee) if below => {
                 command.kind = "export".into();
                 self.export(id, &tx, raw, vsize, &command, (&view, &fresh))?;
             }
             // Another guardian can have sent it since the view. Only a view that still holds
             // makes this the backend's own refusal.
-            _ if view.matches(&fresh) => {
+            Some(Acceptance::Refused | Acceptance::BelowFee) if view.matches(&fresh) => {
                 if let Some(candidate) = self.state().candidates.get_mut(id) {
                     candidate.refuse(id, "backend");
                 }
             }
+            // The fee class of the Escape has moved. The next pass classes it again.
             _ => {}
         }
         Ok(())
