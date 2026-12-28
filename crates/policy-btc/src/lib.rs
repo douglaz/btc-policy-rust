@@ -1061,8 +1061,6 @@ mod tests {
         );
     }
 
-    /// A valid block's verbose reply can pass any bound, because it repeats the script of every
-    /// spent output three times.
     #[test]
     fn the_operators_client_reads_a_private_cookie_for_each_call_and_quotes_no_refusal() {
         use std::os::unix::fs::PermissionsExt;
@@ -1133,6 +1131,8 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// A valid block's verbose reply can pass any bound, because it repeats the script of every
+    /// spent output three times.
     #[test]
     fn a_trimmed_reply_is_bounded_by_what_it_keeps() {
         let long = "ab".repeat(50_000);
