@@ -84,6 +84,8 @@ pub struct VaultWallet {
     pub(crate) script: String,
     shared: Mutex<Shared>,
     bell: Condvar,
+    /// The causes that were told since the wallet last answered whole.
+    told: Mutex<BTreeSet<String>>,
 }
 
 struct Marker {
@@ -150,6 +152,7 @@ impl VaultWallet {
             script: hex::encode(script),
             shared: Mutex::default(),
             bell: Condvar::new(),
+            told: Mutex::default(),
         }
     }
 
@@ -207,6 +210,55 @@ impl VaultWallet {
         shared.seed = Some(seed);
         shared.replace = false;
         shared.need = Need::Nothing;
+    }
+
+    fn told(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.told.lock().expect("vault wallet warnings")
+    }
+
+    /// Warn of each cause once, until the wallet answers whole. `say` returns false when it could
+    /// not take the line.
+    pub fn warn(&self, error: &BtcError, say: impl FnOnce(String) -> bool) {
+        let mut told = self.told();
+        let cause = error.to_string();
+        if !told.contains(&cause)
+            && say(format!(
+                "WARNING: the wallet {} cannot be used now ({cause}): the vault's coins come from \
+                 scans and blocks until it can",
+                self.name
+            ))
+        {
+            told.insert(cause);
+        }
+    }
+
+    /// `WTC-3`'s startup probe: whether Bitcoin Core can hold the wallet. It makes quick calls
+    /// only, so it creates a missing wallet and leaves an unloaded one to the wallet work.
+    pub fn probe(&self, backend: &impl Backend) -> Result<()> {
+        let backend = backend.wallet(&self.name);
+        let Some(refusal) = self.create(&backend)? else {
+            return Ok(());
+        };
+        let known = backend.quick("listwalletdir", json!([]))?;
+        let mut names = known["wallets"].as_array().into_iter().flatten();
+        if names.any(|row| row["name"] == *self.name) {
+            return Ok(());
+        }
+        Err(refusal)
+    }
+
+    /// Create the wallet unless it is loaded: no private keys, blank, descriptors, and not loaded
+    /// when Bitcoin Core starts. Returns Core's refusal of a name whose wallet can exist unloaded.
+    fn create(&self, backend: &impl Backend) -> Result<Option<BtcError>> {
+        match backend.quick("getwalletinfo", json!([])) {
+            Err(BtcError::Rpc { code: -18, .. }) => {}
+            other => return other.map(|_| None),
+        }
+        let params = json!([self.name, true, true, "", false, true, false]);
+        match backend.quick("createwallet", params) {
+            Err(error @ BtcError::Rpc { code: -4, .. }) => Ok(Some(error)),
+            other => other.map(|_| None),
+        }
     }
 
     fn descriptor(&self) -> String {
@@ -465,6 +517,7 @@ impl<C: Pending> Importer<C> {
             }
             Ok(Outcome::Coins(cache)) => {
                 self.backoff = Backoff::new(self.limits);
+                wallet.told().clear();
                 if !std::mem::replace(&mut self.reads, true) {
                     say(format!("the vault wallet {} is complete", wallet.name));
                 }
@@ -490,14 +543,11 @@ impl<C: Pending> Importer<C> {
             Err(error) => {
                 self.reads = false;
                 wallet.shared().proved = None;
-                let delay = self.backoff.next();
-                say(format!(
-                    "WARNING: the wallet {} cannot be used now ({error}): the vault's coins come \
-                     from scans and blocks, next try in {} s",
-                    wallet.name,
-                    delay.as_secs()
-                ));
-                backend.sleep(delay);
+                wallet.warn(&error, |line| {
+                    say(line);
+                    true
+                });
+                backend.sleep(self.backoff.next());
             }
         }
         true
@@ -556,27 +606,19 @@ impl<C: Pending> Importer<C> {
         Ok(Outcome::Ready(proved))
     }
 
-    /// Load the guardian's wallet, or create it: no private keys, blank, descriptors, and not
-    /// loaded when Bitcoin Core starts.
+    /// Load the guardian's wallet, or create it.
     fn open(
         &mut self,
         backend: &impl Backend<Call = C>,
         say: &mut dyn FnMut(String),
     ) -> Result<()> {
-        let name = &self.wallet.name;
-        match backend.quick("getwalletinfo", json!([])) {
-            Err(BtcError::Rpc { code: -18, .. }) => {}
-            other => return other.map(drop),
-        }
-        let params = json!([name, true, true, "", false, true, false]);
-        let created = match backend.quick("createwallet", params) {
-            Err(error @ BtcError::Rpc { code: -4, .. }) => error,
-            other => return other.map(drop),
+        let Some(created) = self.wallet.create(backend)? else {
+            return Ok(());
         };
         let load = Work {
             name: "the load of the vault wallet",
             method: "loadwallet",
-            params: json!([name, false]),
+            params: json!([self.wallet.name, false]),
         };
         match self.long.run(backend, load, say) {
             Ok(_) | Err(BtcError::Rpc { code: -35, .. }) => Ok(()),

@@ -113,7 +113,7 @@ A revision-five guardian keeps one wallet in its own Bitcoin Core, named
   wallet again before you delete it. No Escape can be sent while Bitcoin Core is stopped,
   so keep the stop short.
 - If your Bitcoin Core has no wallet support (`-disablewallet`), the guardian works
-  without the wallet. It prints a warning until its retries settle at one a minute.
+  without the wallet. It prints a warning when it starts.
 - After you retire a vault, its wallet serves nothing and can be deleted.
 
 While the wallet cannot be used, the guardian goes on from full scans and new blocks, and `/healthz` reports

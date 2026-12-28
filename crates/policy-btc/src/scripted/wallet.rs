@@ -380,9 +380,12 @@ fn a_wallet_that_does_not_answer_holds_up_no_walk_and_is_asked_ever_less_often()
     guardian.pass();
     let (asked, end) = (world.count("listunspent"), world.now.get() + secs(600));
     let mut worker = importer(&guardian);
+    let mut said = vec![];
     while world.now.get() < end {
-        worker.pass(&world, &mut |_| ());
+        worker.pass(&world, &mut |line| said.push(line));
     }
+    said.retain(|line| line.starts_with("WARNING"));
+    assert_eq!(said.len(), 1, "one cause, one warning");
     let asked = world.count("listunspent") - asked;
     assert!((10..20).contains(&asked), "{asked} listings in ten minutes");
 }

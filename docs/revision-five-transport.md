@@ -118,7 +118,7 @@ vault's script. It watches that script and holds no key.
   matters. It can take hours, prints its progress, and holds nothing up. After a
   failure or a restart of Bitcoin Core it goes on from the last proved range.
 - Until the wallet is complete, or whenever it cannot be read, the coins come from the
-  full scan and the walk of new blocks. The guardian prints the reason and tries
+  full scan and the walk of new blocks. The guardian prints each reason once and tries
   the wallet again, at most a minute after each failure.
 - At a new block the guardian asks the wallet and walks the block at the same time. It
   takes the wallet's answer if that is there first. Otherwise the walk serves, and

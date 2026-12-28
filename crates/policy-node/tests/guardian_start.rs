@@ -5,7 +5,7 @@ use policy_crypto::rev5::{random, Key};
 use policy_operator::rev5::{assemble, seal};
 use rustix::process::{getrlimit, prlimit, Pid, Resource, Rlimit};
 use serde_json::{json, Value};
-use std::fs::{self, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -50,7 +50,7 @@ impl Guardian {
             .args(["--allow-weak-kdf", "--allow-durable-config"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(File::create(folder.join("stderr")).unwrap())
             .spawn()
             .unwrap();
         let mut input = process.stdin.take().unwrap();
@@ -95,7 +95,7 @@ impl Guardian {
     }
 }
 
-/// A backend whose every reply is the chain identity `info` holds at the time.
+/// A backend without wallet support, whose every other reply is the chain identity `info` holds.
 fn backend_at(port: u16, info: Arc<Mutex<Value>>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
     thread::spawn(move || {
@@ -108,8 +108,14 @@ fn backend_at(port: u16, info: Arc<Mutex<Value>>) {
                 }
                 line.clear();
             }
-            let _ = reader.read_exact(&mut vec![0; length]);
-            let body = json!({"result": *info.lock().unwrap(), "error": null}).to_string();
+            let mut ask = vec![0; length];
+            let _ = reader.read_exact(&mut ask);
+            let body = if String::from_utf8_lossy(&ask).contains("wallet") {
+                json!({"result": null, "error": {"code": -32601, "message": "Method not found"}})
+            } else {
+                json!({"result": *info.lock().unwrap(), "error": null})
+            }
+            .to_string();
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -324,6 +330,19 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
 
     let health = || {
         let mut stream = TcpStream::connect(("127.0.0.1", ports[0])).ok()?;
+    // The missing wallet support is told once, and before the bind.
+    let taken = TcpListener::bind(("127.0.0.1", ports[0])).unwrap();
+    assert_eq!(start("signet", Some(&public)).0, 121);
+    drop(taken);
+    let until = Instant::now() + Duration::from_secs(5);
+    let warnings = || {
+        let said = fs::read_to_string(guardian.folder.join("stderr")).unwrap();
+        said.matches("cannot be used now").count()
+    };
+    while warnings() != 1 {
+        assert!(Instant::now() < until, "{} wallet warnings", warnings());
+        sleep(Duration::from_millis(20));
+    }
         stream
             .set_read_timeout(Some(Duration::from_millis(300)))
             .ok()?;

@@ -49,7 +49,10 @@ const RETRY: Duration = Duration::from_millis(300);
 /// How long a peer's copy may wait for its ruling. The peer allows its whole exchange 5 seconds.
 const RECEIPT: Duration = Duration::from_secs(4);
 /// Total time allowed to start all required workers.
-pub(super) const START_PATIENCE: Duration = Duration::from_secs(60);
+const START_PATIENCE: Duration = Duration::from_secs(60);
+/// The longest `prepare`: its workers, then the chain identity and the wallet probe's three calls.
+pub(super) const PREPARE_PATIENCE: Duration =
+    START_PATIENCE.saturating_add(policy_btc::QUICK_CALL.saturating_mul(4));
 
 pub(super) struct Ready {
     listener: TcpListener,
@@ -57,6 +60,7 @@ pub(super) struct Ready {
     startup_height: u64,
     manifest: Manifest,
     checked: CheckedManifest,
+    wallet: Arc<VaultWallet>,
     network: Network,
     operator: Option<Operator>,
     local: u16,
@@ -290,15 +294,21 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
     let local = config.channel.node_id;
     let rpc = rpc_from_auth(&config.chain_backend.rpc_addr, &config.chain_backend.auth)
         .map_err(|err| fail(64, err))?;
-    let listener = transport::bind(addr).map_err(|err| fail(121, err))?;
     let workers = Workers::prepare(&manifest, local).map_err(|err| fail(143, err))?;
-    // MAN-36 requires this preflight. The workers cannot talk to the backend until claimed.
+    // MAN-36 and WTC-3 require this preflight before the bind. The workers cannot talk to the
+    // backend until claimed.
     let info = rpc
         .get_blockchain_info()
         .map_err(|_| fail(120, "backend check failed"))?;
     if !info.follows(&manifest.network) {
         return Err(fail(120, "backend check failed: wrong network"));
     }
+    let script = &checked.vault.script.script_pubkey;
+    let wallet = Arc::new(VaultWallet::new(&checked.wallet, local, script));
+    if let Err(error) = wallet.probe(&rpc) {
+        wallet.warn(&error, |line| log::ERR.say(line));
+    }
+    let listener = transport::bind(addr).map_err(|err| fail(121, err))?;
     let backoff = config
         .pin_attempt_budget
         .backoff_schedule
@@ -366,6 +376,7 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
         startup_height: info.blocks,
         manifest,
         checked,
+        wallet,
         network,
         operator,
         local,
@@ -2186,6 +2197,7 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         startup_height,
         manifest,
         checked,
+        wallet,
         network,
         operator,
         local,
@@ -2196,8 +2208,6 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         workers,
     } = ready;
     let links = manifest.nodes.iter().map(|_| Link::default()).collect();
-    let script = &checked.vault.script.script_pubkey;
-    let wallet = Arc::new(VaultWallet::new(&checked.wallet, local, script));
     let runtime = Arc::new(Runtime {
         sign_permits: Permits::new(2),
         sign_timeout,

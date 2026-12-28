@@ -103,9 +103,8 @@ fn receive(stream: &UnixStream, patience: Duration) -> io::Result<Zeroizing<Vec<
 }
 
 fn client(folder: &Path, path: &Path, start: bool, pilot: bool) -> Result<String> {
-    // Allow the full startup worker budget and the backend preflight deadline.
     let patience = if start {
-        CEREMONY + runtime::START_PATIENCE + policy_btc::QUICK_CALL
+        CEREMONY + runtime::PREPARE_PATIENCE
     } else {
         CEREMONY
     };
