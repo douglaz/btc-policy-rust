@@ -119,7 +119,7 @@ impl<B: Backend> Reader<'_, B> {
         }
     }
 
-    fn evidence(
+    pub(crate) fn evidence(
         &mut self,
         inventory: &Inventory,
         keep: &dyn Fn(&str) -> bool,

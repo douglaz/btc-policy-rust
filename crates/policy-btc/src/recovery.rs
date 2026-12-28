@@ -5,6 +5,7 @@ use crate::inventory::{created_output, split_outpoint};
 use crate::psbt::PsbtV0;
 use crate::rev5::{display_prev, Vault};
 use crate::tx::{BitcoinTx, TxInput, SIGHASH_ALL};
+use crate::BtcError;
 use policy_crypto::rev5::verify;
 use policy_ffi::TxOut;
 use std::collections::BTreeSet;
@@ -63,7 +64,7 @@ impl Vault {
         }
         let fee = rate.checked_mul(size).ok_or("the fee overflows")?;
         tx.outputs[0].amount = funds.saturating_sub(fee);
-        if tx.validate_outputs_above_dust().is_err() {
+        if !above_dust(&tx)? {
             return Err(format!(
                 "the coins hold {funds} sat: too little for a fee of {fee} sat and a payment above dust"
             ));
@@ -97,7 +98,7 @@ impl Vault {
         if self.recovery_vsize(&tx) > LARGEST {
             return Err("the transaction is too large for the network to relay".into());
         }
-        if tx.validate_outputs_above_dust().is_err() {
+        if !above_dust(&tx)? {
             return Err("the payment is below its dust threshold".into());
         }
         let (mut coins, mut seen, mut funds) = (Vec::new(), BTreeSet::new(), 0u64);
@@ -168,6 +169,14 @@ impl Vault {
             input.witness = witness;
         }
         Ok(SignedRecovery { tx, coins, fee })
+    }
+}
+
+/// `CHN-19`. A check that cannot run is not a payment that is too small.
+fn above_dust(tx: &BitcoinTx) -> Result<bool, String> {
+    match tx.validate_outputs_above_dust() {
+        Err(BtcError::Ffi(reason)) => Err(format!("the dust check cannot run: {reason}")),
+        checked => Ok(checked.is_ok()),
     }
 }
 

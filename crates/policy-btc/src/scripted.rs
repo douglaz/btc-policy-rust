@@ -1333,6 +1333,12 @@ fn evidence_that_does_not_fit_refuses_the_whole_inventory() {
         assert!(result.is_err(), "change {index}");
         assert_eq!((world.count("start"), said.contains("discarded")), (1, false));
     }
+    // A scan that states another amount than the creating transaction, which pays the vault.
+    let (world, _, paid) = funded();
+    let mut inventory = operate(&world).0.unwrap();
+    inventory.coins.get_mut(&paid).unwrap().amount += 1;
+    let (result, _) = operate_with(&world, |reader| reader.evidence(&inventory, &|_| true));
+    assert!(result.is_err());
 }
 
 fn assert_whole(world: &World, inventory: &Inventory) {

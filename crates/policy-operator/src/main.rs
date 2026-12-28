@@ -71,6 +71,8 @@ fn print_usage() {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     if raw.first().is_some_and(|name| name == "recover") {
+        // The dust check needs it, and nobody should have to know that in an emergency.
+        std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
         let at = Arc::new(Mutex::new(At::Reading));
         exit_on_interrupt(Arc::clone(&at))?;
         let status = recover::run(&raw[1..], &mut std::io::stdout(), &mut std::io::stderr(), &|now| {

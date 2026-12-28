@@ -184,6 +184,7 @@ impl Desk {
             .args(["recover", command, source, &set, "--core", &self.address])
             .args(["--core-auth", self.cookie().to_str().unwrap()])
             .args(own)
+            .env_remove("LEAN_ABORT_ON_PANIC")
             .output();
         run.unwrap()
     }
@@ -243,13 +244,15 @@ fn text(value: &Value) -> String {
 #[track_caller]
 fn passes(output: &Output, says: &str) {
     let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    assert!(output.status.code() == Some(0) && out.contains(says), "{out}{err}");
+    println!("{out}{err}");
+    assert!(output.status.code() == Some(0) && out.contains(says), "{says}");
 }
 
 #[track_caller]
 fn refuses(output: &Output, says: &str) {
     let err = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.code() == Some(1) && err.contains(says), "{says}: {err}");
+    println!("{err}");
+    assert!(output.status.code() == Some(1) && err.contains(says), "{says}");
 }
 
 #[test]

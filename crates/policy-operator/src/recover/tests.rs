@@ -118,11 +118,15 @@ impl Desk {
         calls.map(|(_, params)| params.clone()).collect()
     }
 
-    /// Plan a Recovery of all coins, and read the artifact as a holder does.
+    /// Plan a Recovery of all mature coins, and read the artifact as a holder does.
     fn planned(&self) -> PsbtV0 {
         let out = self.path("plan");
         let _ = std::fs::remove_file(&out);
-        let (status, _, errors) = self.run("plan", &["--to", TO, "--out", &out]);
+        let old = self.deposits.iter().filter(|coin| coin.height + 3 <= TIP);
+        let old: Vec<_> = old.map(Deposit::point).collect();
+        let mut own = vec!["--to", TO, "--out", &out];
+        old.iter().for_each(|point| own.extend(["--coin", point]));
+        let (status, _, errors) = self.run("plan", &own);
         assert_eq!(status, 0, "{errors}");
         decode(&out)
     }
@@ -372,10 +376,10 @@ fn finalize_sends_only_when_it_is_told_to() {
 #[test]
 fn finalize_refuses_every_altered_artifact() {
     type Change = fn(&mut BitcoinTx, &mut PsbtV0);
-    let desk = Desk::new(&[200, 297]);
+    let desk = Desk::new(&[200, 297, 298]);
     let planned = desk.planned();
     // The change, whether the holders then sign what it made, and the reason of the refusal.
-    let changes: [(Change, bool, &str); 14] = [
+    let changes: [(Change, bool, &str); 15] = [
         (|tx, _| tx.outputs[0].script_pubkey[5] ^= 1, false, "0 valid recovery signatures of 2"),
         (|tx, _| tx.outputs[0].amount -= 1, false, "0 valid recovery signatures of 2"),
         (|tx, _| tx.inputs[0].sequence = 0x0040_0003, true, "sequence is not the lock"),
@@ -383,6 +387,7 @@ fn finalize_refuses_every_altered_artifact() {
         (|tx, _| tx.version = 1, true, "version 2"),
         (|tx, _| tx.locktime = 1, true, "no lock time"),
         (|tx, _| tx.outputs.push(tx.outputs[0].clone()), true, "one payment"),
+        (|tx, _| tx.outputs[0].amount = 293, true, "below its dust threshold"),
         (|tx, _| tx.outputs[0].amount = 1 << 40, true, "above what the coins hold"),
         (|tx, psbt| {
             // A coin of the vault that this chain does not hold.
@@ -423,6 +428,20 @@ fn finalize_refuses_every_altered_artifact() {
         }
         refused(&desk, &psbt, reason);
     }
+
+    // A coin of this vault that the network would still refuse.
+    let mut young = planned.clone();
+    let (mut tx, coin) = (unsigned(&young), &desk.deposits[3]);
+    tx.inputs.truncate(1);
+    young.inputs.truncate(1);
+    tx.inputs[0] =
+        TxInput::from_display_txid_hex(&coin.parent.txid_display_hex(), 0, 0x0040_0004).unwrap();
+    tx.outputs[0].amount = 40_000;
+    young.unsigned_tx_bytes = tx.serialize_legacy();
+    young.inputs[0].non_witness_utxo = Some(coin.parent.serialize_wire());
+    young.inputs[0].witness_utxo = Some(coin.parent.outputs[0].clone());
+    desk.sign(&mut young, &[0, 1]);
+    refused(&desk, &young, "1 of the 1 coins to spend are immature");
 
     // The signatures: one holder, a broken one, another sighash type, a key of another role.
     let mut one = planned.clone();
