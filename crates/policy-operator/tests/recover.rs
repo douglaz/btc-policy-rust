@@ -294,13 +294,14 @@ fn live_bitcoind_a_vault_is_recovered_with_every_guardian_gone() {
     desk.pass(4 * 512, 11);
     let [rest, signed, sent] = ["rest", "rest-signed", "rest-sent"].map(|name| desk.path(name));
     let own = ["--to", &to, "--out", &rest];
-    passes(&desk.rust("--sealed", "plan", &own), "2 inputs");
+    passes(&desk.rust("--sealed", "plan", &own), "2 input(s)");
     desk.sign("rest", "rest-signed", &[1, 2]);
     let own = ["--psbt", &signed, "--out", &sent, "--broadcast", "yes"];
     passes(&desk.rust("--sealed", "finalize", &own), "sent:");
     desk.confirm(2);
     let output = desk.rust("--backup", "plan", &["--to", &to, "--out", early]);
     refuses(&output, "the vault holds no confirmed coin");
+    assert!(output.stdout.starts_with(b"tip: height "), "an empty vault still reports the tip");
     desk.nobody_asked_a_guardian();
 }
 
@@ -378,7 +379,7 @@ fn live_bitcoind_the_reference_operator_and_this_one_finish_each_others_recovery
     desk.deposit();
     desk.pass(4 * 512, 11);
     let [ours, sent] = ["ours", "ours-sent"].map(|name| desk.path(name));
-    passes(&desk.rust("--backup", "plan", &["--to", &to, "--out", &ours]), "2 inputs");
+    passes(&desk.rust("--backup", "plan", &["--to", &to, "--out", &ours]), "2 input(s)");
     sign(&desk, &ours, [2, 0]);
     let own = ["--psbt", &ours, "--out", &sent, "--broadcast", "yes"];
     passes(&desk.recover(&lean, "--sealed", "finalize", &own), "broadcast");

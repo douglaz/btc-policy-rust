@@ -49,6 +49,10 @@ pub struct Vault {
     pub recovery_keys: Vec<[u8; 33]>,
 }
 
+/// The user key, the threshold, the guardians' keys, the lock and the recovery keys.
+type Compiler =
+    fn([u8; 33], u8, Vec<[u8; 33]>, u32, Vec<[u8; 33]>) -> Result<VaultScript, BtcError>;
+
 impl Vault {
     pub fn parse(descriptor: &str) -> Result<Self, String> {
         Self::compile(descriptor, VaultScript::compile_time_recovery)
@@ -61,13 +65,7 @@ impl Vault {
 
     fn compile(
         descriptor: &str,
-        script: fn(
-            [u8; 33],
-            u8,
-            Vec<[u8; 33]>,
-            u32,
-            Vec<[u8; 33]>,
-        ) -> Result<VaultScript, BtcError>,
+        script: Compiler,
     ) -> Result<Self, String> {
         let fail = || "invalid vault descriptor".to_owned();
         let (body, _) = descriptor.split_once('#').ok_or_else(fail)?;

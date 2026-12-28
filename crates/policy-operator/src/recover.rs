@@ -422,7 +422,7 @@ fn payment(tx: &policy_btc::tx::BitcoinTx, fee: u64, cold: &Cold) -> String {
     let to = address_of(&output.script_pubkey, &cold.network)
         .unwrap_or_else(|| format!("script {}", hex::encode(&output.script_pubkey)));
     format!(
-        "recovery {}: {} inputs, version {}, sequence {}\n  pays {} sat to {to}\n  fee {fee} sat\n",
+        "recovery {}: {} input(s), version {}, sequence {}\n  pays {} sat to {to}\n  fee {fee} sat\n",
         tx.txid_display_hex(),
         tx.inputs.len(),
         tx.version,
@@ -481,6 +481,7 @@ impl Shared {
         } else {
             chosen.clone()
         };
+        say(out, &chain.report(&spent))?;
         if spent.is_empty() {
             return Err("the vault holds no confirmed coin".into());
         }
@@ -492,7 +493,6 @@ impl Shared {
                 "--coin {point} is not an unspent confirmed coin of this vault"
             )));
         }
-        say(out, &chain.report(&spent))?;
         chain.refuse_immature(&spent)?;
         let mut coins: Vec<_> = spent
             .iter()
