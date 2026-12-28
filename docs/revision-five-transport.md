@@ -74,11 +74,18 @@ A start exits 120 with `backend check failed` unless the guardian's own Bitcoin
 Core answers and reports the chain the manifest seals. On `signet` it must also
 report the BIP-325 challenge of the public default signet, in either letter case.
 A missing challenge or a custom signet is refused. The guardian then waits for a
-corrected start. `--start` allows this check up to one minute, plus up to one
-minute to reserve all required workers. Those workers wait for the generation
-claim. A worker shortage or a refused claim leaves the ceremony open for another
-start. Once the generation is claimed, the guardian finishes setup before
-reporting that it has reached the serving point.
+corrected start.
+
+The start then probes the vault wallet described below, before it binds its port. The
+probe **creates that wallet if it is missing**, still empty, so a start that is refused
+later can leave one behind. A wallet that cannot be used costs a warning, not the start.
+
+`--start` allows up to one minute to reserve all required workers, plus up to four
+minutes for these checks: one call for the chain and up to three for the wallet, with
+one minute each. The workers wait for the generation claim. A worker shortage or a
+refused claim leaves the ceremony open for another start. Once the generation is
+claimed, the guardian finishes setup before reporting that it has reached the serving
+point.
 
 Start Bitcoin Core with `txindex=1` and let it finish syncing first: a start does
 not check either.
@@ -108,7 +115,7 @@ below changes.
   should you: an aborted scan starts from zero.
 - Every other backend call has 60 seconds in total. A failed one is retried.
 
-After its first full scan the guardian builds a **vault wallet** in the same Bitcoin
+After its first full scan the guardian fills a **vault wallet** in the same Bitcoin
 Core and then reads the vault's coins from it, so a later block or a short
 reorganization needs no full scan. The wallet is named
 `btc-policy-vault-<32 hexadecimal characters>`, after the vault, the guardian and the

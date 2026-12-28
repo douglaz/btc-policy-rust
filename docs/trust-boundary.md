@@ -12,8 +12,10 @@ lists them.
 - **Revision-five guardian.** The `revision5_*` theorems cover what one guardian's
   state does with the inputs that Rust passes in:
   - *Hot window.* Over any run of steps the booked charges stay within the window
-    limit. An accepted Hot spend books its whole charge. A charge leaves only at such an
-    acceptance, and only when its monotonic window and its wall expiry are both past.
+    limit. An accepted Hot spend books its whole charge. Such an acceptance drops the
+    charges whose monotonic window and wall expiry are both past. Any step can refund a
+    charge before that, but only one that this guardian never exposed, whose expiry the
+    clock has passed and whose spend has left the registry.
     The amount of the charge and both clock readings come from Rust.
   - *Signing.* A release answer proves a due row of that commitment. When Rust reports
     a resident transaction, it also proves that a Refresh replaces a Refresh of the same
@@ -31,8 +33,8 @@ lists them.
     How the cutoff is computed is tested, not proved.
   - *Admission.* Which outcomes are relayed, stored and repeated.
 
-  No theorem covers reorganizations, refunds of unused charges, the threshold of the
-  federation, or two revision-five guardians together.
+  No theorem covers reorganizations, that an unused charge is refunded in the end, the
+  threshold of the federation, or two revision-five guardians together.
 
 The native runtime supplies the evidence those transitions consume. Trust in
 end-to-end operation includes the following components.
