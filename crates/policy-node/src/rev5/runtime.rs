@@ -391,8 +391,8 @@ struct Candidate {
     confirmed: bool,
     /// No further export before this time, once the escape operator has the parent.
     export_after: u64,
-    /// The refusals the operator has been told of.
-    refusals: BTreeSet<&'static str>,
+    /// Why a release was refused, and whether the operator has been told.
+    refusals: BTreeMap<&'static str, bool>,
 }
 
 struct AcceptanceKey {
@@ -415,7 +415,7 @@ impl Candidate {
             settled: false,
             confirmed: false,
             export_after: 0,
-            refusals: BTreeSet::new(),
+            refusals: BTreeMap::new(),
         }
     }
 
@@ -434,8 +434,14 @@ impl Candidate {
             "backend" => "the Bitcoin backend does not accept the transaction",
             _ => return,
         };
-        if self.refusals.insert(reason) {
-            log::ERR.say(format!("the release of {id} was refused: {reason}"));
+        self.refusals.entry(reason).or_insert(false);
+        self.tell(id);
+    }
+
+    /// Print each refusal that has not reached the log yet. A full log drops a line.
+    fn tell(&mut self, id: &str) {
+        for (reason, told) in self.refusals.iter_mut().filter(|(_, told)| !**told) {
+            *told = log::ERR.say(format!("the release of {id} was refused: {reason}"));
         }
     }
 }
@@ -1703,6 +1709,7 @@ impl Runtime {
                 if !candidate.is_escape && !candidate.settled && candidate.expires < now {
                     candidate.refuse(id, "closed");
                 }
+                candidate.tell(id);
                 now <= candidate.expires.saturating_add(kept)
             });
             // Ask the core before spending any backend time on an Escape. Amounts and the

@@ -1010,6 +1010,7 @@ fn stall_output() -> std::io::PipeReader {
 #[test]
 fn a_stalled_log_reader_stops_neither_lockdown_nor_the_escape() {
     const ALONE: &str = "BTC_POLICY_STALLED_LOG_DRILL";
+    const DONE: i32 = 42;
     if std::env::var_os(ALONE).is_none() {
         let name =
             "rev5::runtime::drills::a_stalled_log_reader_stops_neither_lockdown_nor_the_escape";
@@ -1019,7 +1020,8 @@ fn a_stalled_log_reader_stops_neither_lockdown_nor_the_escape() {
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&run.stderr);
-        assert!(run.status.success(), "{said}");
+        // A name that matches no test ends well too, without this drill.
+        assert_eq!(run.status.code(), Some(DONE), "{said}");
         return;
     }
     let script = Arc::new(Script::default());
@@ -1045,12 +1047,15 @@ fn a_stalled_log_reader_stops_neither_lockdown_nor_the_escape() {
     *step.lock().unwrap() = "the submission";
     *script.next.lock().unwrap() = federation.psbt(COIN, &federation.escape, ESCAPE_FEE).1;
     federation.submit(COIN, DURESS_PIN);
-    let (psbt, id) = federation.psbt((COIN.0, 1, COIN.2), &federation.hot, HOT_FEE);
-    for (runtime, ..) in &federation.members {
+    let expire = |runtime: &Runtime, vout| {
+        let (psbt, id) = federation.psbt((COIN.0, vout, COIN.2), &federation.hot, HOT_FEE);
         let spend = Spend::decode(&psbt, &federation.vault).unwrap();
         let expired = Candidate::new(spend, wall() - 1, false, 0);
         runtime.state().candidates.insert(id.clone(), expired);
-    }
+        id
+    };
+    let ids = federation.members.iter();
+    let id = ids.map(|(runtime, ..)| expire(runtime, 1)).last().unwrap();
     *step.lock().unwrap() = "Lockdown";
     until(DURESS + 2, "Lockdown", || {
         federation.health(0).locked_down.then_some(())
@@ -1074,8 +1079,19 @@ fn a_stalled_log_reader_stops_neither_lockdown_nor_the_escape() {
     for _ in 0..=log::WAITING {
         log::ERR.say("one more".into());
     }
+    // A refusal that the full log drops is printed later.
+    let runtime = &federation.members[1].0;
+    let dropped = expire(runtime, 2);
+    until(3, "a refusal", || {
+        let refused = !runtime.state().candidates[&dropped].refusals.is_empty();
+        refused.then_some(())
+    });
+    let late = format!("the release of {dropped} was refused");
     let mut seen = Vec::new();
-    while !String::from_utf8_lossy(&seen).contains("lines were dropped") {
+    while !["lines were dropped", &late]
+        .iter()
+        .all(|line| String::from_utf8_lossy(&seen).contains(line))
+    {
         let mut part = [0; 4096];
         let size = reader.read(&mut part).unwrap();
         seen.extend(&part[..size]);
@@ -1083,7 +1099,7 @@ fn a_stalled_log_reader_stops_neither_lockdown_nor_the_escape() {
     let seen = String::from_utf8(seen).unwrap();
     assert!(seen.contains(&format!("the release of {id} was refused")));
     assert!(seen.contains("planted"));
-    std::process::exit(0);
+    std::process::exit(DONE);
 }
 
 /// `SPN-39` and `DUR-31`: an Escape is never done inside its window. Each pass reads the network

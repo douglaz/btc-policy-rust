@@ -412,8 +412,8 @@ RUST_CONTROLS = [
         "refusal-printed-under-the-state-lock",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
-        '            log::ERR.say(format!("the release of {id} was refused: {reason}"));',
-        '            let _ = writeln!(std::io::stderr(), "the release of {id} was refused: {reason}");',
+        '*told = log::ERR.say(format!("the release of {id} was refused: {reason}"));',
+        '*told = writeln!(std::io::stderr(), "the release of {id} was refused: {reason}").is_ok();',
         "rev5::runtime::drills::a_stalled_log_reader_stops_neither_lockdown_nor_the_escape",
     ),
     (

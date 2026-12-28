@@ -10,14 +10,24 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 const REFRESH: Duration = Duration::from_secs(1);
 const WATCH: Duration = Duration::from_secs(10);
 
-/// Print each message once until another one comes, so a lasting fault does not fill the log.
-fn voice() -> impl FnMut(String) {
-    let mut last = String::new();
-    move |text| {
-        if text != last {
-            log::ERR.say(text.clone());
-            last = text;
+/// Prints each message once until another one comes, so a lasting fault does not fill the log.
+#[derive(Default)]
+struct Voice {
+    last: String,
+    told: bool,
+}
+
+impl Voice {
+    fn say(&mut self, text: String) {
+        if text != self.last {
+            (self.last, self.told) = (text, false);
         }
+        self.repeat();
+    }
+
+    /// Print the last message if the full log dropped it. Its cause can last without a new one.
+    fn repeat(&mut self) {
+        self.told = self.told || self.last.is_empty() || log::ERR.say(self.last.clone());
     }
 }
 
@@ -51,7 +61,7 @@ impl Runtime {
     }
 
     pub(super) fn refresh(&self) {
-        let mut say = voice();
+        let mut voice = Voice::default();
         let mut refresher = Refresher::new(Arc::clone(&self.wallet), self.limits);
         let mut shown = None;
         loop {
@@ -62,8 +72,9 @@ impl Runtime {
                 drop(vault);
                 self.sync.store(sync.pack(), Ordering::Release);
             };
+            voice.repeat();
             let pass = catch_unwind(AssertUnwindSafe(|| {
-                refresher.pass(&self.rpc, &mut publish, &mut say)
+                refresher.pass(&self.rpc, &mut publish, &mut |text| voice.say(text))
             }));
             let behind = match pass {
                 Ok((spends, behind)) => {
@@ -78,7 +89,7 @@ impl Runtime {
             };
             let sync = refresher.sync();
             if shown.replace(sync.state) != Some(sync.state) {
-                say(match VaultChainSync::from(sync).warning() {
+                voice.say(match VaultChainSync::from(sync).warning() {
                     Some(warning) => format!("WARNING: {warning}"),
                     None => "the vault's coins are at the chain tip".into(),
                 });
@@ -92,10 +103,13 @@ impl Runtime {
     /// Create, import, repair and read the descriptor wallet. The work can take hours, so nothing
     /// waits for it, and it reads no PIN, request or Lockdown state.
     pub(super) fn import(&self) {
-        let mut say = voice();
+        let mut voice = Voice::default();
         let mut importer = Importer::new(Arc::clone(&self.wallet), self.limits);
         loop {
-            let pass = catch_unwind(AssertUnwindSafe(|| importer.pass(&self.rpc, &mut say)));
+            voice.repeat();
+            let pass = catch_unwind(AssertUnwindSafe(|| {
+                importer.pass(&self.rpc, &mut |text| voice.say(text))
+            }));
             if !matches!(pass, Ok(true)) {
                 self.wallet.pause(REFRESH);
             }
@@ -104,28 +118,29 @@ impl Runtime {
 
     pub(super) fn watch(&self) {
         let script = &self.checked.vault.script.script_pubkey;
-        let mut say = voice();
+        let mut voice = Voice::default();
         let mut tower = Watchtower::new(script, self.startup_height);
         while !self.state.is_poisoned() {
+            voice.repeat();
             let pass = catch_unwind(AssertUnwindSafe(|| {
-                let (authorized, unstored) = {
+                let authorized = {
                     let mut state = self.state();
-                    (Arc::clone(&state.authorized), state.unstored.take())
+                    state.unstored = state.unstored.take().filter(|error| {
+                        !log::ERR.say(format!(
+                            "WARNING: the Lockdown attribute was not stored: {error}"
+                        ))
+                    });
+                    Arc::clone(&state.authorized)
                 };
-                if let Some(error) = unstored {
-                    say(format!(
-                        "WARNING: the Lockdown attribute was not stored: {error}"
-                    ));
-                }
                 let (spends, behind) = tower
-                    .pass(&self.rpc, &mut say)
+                    .pass(&self.rpc, &mut |text| voice.say(text))
                     .map_err(|err| err.to_string())?;
                 self.record(&spends, Some(&authorized)).map(|()| behind)
             }));
             let behind = match pass {
                 Ok(Ok(behind)) => behind,
                 Ok(Err(err)) => {
-                    say(format!("the watchtower retries its unfinished pass: {err}"));
+                    voice.say(format!("the watchtower retries its unfinished pass: {err}"));
                     false
                 }
                 Err(_) => {
@@ -141,12 +156,13 @@ impl Runtime {
 
     pub(super) fn release(&self) {
         let mut mempool = MempoolRead::default();
-        let mut say = voice();
+        let mut voice = Voice::default();
         while !self.poisoned() {
+            voice.repeat();
             if let Ok(Err(error)) =
                 catch_unwind(AssertUnwindSafe(|| self.release_pass(&mut mempool)))
             {
-                say(format!("release work will be retried: {error}"));
+                voice.say(format!("release work will be retried: {error}"));
             }
             thread::sleep(RETRY);
         }

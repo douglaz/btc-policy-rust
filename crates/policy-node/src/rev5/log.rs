@@ -44,18 +44,22 @@ impl Stream {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Print this line in its turn. It waits for no reader once `start` has run.
-    pub fn say(&self, line: String) {
+    /// Print this line in its turn. It waits for no reader once `start` has run. False when the
+    /// line was dropped, so that its caller does not count it as told.
+    pub fn say(&self, line: String) -> bool {
         let mut queue = self.queue();
         if !queue.served {
             drop(queue);
-            let _ = (self.write)(&line);
-        } else if queue.lines.len() < WAITING {
+            return (self.write)(&line).is_ok();
+        }
+        let room = queue.lines.len() < WAITING;
+        if room {
             queue.lines.push_back(line);
             self.more.notify_one();
         } else {
             queue.dropped += 1;
         }
+        room
     }
 
     /// The next line, and once all have left, how many were dropped behind them.
