@@ -79,6 +79,7 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_accepted_spend_fits
   , ``PolicyProofs.revision5_hot_window
   , ``PolicyProofs.revision5_hot_window_bound
+  , ``PolicyProofs.revision5_refund_is_unexposed
   , ``PolicyProofs.revision5_escape_row_lives_to_its_close
   , ``PolicyProofs.revision5_windows_held
   , ``PolicyProofs.revision5_row_leaves_by_its_own_times

@@ -186,6 +186,8 @@ structure Charge where
   /-- Milliseconds of the monotonic clock. -/
   reservedAt : Nat
   expiry : Nat
+  /-- This guardian has authorized its partial, or the hand-off to its backend. -/
+  exposed : Bool := false
   deriving DecidableEq
 
 /-- One coordinator nonce consumed here (`SPN-11`). -/
@@ -257,15 +259,26 @@ def State.keeps (s : State) (now : Nat) (c : Candidate) : Bool :=
     now ≤ c.decidedAt + s.config.duressDelay + s.config.slack &&
     !(s.deadline + s.config.slack < now && s.armed))
 
+/-- `POL-18`: a charge that this guardian never exposed is refunded once the clock itself has passed
+its expiry and its spend has left the registry. -/
+def Charge.refundable (r : Charge) (raw : Nat) (rows : List Candidate) : Bool :=
+  !r.exposed && r.expiry < raw && !rows.any (fun c => c.admitted && c.id == r.id)
+
+/-- Mark the charge of this spend. No refund reaches it from now on. -/
+def State.expose (s : State) (id : String) : State :=
+  { s with charges := s.charges.map fun r => if r.id == id then { r with exposed := true } else r }
+
 def State.advance (s : State) (raw : Nat) : State :=
   let now := max s.highWater raw
+  -- A row that the registry drops stays as the record of its commitment and of its Duress bit
+  -- while a corrected clock can still bring that commitment back (`SPN-32`, `NCH-40`).
+  let candidates := (s.candidates.filter fun c => s.keeps now c || s.highWater < c.expiry).map fun c =>
+    if s.keeps now c then c else { c with admitted := false }
   { s with
     wall := now
     locked := s.locked || (s.armed && s.deadline ≤ max s.ratchet now)
-    -- A row that the registry drops stays as the record of its commitment and of its Duress bit
-    -- while a corrected clock can still bring that commitment back (`SPN-32`, `NCH-40`).
-    candidates := (s.candidates.filter fun c => s.keeps now c || s.highWater < c.expiry).map fun c =>
-      if s.keeps now c then c else { c with admitted := false }
+    candidates
+    charges := s.charges.filter (!·.refundable raw candidates)
     acceptances := s.acceptances.filter (fun row => now ≤ row.expiry) }
 
 /-- Two Carriers of one Spend commitment share their duress bit (`DUR-5`). -/
@@ -595,7 +608,9 @@ def step (prior : State) (input : Command) : State × Reply :=
   | "ingress" => s.ingress input
   | "admit" => s.admit input
   | "receipt" => s.receipt input
-  | "release" => s.release input
+  | "release" =>
+    let result := s.release input
+    (if result.2.code == "release" then result.1.expose input.id else result.1, result.2)
   | "export" => s.exportParent input
   | "channel" => s.channel input
   | "settle" | "sent" =>

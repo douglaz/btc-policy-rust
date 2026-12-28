@@ -387,7 +387,7 @@ theorem revision5_step_holds_windows (s : State) (input : Command) (held : Windo
   split
   case h_2 => exact admitted
   case h_3 => exact received
-  case h_4 => rw [revision5_release_leaves_no_trace]; exact advanced
+  case h_4 => dsimp only; rw [revision5_release_leaves_no_trace]; split <;> exact advanced
   case h_5 => simp only [State.exportParent]; split <;> exact advanced
   case h_6 =>
     simp only [State.channel, Id.run]
@@ -452,100 +452,128 @@ theorem revision5_accepted_spend_fits (s : State) (input : Command)
        done)
     | (simp_all; omega)
 
-/-- What every step does to the ledger. An accepted Hot spend drops only charges whose monotonic
-window and wall expiry are both past and then stays within the limit. Nothing else touches it. -/
+/-- An admission books a charge only for an accepted Hot spend, which then stays within the limit. -/
+theorem revision5_admission_charges (s : State) (input : Command) :
+    (s.admit input).1.charges = s.charges ∨ ((s.admit input).2.code = "accepted" ∧
+      (s.admit input).1.charges =
+        ⟨input.id, input.hotCharge, input.elapsed, input.expiry, false⟩ :: s.liveCharges input ∧
+      hotTotal (s.admit input).1.charges ≤ s.config.hotMaxWindow) := by
+  -- Every branch ends in one gate. Only an accepted Spend charges.
+  have ruled : ∀ (u : State) (gate : Gate) (duress : Bool) (delay : Nat),
+      u.charges = s.charges → u.config = s.config →
+      (gate = .accepted → input.refresh = false → u.ruleSpend input = .accepted) →
+      (u.remember input gate duress delay).1.charges = s.charges ∨
+        ((u.remember input gate duress delay).2.code = "accepted" ∧
+          (u.remember input gate duress delay).1.charges =
+            ⟨input.id, input.hotCharge, input.elapsed, input.expiry, false⟩ :: s.liveCharges input ∧
+          hotTotal (u.remember input gate duress delay).1.charges ≤ s.config.hotMaxWindow) := by
+    intro u gate duress delay same limits rule
+    rw [revision5_remember_charges, (revision5_remember_answers_by_gate u input gate duress delay).2]
+    cases spend : input.refresh
+    · by_cases accepted : gate = .accepted
+      · right
+        have fits := revision5_accepted_spend_fits u input (rule accepted spend)
+        have live : u.liveCharges input = s.liveCharges input := by
+          simp only [State.liveCharges, same, limits]
+        rw [live, limits] at fits
+        subst accepted
+        refine ⟨rfl, by simp [State.charged, spend, live], ?_⟩
+        simp only [State.charged, spend, live, Bool.false_or, bne_self_eq_false,
+          Bool.false_eq_true, if_false, hotTotal, List.map_cons, List.sum_cons] at fits ⊢
+        omega
+      · left
+        simp [State.charged, accepted, same]
+    · left
+      simp [State.charged, spend, same]
+  have pin := revision5_pin_keeps_ledger s input
+  unfold State.admit
+  dsimp only
+  split
+  · exact .inl rfl
+  · split
+    · rename_i gate entered
+      refine ruled s gate _ _ rfl rfl fun accepted _ => ?_
+      subst accepted
+      simp only [State.entryGate] at entered
+      repeat' split at entered
+      all_goals simp at entered
+    · split
+      · rename_i gate late
+        refine ruled s gate _ _ rfl rfl fun accepted _ => ?_
+        subst accepted
+        simp only [State.lateGate] at late
+        repeat' split at late
+        all_goals simp at late
+      · split
+        · rename_i refresh
+          exact ruled s _ _ _ rfl rfl fun _ spend => by simp [spend] at refresh
+        · split
+          · rename_i charged gate delay found
+            rw [found] at pin
+            refine ruled charged gate _ _ pin.1 pin.2
+              fun accepted _ => ?_
+            subst accepted
+            simp only [State.chargePin] at found
+            repeat' split at found
+            all_goals simp at found
+          · rename_i charged delay found
+            rw [found] at pin
+            exact ruled charged _ _ _ pin.1 pin.2
+              fun accepted _ => accepted
+
+/-- `POL-18`: the clock refunds a charge only while this guardian has not exposed it, past its own
+expiry, and once its spend has left the registry. -/
+theorem revision5_refund_is_unexposed (s : State) (now : Nat) (c : Charge) (known : c ∈ s.charges) :
+    c ∈ (s.advance now).charges ∨ (c.exposed = false ∧ c.expiry < now ∧
+      ∀ row ∈ (s.advance now).candidates, row.admitted = true → row.id ≠ c.id) := by
+  cases gone : c.refundable now (s.advance now).candidates with
+  | false => exact .inl (List.mem_filter.mpr ⟨known, by simpa using gone⟩)
+  | true =>
+    right
+    simp only [Charge.refundable, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
+      List.any_eq_false] at gone
+    refine ⟨gone.1.1, gone.1.2, fun row resident held same => gone.2 row resident ?_⟩
+    simp [held, same]
+
+/-- What every step does to the ledger once its clock has made the refunds. An accepted Hot spend
+drops only charges whose monotonic window and wall expiry are both past and then stays within the
+limit. A release marks its own charge. Nothing else touches it. -/
 theorem revision5_hot_window (s : State) (input : Command) :
-    (step s input).1.charges = s.charges ∨
+    let t := s.advance input.now
+    (step s input).1.charges = s.charges ∨ (step s input).1.charges = t.charges ∨
+      ((step s input).2.code = "release" ∧
+        (step s input).1.charges = (t.expose input.id).charges) ∨
       ((step s input).2.code = "accepted" ∧
         (step s input).1.charges =
-          ⟨input.id, input.hotCharge, input.elapsed, input.expiry⟩ :: s.liveCharges input ∧
-        (∀ c ∈ s.charges, c ∈ (step s input).1.charges ∨
+          ⟨input.id, input.hotCharge, input.elapsed, input.expiry, false⟩ :: t.liveCharges input ∧
+        (∀ c ∈ t.charges, c ∈ (step s input).1.charges ∨
           (c.reservedAt + 1000 * s.config.hotWindow < input.elapsed ∧ c.expiry < input.now)) ∧
         hotTotal (step s input).1.charges ≤ s.config.hotMaxWindow) := by
-  have admitted : ∀ t : State, t.charges = s.charges → t.config = s.config →
-      (t.admit input).1.charges = s.charges ∨ ((t.admit input).2.code = "accepted" ∧
-        (t.admit input).1.charges =
-          ⟨input.id, input.hotCharge, input.elapsed, input.expiry⟩ :: s.liveCharges input ∧
-        hotTotal (t.admit input).1.charges ≤ s.config.hotMaxWindow) := by
-    intro t charges config
-    -- Every branch ends in one gate. Only an accepted Spend charges.
-    have ruled : ∀ (u : State) (gate : Gate) (duress : Bool) (delay : Nat),
-        u.charges = s.charges → u.config = s.config →
-        (gate = .accepted → input.refresh = false → u.ruleSpend input = .accepted) →
-        (u.remember input gate duress delay).1.charges = s.charges ∨
-          ((u.remember input gate duress delay).2.code = "accepted" ∧
-            (u.remember input gate duress delay).1.charges =
-              ⟨input.id, input.hotCharge, input.elapsed, input.expiry⟩ :: s.liveCharges input ∧
-            hotTotal (u.remember input gate duress delay).1.charges ≤ s.config.hotMaxWindow) := by
-      intro u gate duress delay same limits rule
-      rw [revision5_remember_charges, (revision5_remember_answers_by_gate u input gate duress delay).2]
-      cases spend : input.refresh
-      · by_cases accepted : gate = .accepted
-        · right
-          have fits := revision5_accepted_spend_fits u input (rule accepted spend)
-          have live : u.liveCharges input = s.liveCharges input := by
-            simp only [State.liveCharges, same, limits]
-          rw [live, limits] at fits
-          subst accepted
-          refine ⟨rfl, by simp [State.charged, spend, live], ?_⟩
-          simp only [State.charged, spend, live, Bool.false_or, bne_self_eq_false,
-            Bool.false_eq_true, if_false, hotTotal, List.map_cons, List.sum_cons] at fits ⊢
-          omega
-        · left
-          simp [State.charged, accepted, same]
-      · left
-        simp [State.charged, spend, same]
-    have pin := revision5_pin_keeps_ledger t input
-    unfold State.admit
-    dsimp only
-    split
-    · exact .inl charges
-    · split
-      · rename_i gate entered
-        refine ruled t gate _ _ charges config fun accepted _ => ?_
-        subst accepted
-        simp only [State.entryGate] at entered
-        repeat' split at entered
-        all_goals simp at entered
-      · split
-        · rename_i gate late
-          refine ruled t gate _ _ charges config fun accepted _ => ?_
-          subst accepted
-          simp only [State.lateGate] at late
-          repeat' split at late
-          all_goals simp at late
-        · split
-          · rename_i refresh
-            exact ruled t _ _ _ charges config fun _ spend => by simp [spend] at refresh
-          · split
-            · rename_i charged gate delay found
-              rw [found] at pin
-              refine ruled charged gate _ _ (pin.1.trans charges) (pin.2.trans config)
-                fun accepted _ => ?_
-              subst accepted
-              simp only [State.chargePin] at found
-              repeat' split at found
-              all_goals simp at found
-            · rename_i charged delay found
-              rw [found] at pin
-              exact ruled charged _ _ _ (pin.1.trans charges) (pin.2.trans config)
-                fun accepted _ => accepted
+  intro t
   unfold step
   dsimp only
   split
   case h_2 =>
-    rcases admitted (s.advance input.now) rfl rfl with same | ⟨code, charges, bound⟩
-    · exact .inl same
-    · refine .inr ⟨code, charges, fun c known => ?_, bound⟩
+    rcases revision5_admission_charges t input with same | ⟨code, charges, bound⟩
+    · exact .inr (.inl same)
+    · refine .inr (.inr (.inr ⟨code, charges, fun c known => ?_, bound⟩))
       rw [charges]
       by_cases live : c.live s.config.hotWindow input = true
       · exact .inl (List.mem_cons_of_mem _ (List.mem_filter.mpr ⟨known, live⟩))
       · right
         simp only [Charge.live, Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_le] at live
         exact live
-  all_goals left
+  case h_4 =>
+    right
+    dsimp only
+    rw [revision5_release_leaves_no_trace]
+    split
+    · rename_i released
+      exact .inr (.inl ⟨by simpa using released, rfl⟩)
+    · exact .inl rfl
+  case h_12 => exact .inl rfl
+  all_goals right; left
   case h_3 => exact (revision5_receipt_keeps_ledger _ _).1
-  case h_4 => rw [revision5_release_leaves_no_trace]; rfl
   case h_5 => simp only [State.exportParent]; split <;> rfl
   case h_6 =>
     simp only [State.channel, Id.run]
@@ -573,13 +601,29 @@ theorem revision5_step_keeps_config (s : State) (input : Command) :
       | exact kept _ _ _ _
       | (rename_i found; rw [found] at pin; exact (kept _ _ _ _).trans pin)
   case h_3 => exact (revision5_receipt_keeps_ledger _ _).2
-  case h_4 => rw [revision5_release_leaves_no_trace]; rfl
+  case h_4 => dsimp only; rw [revision5_release_leaves_no_trace]; split <;> rfl
   case h_5 => simp only [State.exportParent]; split <;> rfl
   case h_6 =>
     simp only [State.channel, Id.run]
     repeat' split
     all_goals rfl
   all_goals rfl
+
+private theorem filtered_total (charges : List Charge) (keep : Charge → Bool) :
+    hotTotal (charges.filter keep) ≤ hotTotal charges := by
+  induction charges with
+  | nil => exact Nat.le_refl _
+  | cons c rest ih =>
+    cases kept : keep c <;> simp [hotTotal, kept] at ih ⊢ <;> omega
+
+private theorem exposed_total (charges : List Charge) (id : String) :
+    hotTotal (charges.map fun r => if r.id == id then { r with exposed := true } else r) =
+      hotTotal charges := by
+  simp only [hotTotal, List.map_map]
+  congr 1
+  refine List.map_congr_left fun r _ => ?_
+  dsimp only [Function.comp]
+  split <;> rfl
 
 /-- Over any run of steps the booked charges stay within the window limit. -/
 theorem revision5_hot_window_bound (s : State) (inputs : List Command)
@@ -591,8 +635,12 @@ theorem revision5_hot_window_bound (s : State) (inputs : List Command)
   | cons input rest ih =>
     have next : hotTotal (step s input).1.charges ≤ (step s input).1.config.hotMaxWindow := by
       rw [revision5_step_keeps_config]
-      rcases revision5_hot_window s input with same | ⟨_, _, _, fits⟩
+      have refunded : hotTotal (s.advance input.now).charges ≤ s.config.hotMaxWindow :=
+        Nat.le_trans (filtered_total _ _) bounded
+      rcases revision5_hot_window s input with same | same | ⟨_, same⟩ | ⟨_, _, _, fits⟩
       · rw [same]; exact bounded
+      · rw [same]; exact refunded
+      · rw [same]; exact Nat.le_trans (Nat.le_of_eq (exposed_total _ _)) refunded
       · exact fits
     have result := ih (step s input).1 next
     rw [revision5_step_keeps_config] at result

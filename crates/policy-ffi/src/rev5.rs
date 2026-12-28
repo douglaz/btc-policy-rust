@@ -507,6 +507,7 @@ mod tests {
         let engine = engine();
         for id in ["a", "b"] {
             open(&engine, &at(1000, spend(id)));
+            assert_eq!(code(&engine, &release(&format!("id-{id}"), 1015)), "release");
         }
         let on = |id: &str, now, elapsed| Command {
             elapsed,
@@ -514,7 +515,7 @@ mod tests {
         };
         // Two charges of 60 are booked in a window of 150 sats and 3600 seconds.
         let window = 3_600_000;
-        assert_eq!(code(&engine, &on("c", 4601, 11_000)), "hot_window");
+        assert_eq!(code(&engine, &on("c", 4601, 16_000)), "hot_window");
         assert_eq!(code(&engine, &on("d", 4602, window)), "hot_window");
         assert_eq!(code(&engine, &on("e", 4603, window + 1)), "accepted");
 
@@ -531,6 +532,18 @@ mod tests {
     }
 
     #[test]
+    fn a_charge_that_was_never_exposed_is_refunded_after_its_expiry() {
+        let engine = engine();
+        open(&engine, &at(1000, spend("sent")));
+        assert_eq!(code(&engine, &release("id-sent", 1015)), "release");
+        // No peer relays the second one, so this guardian never signs it.
+        assert_eq!(code(&engine, &at(1000, spend("unopened"))), "accepted");
+        assert_eq!(code(&engine, &at(1300, spend("a"))), "hot_window");
+        assert_eq!(code(&engine, &at(1301, spend("b"))), "accepted");
+        assert_eq!(code(&engine, &at(1301, spend("c"))), "hot_window");
+    }
+
+    #[test]
     fn a_full_hot_ledger_is_named_and_empties_with_the_window() {
         let engine = engine();
         let free = |n: u64, now| Command {
@@ -540,7 +553,9 @@ mod tests {
         // Each thousand has expired, and left the registry, before the next one comes.
         let time = |n: u64| 1000 + n / 1000 * 301;
         for n in 0..4096 {
-            assert_eq!(code(&engine, &free(n, time(n))), "accepted");
+            open(&engine, &free(n, time(n)));
+            let sent = release(&format!("id-{n}"), time(n) + 15);
+            assert_eq!(code(&engine, &sent), "release");
         }
         let full = engine.step(&free(4096, time(4096)), true).unwrap();
         assert_eq!((full.code.as_str(), full.relay), ("hot_ledger", true));

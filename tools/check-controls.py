@@ -748,6 +748,14 @@ def main() -> int:
             "Revision5Proofs",
         ),
         (
+            "exposed-charge-refunded",
+            "PolicyCore/Revision5.lean",
+            "  !r.exposed && r.expiry < raw &&",
+            "  r.expiry < raw &&",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
             "escape-row-dies-with-its-commitment",
             "PolicyCore/Revision5.lean",
             "  now ≤ c.expiry || (!c.refresh && c.opened &&",
