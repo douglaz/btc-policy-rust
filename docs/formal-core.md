@@ -39,8 +39,10 @@ The revision-five theorems cover:
   selected Escape lives until its window closes in every state that a run of steps
   reaches, and that later decisions of other pairs keep no row;
 - that a corrected clock takes back neither the Lockdown nor the close of a Hot
-  window that the ratchet has reached, and that the node channel's freshness clock
-  and those of the policy do not touch each other;
+  window that the ratchet has reached;
+- that the verdict on a node channel envelope reads none of the policy's clocks, and
+  that judging one moves none of them. No theorem covers the other direction: that
+  no policy step reads or moves the channel's freshness clock;
 - that settlement ends a Hot spend and a Refresh, that nothing of an Escape is
   released or exported before its window opens at `T`, whatever has latched
   Lockdown, and that only the close of its window ends an Escape.
