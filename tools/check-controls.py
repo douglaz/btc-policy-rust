@@ -54,6 +54,22 @@ def run_control(
 # Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
 RUST_CONTROLS = [
     (
+        "late-receipt-makes-a-holder",
+        "policy-ffi",
+        "../lean/PolicyCore/Revision5.lean",
+        "input.expiry != c.expiry ||\n      c.endsAt ≤ input.elapsed then",
+        "input.expiry != c.expiry then",
+        "rev5::tests::a_nonce_is_pruned_by_an_accept_after_both_its_clocks_and_never_returns",
+    ),
+    (
+        "removed-spend-accepted-again",
+        "policy-ffi",
+        "../lean/PolicyCore/Revision5.lean",
+        "input.id == input.escape || s.removed input || ",
+        "input.id == input.escape || ",
+        "rev5::tests::a_commitment_that_a_wrong_clock_removed_stays_out_and_keeps_its_duress_bit",
+    ),
+    (
         "duress-alone-allocates-an-escape-history-slot",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
@@ -574,9 +590,9 @@ def run_rust_controls() -> None:
 
 
 def plant_faults(crate: str, build: Path) -> list[str]:
-    """Plant each fault of one crate in a copy of them all. The copy shares the Lean build. Its
-    build folder is its own, so that no faulty program can pass for a real one, and its files are
-    new to it."""
+    """Plant each fault of one crate in a copy of them all. The copy shares the Lean build, unless
+    its faults are in the Lean core that the crate links. Its build folder is its own, so that no
+    faulty program can pass for a real one, and its files are new to it."""
     env = os.environ | {"CARGO_TARGET_DIR": str(build)}
     passed = []
     with tempfile.TemporaryDirectory(prefix=f"ctrl-{crate}-") as td:
@@ -584,7 +600,10 @@ def plant_faults(crate: str, build: Path) -> list[str]:
         shutil.copytree(ROOT / "crates", work / "crates", copy_function=shutil.copy)
         for name in ("Cargo.toml", "Cargo.lock"):
             shutil.copy(ROOT / name, work / name)
-        (work / "lean").symlink_to(LEAN_DIR)
+        if crate == "policy-ffi":
+            shutil.copytree(LEAN_DIR, work / "lean", symlinks=True)
+        else:
+            (work / "lean").symlink_to(LEAN_DIR)
         for name, _, rel_file, old, new, test in (row for row in RUST_CONTROLS if row[1] == crate):
             target = work / "crates" / rel_file
             src = target.read_text()
