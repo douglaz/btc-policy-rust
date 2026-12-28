@@ -562,6 +562,7 @@ dependencies = [
 name = "policy-ffi"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
 ]
@@ -578,10 +579,8 @@ dependencies = [
  "policy-fed",
  "policy-ffi",
  "policy-operator",
- "policy-wal",
  "rustix",
  "rustls",
- "serde",
  "serde_json",
  "sha2",
  "socket2",
@@ -619,19 +618,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
-]
-
-[[package]]
-name = "policy-wal"
-version = "0.1.0"
-dependencies = [
- "hmac",
- "policy-ffi",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "zeroize",
 ]
 
 [[package]]

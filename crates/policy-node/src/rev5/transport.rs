@@ -195,11 +195,7 @@ impl DeadlineSocket {
     }
 
     pub fn renew(&mut self) {
-        self.renew_for(NET_TIMEOUT);
-    }
-
-    pub fn renew_for(&mut self, timeout: Duration) {
-        self.deadline = Instant::now() + timeout;
+        self.deadline = Instant::now() + NET_TIMEOUT;
     }
 
     pub fn set_deadline(&mut self, deadline: Instant) {

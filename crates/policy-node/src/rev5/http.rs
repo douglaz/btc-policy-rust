@@ -10,9 +10,7 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-pub(crate) const HEADER_LIMIT: usize = 16 * 1024;
-/// The connection deadline of the legacy listener.
-pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const HEADER_LIMIT: usize = 16 * 1024;
 
 pub struct Reply {
     pub status: u16,
@@ -92,7 +90,7 @@ pub trait Service {
 }
 
 /// Read one CRLF line within the header budget. A malformed line is `InvalidData`.
-pub(crate) fn line(reader: &mut impl BufRead, remaining: &mut usize) -> io::Result<String> {
+fn line(reader: &mut impl BufRead, remaining: &mut usize) -> io::Result<String> {
     let mut line = String::new();
     let len = reader.take(*remaining as u64).read_line(&mut line)?;
     *remaining -= len;

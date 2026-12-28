@@ -405,27 +405,19 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
     }
 }
 
-/// Without `--v2` the program protects no vault. It must not run by accident, and must say so.
+/// Only `--v2` starts a guardian. Anything else starts nothing and names it.
 #[test]
-fn the_demonstration_guardian_starts_only_when_asked() {
-    let run = |args: &[&str]| {
+fn without_v2_nothing_starts() {
+    for args in [
+        &[][..],
+        &["--enroll"],
+        &["--config", "none.toml"],
+        &["--insecure-demo", "--enroll"],
+        &["--ceremony", "--v2"],
+    ] {
         let output = Command::new(BIN).args(args).output().unwrap();
-        let text = |bytes| String::from_utf8(bytes).unwrap();
-        (
-            output.status.success(),
-            text(output.stdout),
-            text(output.stderr),
-        )
-    };
-    for args in [&["--enroll"][..], &[], &["--config", "none.toml"]] {
-        let (started, out, err) = run(args);
-        assert!(!started && out.is_empty(), "{args:?}: {out}");
-        assert!(
-            err.contains("--insecure-demo") && !err.contains("WARNING"),
-            "{err}"
-        );
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!((output.status.code(), output.stdout), (Some(1), vec![]), "{args:?}");
+        assert!(error.lines().count() == 1 && error.contains("--v2"), "{args:?}: {error}");
     }
-    let (started, out, err) = run(&["--insecure-demo", "--enroll"]);
-    assert!(started && serde_json::from_str::<Value>(&out).is_ok());
-    assert_eq!(err.matches("WARNING").count(), 1, "{err}");
 }

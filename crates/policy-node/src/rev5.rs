@@ -1,7 +1,7 @@
-pub(crate) mod http;
+mod http;
 mod log;
 mod runtime;
-pub(crate) mod transport;
+mod transport;
 
 use policy_crypto::rev5::{Key, Pins};
 use policy_fed::rev5::{read_public_file, GuardianConfig, CONFIG_LIMIT, MAX_BODY};

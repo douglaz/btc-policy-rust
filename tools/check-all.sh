@@ -8,7 +8,7 @@ for path in Node Operator S25Core S25Proofs Verifier PolicyFfi/node.c PolicyFfi/
     exit 1
   fi
 done
-for crate in policy-crypto policy-wal policy-btc policy-fed policy-node policy-operator policy-verify; do
+for crate in policy-crypto policy-btc policy-fed policy-node policy-operator policy-verify; do
   for name in lib main; do
     path="$ROOT/crates/$crate/src/$name.rs"
     if [[ -f "$path" ]] && ! grep -Fxq '#![forbid(unsafe_code)]' "$path"; then
@@ -38,7 +38,7 @@ echo "=== [4/7] Independent kernel replay (leanchecker --fresh) ==="
   lake env leanchecker --fresh PolicyFfi
 )
 
-echo "=== [5/7] Rust workspace tests (FFI, Argon2id crypto, live twin-node HTTP) ==="
+echo "=== [5/7] Rust workspace tests ==="
 (cd "$ROOT" && cargo test --workspace --locked)
 
 echo "=== [6/7] Rust executable dynamic linkage ==="
