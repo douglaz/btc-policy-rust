@@ -87,6 +87,8 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_a_corrected_clock_is_followed
   , ``PolicyProofs.revision5_pruned_nonce_stays_expired
   , ``PolicyProofs.revision5_refresh_refusal_ignores_the_arm
+  , ``PolicyProofs.revision5_ratchet_outlives_a_corrected_clock
+  , ``PolicyProofs.revision5_channel_clock_is_its_own
   , ``PolicyProofs.revision5_no_escape_before_its_window
   , ``PolicyProofs.revision5_spend_relay_gates
   , ``PolicyProofs.revision5_staged_gates_relay

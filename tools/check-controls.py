@@ -796,6 +796,22 @@ def main() -> int:
             "Revision5Proofs",
         ),
         (
+            "cutoff-forgets-the-ratchet",
+            "PolicyCore/Revision5.lean",
+            "def State.latest (s : State) : Nat := max s.ratchet s.wall\n",
+            "def State.latest (s : State) : Nat := s.wall\n",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
+            "channel-reads-the-policy-clock",
+            "PolicyCore/Revision5.lean",
+            "  let now := max s.channelWater input.now\n",
+            "  let now := max s.wall input.now\n",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
             "freeze-clears-armed",
             "PolicyCore/EscapeFreeze.lean",
             "    let armed' := st.armed || isDuress",

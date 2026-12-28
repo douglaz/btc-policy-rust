@@ -33,7 +33,32 @@ theorem revision5_pre_horizon_silence (s : State) (now cutoff other : Nat)
       ({ s with armed := false, deadline := other }.advance now).observe "ok" := by
   have notReached : ¬ cutoff ≤ max s.ratchet (max s.highWater now) := Nat.not_le.mpr before
   have open_ : ¬ cutoff + s.config.slack < max s.highWater now := by omega
-  simp [State.advance, State.observe, State.pending, State.keeps, notReached, open_]
+  simp [State.advance, State.latest, State.observe, State.pending, State.keeps, notReached, open_]
+
+/-- `DUR-7`, `SPN-38`: a corrected clock does not take back what the ratchet has reached. An armed
+node locks down at `T`, and a Hot window that has closed stays closed. -/
+theorem revision5_ratchet_outlives_a_corrected_clock (s : State) (now elapsed : Nat) (c : Candidate) :
+    (s.armed = true → s.deadline ≤ s.ratchet → (s.advance now).locked = true) ∧
+      (c.refresh = false → c.close s.config < s.ratchet → s.eligible c false elapsed = false) := by
+  constructor
+  · intro armed reached
+    have past : s.deadline ≤ max s.ratchet (max s.highWater now) :=
+      Nat.le_trans reached (Nat.le_max_left _ _)
+    simp [State.advance, State.latest, armed, past]
+  · intro spend closed
+    have past : ¬ max s.ratchet s.wall ≤ c.close s.config :=
+      Nat.not_le.mpr (Nat.lt_of_lt_of_le closed (Nat.le_max_left _ _))
+    simp [State.eligible, State.closeRead, State.closesAt, State.latest, spend, past]
+
+/-- `NCH-13`: the node channel has a freshness clock of its own. Its verdict reads no clock of the
+policy, and it moves none. -/
+theorem revision5_channel_clock_is_its_own (s : State) (input : Command) (wall water ratchet : Nat) :
+    ({ s with wall, highWater := water, ratchet }.channel input).2.code = (s.channel input).2.code ∧
+      (s.channel input).1.wall = s.wall ∧ (s.channel input).1.highWater = s.highWater ∧
+      (s.channel input).1.ratchet = s.ratchet := by
+  simp only [State.channel, Id.run]
+  repeat' split
+  all_goals simp_all [pure, bind, State.observe]
 
 /-- The refusal of a Refresh does not read the arm (`SPN-45`). -/
 theorem revision5_refresh_refusal_ignores_the_arm (s : State) (input : Command) (armed : Bool) :

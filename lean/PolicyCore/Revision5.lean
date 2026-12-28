@@ -278,7 +278,7 @@ def State.advance (s : State) (raw : Nat) : State :=
     if s.keeps now c then c else { c with admitted := false }
   { s with
     wall := now
-    locked := s.locked || (s.armed && s.deadline ≤ max s.ratchet now)
+    locked := s.locked || (s.armed && s.deadline ≤ { s with wall := now }.latest)
     candidates
     charges := s.charges.filter (!·.refundable raw candidates)
     acceptances := s.acceptances.filter (fun row => now ≤ row.expiry) }
