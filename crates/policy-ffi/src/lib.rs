@@ -22,7 +22,6 @@ extern "C" {
     ) -> u32;
     fn policy_dust_threshold(script: *const u8, script_len: usize) -> u64;
     fn policy_bip143_digest(req: *const u8, req_len: usize, out_digest: *mut u8) -> u32;
-    fn policy_recovery_lock_ok(csv_blocks: u32, n_sequence: u32) -> u8;
     fn policy_session_free(state: *mut PolicySession);
     fn policy_bytes_free(bytes: *mut u8);
 }
@@ -95,11 +94,6 @@ enum WorkerCmd {
         req: Vec<u8>,
         tx: mpsc::SyncSender<Result<[u8; 32], FfiError>>,
     },
-    RecoveryLock {
-        csv_blocks: u32,
-        n_sequence: u32,
-        tx: mpsc::SyncSender<bool>,
-    },
     DropSession {
         id: u64,
     },
@@ -168,14 +162,6 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                                 let _ = tx.send(Err(FfiError::Malformed(rc)));
                             }
                         }
-                        WorkerCmd::RecoveryLock {
-                            csv_blocks,
-                            n_sequence,
-                            tx,
-                        } => {
-                            let ok = unsafe { policy_recovery_lock_ok(csv_blocks, n_sequence) } != 0;
-                            let _ = tx.send(ok);
-                        }
                         WorkerCmd::DropSession { id } => {
                             if let Some(old) = states.remove(&id) {
                                 unsafe { policy_session_free(old) };
@@ -228,20 +214,6 @@ pub fn bip143_digest(
         .send(WorkerCmd::Bip143 { req, tx })
         .map_err(|_| FfiError::InitFailed(99))?;
     rx.recv().map_err(|_| FfiError::InitFailed(99))?
-}
-
-/// Verified BIP-68 CSV recovery `nSequence` check executed directly by Lean `PolicyCore`.
-pub fn recovery_sequence_matches_lock(csv_blocks: u32, n_sequence: u32) -> Result<bool, FfiError> {
-    let rt = runtime()?;
-    let (tx, rx) = mpsc::sync_channel(1);
-    rt.tx
-        .send(WorkerCmd::RecoveryLock {
-            csv_blocks,
-            n_sequence,
-            tx,
-        })
-        .map_err(|_| FfiError::InitFailed(99))?;
-    rx.recv().map_err(|_| FfiError::InitFailed(99))
 }
 
 pub mod rev5;

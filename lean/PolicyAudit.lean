@@ -18,9 +18,6 @@ private def requiredTheorems : List Name :=
   , ``BtcCodec.bip143_all_signed_fields
   , ``BtcCodec.parseTx_serializeSegwit
   , ``BtcCodec.parseCompactSize_encodeCompactSize
-  , ``PolicyProofs.recoverySequenceMatchesLock_sound
-  , ``PolicyProofs.recovery_lock_rejects_disable_bit
-  , ``PolicyProofs.recovery_lock_rejects_time_bit
   , ``PolicyProofs.revision5_lockdown_irreversible
   , ``PolicyProofs.revision5_pre_horizon_silence
   , ``PolicyProofs.revision5_open_intent_covers_refresh
@@ -57,7 +54,6 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_repeat_is_verbatim
   , ``PolicyProofs.revision5_acceptance_retained
   , ``PolicyProofs.revision5_export_window
-  , ``PolicyProofs.exhibit_csv_144_accepts_and_rejects
   , ``PolicyProofs.exhibit_repeated_decisions_keep_no_old_row
   ]
 

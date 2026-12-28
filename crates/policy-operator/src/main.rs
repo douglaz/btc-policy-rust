@@ -3,11 +3,10 @@
 use policy_btc::psbt::PsbtV0;
 use policy_btc::BitcoinRpcClient;
 use policy_fed::PeerEndpoint;
-use policy_ffi::TxOut;
 use policy_operator::recover::{self, At};
 use policy_operator::watch::snapshot_vault;
 use policy_operator::workflow::{plan_escape_with_optional_cpfp, SpendInputRef};
-use policy_operator::{escape_warning, federation_status, plan_recovery, verify_descriptor_backup_file};
+use policy_operator::{escape_warning, federation_status, verify_descriptor_backup_file};
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -61,7 +60,7 @@ fn print_usage() {
            backup-verify-v2 DIR\n  \
            backup-verify <descriptor-backup.json>\n  \
            escape-cpfp <prev_txid> <prev_vout> <prev_sats> <cold_script_hex> <parent_fee> <max_parent_fee> <child_fee> <max_child_fee>\n  \
-           recover-plan <descriptor-backup.json> <csv_blocks> <nsequence> <dest_script_hex> <amount_sats> <fee_sats> <max_child_fee>\n  \
+           recover plan | recover finalize (see recover --help)\n  \
            psbt-inspect <psbt_hex_file>\n  \
            watch <threshold> <peers> <descriptor-backup.json> [rpc_host rpc_cookie]\n  \
            status <peers>"
@@ -131,28 +130,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "child_txid": child.map(|c| c.txid_display_hex()),
                 }))?
             );
-            Ok(())
-        }
-        "recover-plan" if args.len() == 8 => {
-            let backup = verify_descriptor_backup_file(&args[1])?;
-            let csv_blocks: u32 = args[2].parse()?;
-            let n_seq: u32 = args[3].parse()?;
-            let script = hex::decode(&args[4])?;
-            let amount: u64 = args[5].parse()?;
-            let fee: u64 = args[6].parse()?;
-            let max_child_fee: u64 = args[7].parse()?;
-            let plan = plan_recovery(
-                &backup,
-                csv_blocks,
-                n_seq,
-                &[TxOut {
-                    amount,
-                    script_pubkey: script,
-                }],
-                fee,
-                max_child_fee,
-            )?;
-            println!("{}", serde_json::to_string_pretty(&plan)?);
             Ok(())
         }
         "psbt-inspect" if args.len() == 2 => {

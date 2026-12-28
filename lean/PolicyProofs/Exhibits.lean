@@ -5,15 +5,6 @@ namespace PolicyProofs
 
 open PolicyCore
 
-/-- Exhibit 1 (Non-Vacuity of BIP-68 CSV Recovery Lock): Concrete checks for csv=144
-    confirming 144 passes while 143, disable-bit (bit 31), and time-bit (bit 22) all fail. -/
-theorem exhibit_csv_144_accepts_and_rejects :
-    recoverySequenceMatchesLock 144 144 = true ∧
-    recoverySequenceMatchesLock 144 143 = false ∧
-    recoverySequenceMatchesLock 144 2147483792 = false ∧
-    recoverySequenceMatchesLock 144 4194448 = false := by
-  decide
-
 /-- Two of three guardians, a duress delay of 60 seconds and a slack of 10. -/
 private def exhibitGuardian : Revision5.State :=
   { config :=
@@ -34,7 +25,7 @@ private def exhibitDecision (nonce : String) (now : Nat) : List Revision5.Comman
       early := none, late := none, escapeViolation := none }
   [admit, { admit with kind := "receipt", peer := some 1 }]
 
-/-- Exhibit 2: a decision every 50 seconds moves `T` for as long as they come, and the rows of the
+/-- Exhibit: a decision every 50 seconds moves `T` for as long as they come, and the rows of the
 earlier ones still leave 70 seconds after their own. -/
 theorem exhibit_repeated_decisions_keep_no_old_row :
     let inputs := [("a", 1000), ("b", 1050), ("c", 1100), ("d", 1150), ("e", 1200)].flatMap

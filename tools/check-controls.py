@@ -772,14 +772,6 @@ def main() -> int:
             "BtcCodec/Dust.lean",
         ),
         (
-            "recovery-csv-bypass",
-            "PolicyCore/Recovery.lean",
-            "  decide (disableBit = 0) && decide (typeBit = 0) && decide (csvBlocks ≤ masked)",
-            "  decide (typeBit = 0) && decide (csvBlocks ≤ masked)",
-            ["lake", "build", "PolicyProofs.RecoveryProofs"],
-            "RecoveryProofs",
-        ),
-        (
             "policy-refusal-relayed",
             "PolicyCore/Revision5.lean",
             "  else gate.stages || gate == .horizon",

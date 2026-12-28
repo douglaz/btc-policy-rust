@@ -1,4 +1,3 @@
 import PolicyProofs.CodecProofs
-import PolicyProofs.RecoveryProofs
 import PolicyProofs.Revision5Proofs
 import PolicyProofs.Exhibits

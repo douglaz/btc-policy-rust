@@ -40,10 +40,6 @@ def policyLeanBip143 (reqBytes : ByteArray) : ByteArray :=
   | Option.none => ByteArray.empty
   | some digest => ofListBytes digest
 
-@[export policy_lean_recovery_lock]
-def policyLeanRecoveryLock (csvBlocks : UInt32) (nSequence : UInt32) : UInt8 :=
-  if recoverySequenceMatchesLock csvBlocks.toNat nSequence.toNat then 1 else 0
-
 end PolicyFfi
 
 namespace PolicyFfi
