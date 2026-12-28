@@ -8,12 +8,21 @@ theorem revision5_lockdown_irreversible (s : State) (now : Nat) (h : s.locked = 
     (s.advance now).locked = true := by
   simp [State.advance, h]
 
-theorem revision5_pre_horizon_silence (s : State) (now cutoff : Nat)
+/-- Before `T` an armed node answers as an unarmed one, whatever `T` either of them holds. -/
+theorem revision5_pre_horizon_silence (s : State) (now cutoff other : Nat)
     (before : max s.wall now < cutoff) :
-    ({ s with cutoff := some cutoff }.advance now).observe "ok" =
-      ({ s with cutoff := none }.advance now).observe "ok" := by
+    ({ s with armed := true, deadline := cutoff }.advance now).observe "ok" =
+      ({ s with armed := false, deadline := other }.advance now).observe "ok" := by
   have notReached : ¬ cutoff ≤ max s.wall now := Nat.not_le.mpr before
-  simp [State.advance, State.observe, State.pending, notReached]
+  simp only [State.advance, State.observe, State.pending, List.filter_filter]
+  simp only [notReached, decide_false, Bool.and_false, Bool.false_and, Bool.or_false]
+  congr 3
+  funext c
+  by_cases live : max s.wall now ≤ c.expiry <;> simp [live]
+
+/-- The refusal of a Refresh does not read the arm (`SPN-45`). -/
+theorem revision5_refresh_refusal_ignores_the_arm (s : State) (input : Command) (armed : Bool) :
+    { s with armed }.ruleRefresh input = s.ruleRefresh input := rfl
 
 theorem revision5_open_intent_covers_refresh (s : State) (c : Candidate)
     (resident : c ∈ s.candidates) (spend : c.refresh = false) (opened : c.opened = true)
@@ -23,8 +32,7 @@ theorem revision5_open_intent_covers_refresh (s : State) (c : Candidate)
     exact List.any_eq_true.mpr ⟨c, resident, by simp [spend, opened, before]⟩
   simp [State.refreshBlocked, covered]
 
-theorem revision5_armed_blocks_hot (s : State) (c : Candidate) (elapsed cutoff : Nat)
-    (armed : s.cutoff = some cutoff) :
+theorem revision5_armed_blocks_hot (s : State) (c : Candidate) (elapsed : Nat) (armed : s.armed = true) :
     s.eligible c false elapsed = false := by
   simp [State.eligible, armed]
 
@@ -40,24 +48,270 @@ theorem revision5_settled_blocks_hot (s : State) (c : Candidate) (elapsed : Nat)
 /-- Settlement never ends an Escape. Its window does. -/
 theorem revision5_only_the_window_ends_an_escape (s : State) (c : Candidate) (elapsed : Nat) :
     s.eligible { c with settled := true } true elapsed = s.eligible c true elapsed ∧
-      (s.eligible c true elapsed = true → s.wall ≤ s.cutoff.getD 0 + s.config.slack) := by
+      (s.eligible c true elapsed = true → s.wall ≤ s.deadline + s.config.slack) := by
   refine ⟨rfl, fun due => ?_⟩
-  simp only [State.eligible, State.deadline, Bool.and_eq_true, decide_eq_true_eq] at due
+  simp only [State.eligible, State.closesAt, Bool.and_eq_true, decide_eq_true_eq] at due
   exact due.1.2
 
-theorem revision5_conflicting_authority_rejected (s : State) (c : Candidate)
-    (branch : Bool) (point prior id : String) (different : prior ≠ id)
-    (spends : point ∈ c.inputs branch) (released : (point, branch, prior) ∈ s.released) :
-    s.maySign c branch id = false := by
-  cases allowed : s.maySign c branch id with
-  | false => rfl
-  | true =>
-    have atPoint := List.all_eq_true.mp allowed point spends
-    have found : s.released.any (fun (old, path, owner) =>
-        point == old && path == branch && owner != id) = true := by
-      apply List.any_eq_true.mpr
-      exact ⟨(point, branch, prior), released, by simp [different]⟩
-    simp [found] at atPoint
+/-- `DUR-20`: the row of an opened pair outlives its commitment until the Escape window closes. -/
+theorem revision5_escape_row_lives_to_its_close (s : State) (c : Candidate) (now : Nat)
+    (known : c ∈ s.candidates) (spend : c.refresh = false) (opened : c.opened = true)
+    (within : max s.wall now ≤ s.deadline + s.config.slack) :
+    c ∈ (s.advance now).candidates := by
+  have kept : max s.wall now ≤ max s.deadline (c.firstSeen + s.config.duressDelay) + s.config.slack :=
+    Nat.le_trans within (Nat.add_le_add_right (Nat.le_max_left _ _) _)
+  simp only [State.advance, List.mem_filter]
+  exact ⟨known, by simp only [spend, opened, kept]; simp⟩
+
+/-- `DUR-13`: once armed, no holder decision moves `T` later. -/
+theorem revision5_armed_cutoff_never_extends (s : State) (c : Candidate) (peer : Nat)
+    (armed : s.armed = true) : (s.noteHolder c peer).deadline ≤ max s.deadline s.wall := by
+  unfold State.noteHolder
+  split
+  · exact Nat.le_max_left _ _
+  · dsimp only
+    split
+    · exact Nat.le_max_left _ _
+    · omega
+
+/-! ## Signing -/
+
+/-- What a released commitment proves. The authorization is its own: the row holds this id, is due
+now, and any resident transaction it replaces is a Refresh of the same ordered coins at a lower
+fee, replaced by a Refresh. -/
+theorem revision5_release_binds_one_commitment (s : State) (input : Command)
+    (released : (s.release input).2.code = "release") :
+    ∃ c ∈ s.candidates, c.admitted = true ∧ (c.id = input.id ∨ c.escape = input.id) ∧
+      s.eligible c (c.escape == input.id) input.elapsed = true ∧ input.present = true ∧
+      ∀ old, input.resident = some old →
+        c.refresh = true ∧ old.refresh = true ∧ old.coins = c.coins ∧ old.fee < input.fee := by
+  simp only [State.release, Id.run] at released
+  split at released
+  · rename_i c found
+    have named := List.find?_some found
+    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at named
+    split at released
+    · split at released <;> simp [pure, State.observe] at released
+    · rename_i ready
+      split at released
+      · simp [pure, bind, State.observe] at released
+      · split at released
+        · simp [pure, bind, State.observe] at released
+        · split at released
+          · simp [pure, bind, State.observe] at released
+          · rename_i replaced
+            simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at ready
+            refine ⟨c, List.mem_of_find?_eq_some found, named.1, named.2, ready.1, ready.2, ?_⟩
+            intro old resident
+            simpa [resident, Candidate.replaces, and_assoc] using replaced
+  · simp [pure, State.observe] at released
+
+/-- Signing one commitment leaves nothing behind that could refuse another. -/
+theorem revision5_release_leaves_no_trace (s : State) (input : Command) :
+    (s.release input).1 = s := by
+  unfold State.release
+  simp only [Id.run]
+  repeat' split
+  all_goals rfl
+
+/-- No state releases both a Hot spend or a Refresh and an Escape. -/
+theorem revision5_branches_exclusive (s : State) (hot escape : Candidate) (first second : Nat)
+    (due : s.eligible hot false first = true) : s.eligible escape true second = false := by
+  cases locked : s.locked with
+  | false => exact revision5_escape_requires_lockdown s escape second locked
+  | true => simp [State.eligible, locked] at due
+
+/-! ## The Hot window (`POL-16`, `POL-19`) -/
+
+/-- Whatever ends an admission, its relay bit is the deciding gate's own flag. -/
+theorem revision5_remember_answers_by_gate (s : State) (input : Command) (gate : Gate)
+    (duress : Bool) (delay : Nat) :
+    (s.remember input gate duress delay).2.relay = gate.propagates input.refresh ∧
+      (s.remember input gate duress delay).2.code = gate.code := by
+  cases repeated : gate == .repeated <;> cases accepted : gate == .accepted <;>
+    cases quiet : (input.refresh || !gate.stages) <;>
+      simp [State.remember, State.observe, repeated, accepted, quiet]
+
+theorem revision5_holder_keeps_ledger (s : State) (c : Candidate) (peer : Nat) :
+    (s.noteHolder c peer).charges = s.charges ∧ (s.noteHolder c peer).config = s.config := by
+  unfold State.noteHolder
+  split <;> exact ⟨rfl, rfl⟩
+
+theorem revision5_receipt_keeps_ledger (s : State) (input : Command) :
+    (s.receipt input).1.charges = s.charges ∧ (s.receipt input).1.config = s.config := by
+  simp only [State.receipt, Id.run]
+  repeat' split
+  all_goals first | exact ⟨rfl, rfl⟩ | exact revision5_holder_keeps_ledger _ _ _
+
+theorem revision5_pin_keeps_ledger (s : State) (input : Command) :
+    (s.chargePin input).1.charges = s.charges ∧ (s.chargePin input).1.config = s.config := by
+  unfold State.chargePin
+  repeat' split
+  all_goals exact ⟨rfl, rfl⟩
+
+theorem revision5_remember_charges (s : State) (input : Command) (gate : Gate) (duress : Bool)
+    (delay : Nat) : (s.remember input gate duress delay).1.charges = s.charged input gate := by
+  cases accepted : gate == .accepted <;> cases quiet : (input.refresh || !gate.stages) <;>
+    simp_all [State.remember, State.charged]
+
+/-- A Hot spend is accepted only while the live charges leave room for it. -/
+theorem revision5_accepted_spend_fits (s : State) (input : Command)
+    (accepted : s.ruleSpend input = .accepted) :
+    hotTotal (s.liveCharges input) + input.hotCharge ≤ s.config.hotMaxWindow := by
+  simp only [State.ruleSpend] at accepted
+  repeat' split at accepted
+  all_goals first
+    | contradiction
+    | (rename_i fits _ _ _ _ _ _ _ _
+       simp_all
+       done)
+    | (simp_all; omega)
+
+/-- What every step does to the ledger. An accepted Hot spend drops only charges whose monotonic
+window and wall expiry are both past and then stays within the limit. Nothing else touches it. -/
+theorem revision5_hot_window (s : State) (input : Command) :
+    (step s input).1.charges = s.charges ∨
+      ((step s input).2.code = "accepted" ∧
+        (step s input).1.charges =
+          ⟨input.id, input.hotCharge, input.elapsed, input.expiry⟩ :: s.liveCharges input ∧
+        (∀ c ∈ s.charges, c ∈ (step s input).1.charges ∨
+          (c.reservedAt + 1000 * s.config.hotWindow < input.elapsed ∧ c.expiry < input.now)) ∧
+        hotTotal (step s input).1.charges ≤ s.config.hotMaxWindow) := by
+  have admitted : ∀ t : State, t.charges = s.charges → t.config = s.config →
+      (t.admit input).1.charges = s.charges ∨ ((t.admit input).2.code = "accepted" ∧
+        (t.admit input).1.charges =
+          ⟨input.id, input.hotCharge, input.elapsed, input.expiry⟩ :: s.liveCharges input ∧
+        hotTotal (t.admit input).1.charges ≤ s.config.hotMaxWindow) := by
+    intro t charges config
+    -- Every branch ends in one gate. Only an accepted Spend charges.
+    have ruled : ∀ (u : State) (gate : Gate) (duress : Bool) (delay : Nat),
+        u.charges = s.charges → u.config = s.config →
+        (gate = .accepted → input.refresh = false → u.ruleSpend input = .accepted) →
+        (u.remember input gate duress delay).1.charges = s.charges ∨
+          ((u.remember input gate duress delay).2.code = "accepted" ∧
+            (u.remember input gate duress delay).1.charges =
+              ⟨input.id, input.hotCharge, input.elapsed, input.expiry⟩ :: s.liveCharges input ∧
+            hotTotal (u.remember input gate duress delay).1.charges ≤ s.config.hotMaxWindow) := by
+      intro u gate duress delay same limits rule
+      rw [revision5_remember_charges, (revision5_remember_answers_by_gate u input gate duress delay).2]
+      cases spend : input.refresh
+      · by_cases accepted : gate = .accepted
+        · right
+          have fits := revision5_accepted_spend_fits u input (rule accepted spend)
+          have live : u.liveCharges input = s.liveCharges input := by
+            simp only [State.liveCharges, same, limits]
+          rw [live, limits] at fits
+          subst accepted
+          refine ⟨rfl, by simp [State.charged, spend, live], ?_⟩
+          simp only [State.charged, spend, live, Bool.false_or, bne_self_eq_false,
+            Bool.false_eq_true, if_false, hotTotal, List.map_cons, List.sum_cons] at fits ⊢
+          omega
+        · left
+          simp [State.charged, accepted, same]
+      · left
+        simp [State.charged, spend, same]
+    have pin := revision5_pin_keeps_ledger t input
+    unfold State.admit
+    dsimp only
+    split
+    · exact .inl charges
+    · split
+      · rename_i gate entered
+        refine ruled t gate _ _ charges config fun accepted _ => ?_
+        subst accepted
+        simp only [State.entryGate] at entered
+        repeat' split at entered
+        all_goals simp at entered
+      · split
+        · rename_i gate late
+          refine ruled t gate _ _ charges config fun accepted _ => ?_
+          subst accepted
+          simp only [State.lateGate] at late
+          repeat' split at late
+          all_goals simp at late
+        · split
+          · rename_i refresh
+            exact ruled t _ _ _ charges config fun _ spend => by simp [spend] at refresh
+          · split
+            · rename_i charged gate delay found
+              rw [found] at pin
+              refine ruled charged gate _ _ (pin.1.trans charges) (pin.2.trans config)
+                fun accepted _ => ?_
+              subst accepted
+              simp only [State.chargePin] at found
+              repeat' split at found
+              all_goals simp at found
+            · rename_i charged delay found
+              rw [found] at pin
+              exact ruled charged _ _ _ (pin.1.trans charges) (pin.2.trans config)
+                fun accepted _ => accepted
+  unfold step
+  dsimp only
+  split
+  case h_2 =>
+    rcases admitted (s.advance input.now) rfl rfl with same | ⟨code, charges, bound⟩
+    · exact .inl same
+    · refine .inr ⟨code, charges, fun c known => ?_, bound⟩
+      rw [charges]
+      by_cases live : c.live s.config.hotWindow input = true
+      · exact .inl (List.mem_cons_of_mem _ (List.mem_filter.mpr ⟨known, live⟩))
+      · right
+        simp only [Charge.live, Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_le] at live
+        exact live
+  all_goals left
+  case h_3 => exact (revision5_receipt_keeps_ledger _ _).1
+  case h_4 => rw [revision5_release_leaves_no_trace]; rfl
+  case h_5 => simp only [State.exportParent]; split <;> rfl
+  case h_6 =>
+    simp only [State.channel, Id.run]
+    repeat' split
+    all_goals rfl
+  all_goals rfl
+
+theorem revision5_step_keeps_config (s : State) (input : Command) :
+    (step s input).1.config = s.config := by
+  have kept : ∀ (u : State) (gate : Gate) (duress : Bool) (delay : Nat),
+      (u.remember input gate duress delay).1.config = u.config := by
+    intro u gate duress delay
+    cases accepted : gate == .accepted <;> cases quiet : (input.refresh || !gate.stages) <;>
+      simp [State.remember, accepted, quiet]
+  have pin := (revision5_pin_keeps_ledger (s.advance input.now) input).2
+  unfold step
+  dsimp only
+  split
+  case h_2 =>
+    unfold State.admit
+    dsimp only
+    repeat' split
+    all_goals first
+      | rfl
+      | exact kept _ _ _ _
+      | (rename_i found; rw [found] at pin; exact (kept _ _ _ _).trans pin)
+  case h_3 => exact (revision5_receipt_keeps_ledger _ _).2
+  case h_4 => rw [revision5_release_leaves_no_trace]; rfl
+  case h_5 => simp only [State.exportParent]; split <;> rfl
+  case h_6 =>
+    simp only [State.channel, Id.run]
+    repeat' split
+    all_goals rfl
+  all_goals rfl
+
+/-- Over any run of steps the booked charges stay within the window limit. -/
+theorem revision5_hot_window_bound (s : State) (inputs : List Command)
+    (bounded : hotTotal s.charges ≤ s.config.hotMaxWindow) :
+    hotTotal (inputs.foldl (fun state input => (step state input).1) s).charges ≤
+      s.config.hotMaxWindow := by
+  induction inputs generalizing s with
+  | nil => exact bounded
+  | cons input rest ih =>
+    have next : hotTotal (step s input).1.charges ≤ (step s input).1.config.hotMaxWindow := by
+      rw [revision5_step_keeps_config]
+      rcases revision5_hot_window s input with same | ⟨_, _, _, fits⟩
+      · rw [same]; exact bounded
+      · exact fits
+    have result := ih (step s input).1 next
+    rw [revision5_step_keeps_config] at result
+    exact result
 
 /-! ## Admission outcomes -/
 
@@ -91,15 +345,6 @@ theorem revision5_policy_refusal_private (s : State) (input : Command) (gate : G
         cases r <;> cases reason <;> first | rfl | exact absurd rfl other
   obtain ⟨unstaged, unaccepted, unrelayed⟩ := quiet
   simp [State.remember, unstaged, unaccepted, unrelayed]
-
-/-- Whatever ends an admission, its relay bit is the deciding gate's own flag. -/
-theorem revision5_remember_answers_by_gate (s : State) (input : Command) (gate : Gate)
-    (duress : Bool) (delay : Nat) :
-    (s.remember input gate duress delay).2.relay = gate.propagates input.refresh ∧
-      (s.remember input gate duress delay).2.code = gate.code := by
-  cases repeated : gate == .repeated <;> cases accepted : gate == .accepted <;>
-    cases quiet : (input.refresh || !gate.stages) <;>
-      simp [State.remember, State.observe, repeated, accepted, quiet]
 
 /-- A relayed admission passed every gate that leaves the nonce unused, and the gate that
 answered it is one that may relay. -/
@@ -186,8 +431,8 @@ theorem revision5_acceptance_retained (s : State) (input : Command) (duress : Bo
 /-- An export stays strictly after the concealment horizon and inside the Escape window. -/
 theorem revision5_export_window (s : State) (input : Command)
     (exported : (s.exportParent input).2.code = "export") :
-    ∃ start, s.cutoff = some start ∧ start + s.config.deliveryHorizon < s.wall ∧
-      s.wall ≤ start + s.config.slack := by
+    s.armed = true ∧ s.deadline + s.config.deliveryHorizon < s.wall ∧
+      s.wall ≤ s.deadline + s.config.slack := by
   unfold State.exportParent at exported
   dsimp only at exported
   split at exported
@@ -195,11 +440,7 @@ theorem revision5_export_window (s : State) (input : Command)
     have window : s.exportWindow = true := by
       simp only [Bool.and_eq_true] at allowed
       exact allowed.1.2
-    cases start : s.cutoff with
-    | none => simp [State.exportWindow, start] at window
-    | some value =>
-      refine ⟨value, rfl, ?_⟩
-      simpa [State.exportWindow, start] using window
+    simpa [State.exportWindow, and_assoc] using window
   · simp [State.observe] at exported
 
 end PolicyProofs

@@ -73,7 +73,15 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_escape_requires_lockdown
   , ``PolicyProofs.revision5_settled_blocks_hot
   , ``PolicyProofs.revision5_only_the_window_ends_an_escape
-  , ``PolicyProofs.revision5_conflicting_authority_rejected
+  , ``PolicyProofs.revision5_release_binds_one_commitment
+  , ``PolicyProofs.revision5_release_leaves_no_trace
+  , ``PolicyProofs.revision5_branches_exclusive
+  , ``PolicyProofs.revision5_accepted_spend_fits
+  , ``PolicyProofs.revision5_hot_window
+  , ``PolicyProofs.revision5_hot_window_bound
+  , ``PolicyProofs.revision5_escape_row_lives_to_its_close
+  , ``PolicyProofs.revision5_armed_cutoff_never_extends
+  , ``PolicyProofs.revision5_refresh_refusal_ignores_the_arm
   , ``PolicyProofs.revision5_spend_relay_gates
   , ``PolicyProofs.revision5_staged_gates_relay
   , ``PolicyProofs.revision5_policy_refusal_private

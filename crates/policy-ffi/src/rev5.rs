@@ -46,6 +46,15 @@ pub enum Violation {
     TransactionClass,
 }
 
+/// The authorized transaction in this node's mempool that a release would replace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resident {
+    pub refresh: bool,
+    pub coins: Vec<String>,
+    pub fee: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Command {
@@ -91,6 +100,8 @@ pub struct Command {
     pub late: Option<Violation>,
     #[serde(default)]
     pub escape_violation: Option<Violation>,
+    #[serde(default)]
+    pub resident: Option<Resident>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -379,5 +390,249 @@ mod tests {
             ..Command::default()
         };
         assert_eq!(engine.step(&release, false).unwrap().code, "release");
+    }
+
+    /// One command at a wall time, with a monotonic clock that started at 1000.
+    fn at(now: u64, command: Command) -> Command {
+        Command {
+            now,
+            seen: now,
+            elapsed: (now - 1000) * 1000,
+            expiry: now + 300,
+            ..command
+        }
+    }
+
+    fn of_coin(id: &str) -> Command {
+        Command {
+            coins: vec!["coin".into()],
+            escape_coins: vec!["coin".into()],
+            ..spend(id)
+        }
+    }
+
+    fn refresh(id: &str, fee: u64) -> Command {
+        Command {
+            refresh: true,
+            hot_charge: 0,
+            age: 100,
+            size: 100,
+            fee,
+            escape: String::new(),
+            coins: vec!["coin".into(), "other".into()],
+            ..spend(id)
+        }
+    }
+
+    fn relayed(now: u64, command: &Command) -> Command {
+        Command {
+            kind: "receipt".into(),
+            peer: Some(1),
+            now,
+            ..command.clone()
+        }
+    }
+
+    fn release(id: &str, now: u64) -> Command {
+        Command {
+            kind: "release".into(),
+            id: id.into(),
+            fee: 100,
+            size: 100,
+            ..at(now, spend(id))
+        }
+    }
+
+    fn plain(kind: &str, id: &str, now: u64) -> Command {
+        Command {
+            kind: kind.into(),
+            id: id.into(),
+            ..at(now, Command::default())
+        }
+    }
+
+    fn code(engine: &Engine, command: &Command) -> String {
+        engine.step(command, true).unwrap().code
+    }
+
+    /// Admit a request, and let a peer relay a Spend back so that its quorum opens it.
+    fn open(engine: &Engine, command: &Command) {
+        assert_eq!(code(engine, command), "accepted");
+        if !command.refresh {
+            code(engine, &relayed(command.now, command));
+        }
+    }
+
+    #[test]
+    fn a_released_spend_stops_no_later_spend_or_refresh_of_its_coin() {
+        let engine = engine();
+        open(&engine, &at(1000, of_coin("a")));
+        assert_eq!(code(&engine, &release("id-a", 1015)), "release");
+        open(&engine, &at(5000, of_coin("b")));
+        assert_eq!(code(&engine, &release("id-b", 5015)), "release");
+        open(&engine, &at(9000, refresh("c", 5)));
+        assert_eq!(code(&engine, &release("id-c", 9000)), "release");
+    }
+
+    #[test]
+    fn only_a_higher_fee_refresh_replaces_a_resident_one_of_the_same_coins() {
+        let engine = engine();
+        open(&engine, &at(1000, refresh("a", 5)));
+        assert_eq!(code(&engine, &release("id-a", 1000)), "release");
+        open(&engine, &at(1001, refresh("b", 50)));
+        let over = |refresh, coins: &[&str], fee| Command {
+            fee: 50,
+            resident: Some(Resident {
+                refresh,
+                coins: coins.iter().map(ToString::to_string).collect(),
+                fee,
+            }),
+            ..release("id-b", 1001)
+        };
+        let same = ["coin", "other"];
+        for refused in [
+            over(true, &same, 50),
+            over(true, &same, 51),
+            over(true, &["other", "coin"], 5),
+            over(true, &["coin"], 5),
+            over(false, &same, 5),
+        ] {
+            assert_eq!(code(&engine, &refused), "replacement");
+        }
+        assert_eq!(code(&engine, &over(true, &same, 49)), "release");
+    }
+
+    #[test]
+    fn a_wall_step_frees_no_hot_budget() {
+        let engine = engine();
+        for id in ["a", "b"] {
+            open(&engine, &at(1000, spend(id)));
+        }
+        let on = |id: &str, now, elapsed| Command {
+            elapsed,
+            ..at(now, spend(id))
+        };
+        // Two charges of 60 are booked in a window of 150 sats and 3600 seconds.
+        let window = 3_600_000;
+        assert_eq!(code(&engine, &on("c", 4601, 11_000)), "hot_window");
+        assert_eq!(code(&engine, &on("d", 4602, window)), "hot_window");
+        assert_eq!(code(&engine, &on("e", 4603, window + 1)), "accepted");
+
+        let behind = self::engine();
+        for id in ["a", "b"] {
+            open(&behind, &at(1000, spend(id)));
+        }
+        let back = Command {
+            now: 990,
+            expiry: 1400,
+            ..on("c", 1000, window + 1)
+        };
+        assert_eq!(code(&behind, &back), "hot_window");
+    }
+
+    #[test]
+    fn every_selected_escape_of_one_coin_is_released() {
+        let engine = engine();
+        for id in ["a", "b"] {
+            let duress = Command {
+                pin: 2,
+                ..of_coin(id)
+            };
+            open(&engine, &at(1000, duress));
+        }
+        for id in ["escape-a", "escape-b"] {
+            assert_eq!(code(&engine, &release(id, 1014)), "release");
+        }
+    }
+
+    #[test]
+    fn an_escape_outlives_its_commitment_until_its_window_closes() {
+        let engine = engine();
+        let duress = Command {
+            pin: 2,
+            ..at(1000, spend("a"))
+        };
+        assert_eq!(code(&engine, &duress), "accepted");
+        // The quorum completes five seconds before the commitment expires at 1300. `T` is then
+        // now, and the window lasts another 10 seconds.
+        code(&engine, &relayed(1295, &duress));
+        assert_eq!(code(&engine, &release("escape-a", 1305)), "release");
+        assert_eq!(code(&engine, &release("escape-a", 1306)), "unknown");
+    }
+
+    /// When the lock comes, in seconds after 1000.
+    fn locks_at(engine: &Engine) -> u64 {
+        (1000..1200)
+            .find(|now| {
+                let tick = plain("tick", "", *now);
+                engine.step(&tick, true).unwrap().locked_down
+            })
+            .unwrap()
+            - 1000
+    }
+
+    #[test]
+    fn the_cutoff_counts_from_the_first_duress_record_and_from_a_settled_spend() {
+        // A second Carrier of one commitment, now with the Normal PIN, completes the quorum.
+        let engine = engine();
+        let first = Command {
+            pin: 2,
+            ..at(1000, spend("a"))
+        };
+        assert_eq!(code(&engine, &first), "accepted");
+        let second = Command {
+            nonce: "b".into(),
+            pin: 1,
+            now: 1040,
+            seen: 1040,
+            ..first
+        };
+        assert_eq!(code(&engine, &second), "repeated");
+        code(&engine, &relayed(1040, &second));
+        assert_eq!(locks_at(&engine), 60);
+
+        // A spend that fires at 1015 caps `T`, unless this node sent it.
+        for (kind, lock) in [("settle", 14), ("sent", 20)] {
+            let engine = self::engine();
+            open(&engine, &at(1000, spend("a")));
+            code(&engine, &plain(kind, "id-a", 1005));
+            let duress = Command {
+                pin: 2,
+                ..spend("b")
+            };
+            open(&engine, &at(1006, duress));
+            assert_eq!(locks_at(&engine), lock);
+        }
+    }
+
+    #[test]
+    fn both_pins_get_the_same_answers_until_the_cutoff() {
+        let run = |pin| {
+            let engine = engine();
+            let first = at(1000, Command { pin, ..of_coin("a") });
+            let again = Command {
+                nonce: "again".into(),
+                ..first.clone()
+            };
+            let mut other = first.clone();
+            (other.nonce, other.pin) = ("other".into(), 1);
+            [
+                first.clone(),
+                relayed(1001, &first),
+                again,
+                at(1002, refresh("b", 5)),
+                plain("settle", "id-a", 1003),
+                at(1004, refresh("c", 5)),
+                relayed(1005, &other),
+                other,
+                at(1006, of_coin("d")),
+                at(1007, spend("e")),
+                release("id-a", 1013),
+                release("escape-a", 1013),
+                plain("tick", "", 1013),
+            ]
+            .map(|command| format!("{:?}", engine.step(&command, true).unwrap()))
+        };
+        assert_eq!(run(1), run(2));
     }
 }
