@@ -2,24 +2,21 @@
 
 The verified policy kernel lives under `lean/` with zero Mathlib dependencies:
 
-- `PolicyCore/Types.lean`, `PolicyCore/Machine.lean`: Single-node Protocol v2 state machine (`stepSign`, `stepTick`, `stepReorg`, `stepPoison`).
-- `PolicyCore/Federation.lean`: Multi-node `t`-of-`n` broadcast, `NCH-21` fixed 512-byte carrier framing, peer carrier propagation (`applyCarrier`), and BIP-68 CSV recovery check (`recoverySequenceMatchesLock`).
-- `PolicyCore/Provenance.lean`, `PolicyCore/Ceremony.lean`, `PolicyCore/EscapeFreeze.lean`: Threshold receipt provenance (`validQuorum`), ceremony bounds & blocking minority, `stepTrace`, `stepFreeze`, destination allowlisting, and post-horizon `stepLockdownEscape`.
-- `PolicyCore/Revision5.lean`: The native revision-five guardian calls this kernel for admission, replay checks, holder quorum, Lockdown, and signing eligibility.
-- `packages/btc-codec-lean/`: Verified SegWit/legacy wire codec, BIP-143 preimage soundness, and Bitcoin Core script-specific dust kernel.
+- `PolicyCore/Revision5.lean`: the guardian calls this kernel for admission, replay checks, holder quorum, Lockdown, and signing eligibility.
+- `PolicyCore/Recovery.lean`: `recoverySequenceMatchesLock`, the BIP-68 check of a lock in blocks, which `recover-plan` uses. A vault's own Recovery lock counts time, and this check refuses it.
+- `packages/btc-codec-lean/`: SegWit/legacy wire codec, BIP-143 preimages, and Bitcoin Core's script-specific dust thresholds.
 
-## Audited Theorem Inventory (95 Required Theorems)
+## Audited Theorem Inventory (50 Required Theorems)
 
-`lake exe policy-audit` enforces that all 95 required theorems are present and depend strictly on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound` — zero `sorryAx`, zero `Lean.ofReduceBool`), and `lake env leanchecker --fresh` independently replays `PolicyProofs` and `PolicyFfi`:
+`lake exe policy-audit` enforces that all 50 required theorems are present and depend strictly on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound` — zero `sorryAx`, zero `Lean.ofReduceBool`), and `lake env leanchecker --fresh` independently replays `PolicyProofs` and `PolicyFfi`:
 
-- **Law 1 (`SILENCE`):** `law1_pre_horizon_step_silence`, `law1_pre_horizon_trace_silence`, `fed_broadcast_pre_horizon_silence`, `fed_trace_pre_horizon_silence`, `law1_freeze_pre_horizon_silence`.
-- **Law 2 (`Safety` / Irreversibility):** `law2_poison_irreversible`, `law2_poison_no_effects`, `law2_lockdown_irreversible`, `law2_armed_irreversible`, `law2_armed_never_authorizes_hot`, `fed_armed_monotone`, `fed_duress_blocks_hot_quorum`, `fed_trace_duress_blocks_hot_quorum_forever`, `fed_applyCarrier_poison_inert`, `fed_applyCarrier_armed_monotone`, `fed_applyCarrier_all_armed_monotone`, `trace_poison_irreversible_and_zero_effects`, `trace_armed_never_authorizes_hot`, `law2_freeze_zero_effects`, `law2_freeze_armed_irreversible`, `law2_lockdown_escape_never_authorizes_hot`, `law2_lockdown_escape_poison_blocked`.
-- **Law 3 (`Threshold Provenance & Ceremony`):** `law3_quorum_empty_false`, `law3_quorum_requires_t_receipts`, `law3_poison_blocks_all_tx_classes`, `ceremony_valid_implies_blocking_minority_blocks`, `recoverySequenceMatchesLock_sound`, `recovery_lock_rejects_disable_bit`, `recovery_lock_rejects_time_bit`.
-- **Law 4 (`Budget, Reorg, Dust, SPN-26, Carrier`):** `law4_reorg_never_amplifies_hot_budget`, `law4_hot_admit_respects_caps`, `law4_hot_admit_preserves_window_bound`, `law4_spn26_fee_before_dust`, `fed_reorg_never_amplifies_budget`, `fed_trace_reorg_sequence_never_amplifies_any_node`, `trace_reorg_sequence_never_amplifies_budget`, `trace_sign_sequence_preserves_window_bound`, `fed_carrier_wire_length_constant`, `law4_escape_admit_respects_script_fee_and_dust`, plus `dust_*_exact` (6 script types), `allAboveDust_implies_mem`, `bip143_all_signed_fields`, `parseTx_serializeSegwit`, and `parseCompactSize_encodeCompactSize`.
+- **Codec:** `dust_*_exact` (5 script types), `dust_op_return_zero`, `bip143_all_signed_fields`, `parseTx_serializeSegwit` and `parseCompactSize_encodeCompactSize`.
+- **Recovery check:** `recoverySequenceMatchesLock_sound`, `recovery_lock_rejects_disable_bit`, `recovery_lock_rejects_time_bit` and `exhibit_csv_144_accepts_and_rejects`.
+- **Guardian:** 36 theorems named `revision5_*`, described below, and `exhibit_repeated_decisions_keep_no_old_row`.
 
-## Revision-five proof boundary
+## Proof boundary
 
-The revision-five theorems cover:
+The `revision5_*` theorems cover:
 
 - the observation returned by a policy clock advance before the cutoff `T`,
   whatever `T` either node holds, and that no refusal of a Refresh reads the arm;

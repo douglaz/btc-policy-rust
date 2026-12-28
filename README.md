@@ -18,20 +18,8 @@ nix develop --no-update-lock-file --command bash tools/check-all.sh
 The vault guardian is `btc-policy-node-rs --v2`. The [ceremony files](docs/revision-five-ceremony.md)
 and the [transport guide](docs/revision-five-transport.md) describe how to set it up.
 
-### The insecure demonstration
-
-Without `--v2` the same program is the older baseline guardian. It starts only with
-`--insecure-demo`, and **it protects no vault**:
-
-- The caller supplies the class, the digest and the time of what it signs, so a caller can pass
-  every limit and the hold.
-- Its health report and its signatures show that the Duress PIN was used.
-- Without a seed file its keys are public, and without a configuration file its PINs are.
-
-```sh
-nix develop --no-update-lock-file --command cargo run --locked -p policy-node --bin btc-policy-node-rs -- --insecure-demo --network regtest --bind 127.0.0.1:8787
-curl http://127.0.0.1:8787/healthz
-```
+Without `--v2` the program starts nothing. An older demonstration guardian, which
+protected no vault, was last in commit `ae51c71`.
 
 ## Mixed federations
 
@@ -49,14 +37,13 @@ both profiles.
   independently replays the compiled Lean declarations.
 - **Native Rust** handles Bitcoin Core RPC, PSBT validation, key and PIN custody,
   persistence, federation transport, ceremony tools, and offline verification.
-  The revision-five guardian calls Lean policy transitions through a C11 bridge
+  The guardian calls Lean policy transitions through a C11 bridge
   owned by one Rust thread.
 - **Bitcoin Core** supplies chain and mempool observations and validates the
   witnessed transactions guardians submit.
 
 This is experimental software for test networks. Keep funds on regtest. The
-baseline guardian refuses mainnet, and revision-five startup has an explicit pilot
-flag for mainnet. The proofs cover specified Lean transitions and observations.
+guardian needs an explicit pilot flag for mainnet. The proofs cover specified Lean transitions and observations.
 The transport and transaction paths also have integration tests.
 
 ## Documentation

@@ -1,82 +1,32 @@
 # Operator Guide (`btc-policy-rust`)
 
-Step-by-step operational workflow for enrolling guardians, sealing a `t`-of-`n` Protocol v2 vault ceremony, verifying `WIR-43` descriptor backups, operating Hot/Escape/Refresh spends, and executing a timelocked BIP-68 CSV Recovery.
+How to check a backup, watch the guardians of a vault, and what to know about its wallet and
+its Recovery. The [ceremony files](revision-five-ceremony.md) describe how to create a vault,
+and the [transport guide](revision-five-transport.md) how to run its guardians.
 
-> **Insecure demonstration:** sections 1, 3 and 5 use the baseline guardian, which is
-> `btc-policy-node-rs` without `--v2`. It starts only with `--insecure-demo` and **protects no
-> vault**: the caller supplies the class, the digest and the time of what it signs, its health
-> report and its signatures show that the Duress PIN was used, and without a seed file its keys and
-> PINs are public. With a seed file its PINs are still public unless `--config` names a file that
-> sets them. [SECURITY.md](../SECURITY.md) has the details. For a vault, follow the
-> [revision-five ceremony](revision-five-ceremony.md) and the
-> [transport guide](revision-five-transport.md).
+`backup-verify`, `watch` and `recover-plan` refuse a backup for mainnet.
 
-> **Safety Gate (V9):** `btc-policy-node-rs` and `btc-policy-operator-rs` support `regtest`, `signet`, and `testnet4` only and explicitly refuse `mainnet`.
+## 1. Backup verification (`backup-verify`, `WIR-43`)
 
-## 1. Guardian Enrollment (`--enroll`)
-
-Each of the `n` guardians derives its `secp256k1` signing key from its node ID and its own seed file, which holds 32 random bytes in hexadecimal and which only its owner may read. It emits a signed Proof-of-Possession `EnrollmentOffer`. Without `--seed-file` the key comes from a constant in the source code, and anyone can derive it.
-
-```bash
-(umask 077; for n in 1 2 3; do openssl rand -hex 32 > "node-$n.seed"; done)
-btc-policy-node-rs --insecure-demo --enroll --node-id 1 --seed-file node-1.seed --out offer-1.json
-btc-policy-node-rs --insecure-demo --enroll --node-id 2 --seed-file node-2.seed --out offer-2.json
-btc-policy-node-rs --insecure-demo --enroll --node-id 3 --seed-file node-3.seed --out offer-3.json
-```
-
-Combine the offers into a JSON array `offers.json`.
-
-## 2. Ceremony Assembly & Sealing (`ceremony-assemble`)
-
-The operator verifies every guardian's ECDSA proof-of-possession, compiles the canonical P2WSH `VaultScript`, derives the Bech32 deposit address (`bcrt1q...` / `tb1q...`), produces the `WIR-43` `descriptor-backup.json` (`vault_descriptor` + `network`), and writes per-guardian endorsement bundles:
-
-```bash
-btc-policy-operator-rs ceremony-assemble regtest 2 <user_compressed_pubkey_hex> 144 offers.json ceremony-pkg.json
-```
-
-## 3. Guardian Endorsement & Echo-Restore (`--endorse`)
-
-Each guardian verifies its endorsement bundle and emits an `EchoRestoreAttestation` proving it holds the exact sealed key before serving live traffic:
-
-```bash
-btc-policy-node-rs --insecure-demo --endorse --node-id 1 --seed-file node-1.seed --bundle endorsement-1.json --out echo-1.json
-```
-
-## 4. Backup Verification (`backup-verify`, `WIR-43`)
-
-Verify that `descriptor-backup.json` contains strictly `vault_descriptor` and `network` (non-mainnet):
+Verify that `descriptor-backup.json` contains strictly `vault_descriptor` and `network`:
 
 ```bash
 btc-policy-operator-rs backup-verify descriptor-backup.json
 ```
 
-## 5. Starting Guardians with Encrypted WAL & Isolated Hooks
+`backup-verify-v2` checks a whole sealed set.
 
-```bash
-btc-policy-node-rs --insecure-demo \
-  --network regtest \
-  --node-id 1 \
-  --seed-file node-1.seed \
-  --bind 127.0.0.1:8781 \
-  --wal ./state/node-1.wal \
-  --hook /path/to/post-horizon-alert-hook
-```
-
-- Every state transition (including authenticated `Carrier` frames) is encrypted with SHA-256-CTR + HMAC-SHA256, hash-chained, and `fsync`ed before releasing any signature.
-- A partly written record, a key mismatch, or a bit flip in the WAL triggers `DUR-9` fail-closed `Poison` inside the verified Lean kernel on startup. A WAL that was deleted, or cut between two records, is accepted: the guardian then starts from the older state, without the charges, the Lockdown or the Poison of the removed records.
-- Alert hooks fire ONLY on post-horizon `Lockdown` or `Poison` inside a scrubbed environment (`env_clear()`, null stdio).
-
-## 6. Fleet Health & Vault Retirement
+## 2. Fleet health
 
 ```bash
 btc-policy-operator-rs status 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783
 btc-policy-operator-rs watch 2 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783 descriptor-backup.json 127.0.0.1:18443 ~/.bitcoin/regtest/.cookie
-btc-policy-operator-rs retire 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783
 ```
 
-`status` and `watch` read baseline guardians and revision-five guardians on plaintext loopback endpoints. For a revision-five guardian they warn when Automatic Escape cannot work, and say so when the guardian does not report `vault_chain_sync`.
+`status` and `watch` read guardians on plaintext loopback endpoints. They warn when Automatic
+Escape cannot work, and say so when a guardian does not report `vault_chain_sync`.
 
-A revision-five Rust guardian watches from 144 blocks below its startup tip,
+A guardian watches from 144 blocks below its startup tip,
 clamped to genesis. A spend confirmed before that height raises no alert on
 startup. A reorganization can lower the watch range. A guardian can repair its
 cache without its wallet after disconnecting up to 100 blocks when Core has their
@@ -95,7 +45,7 @@ With a Bitcoin Core address and cookie file, `watch` also counts the vault's con
 
 ### The vault wallet
 
-A revision-five guardian keeps one wallet in its own Bitcoin Core, named
+A guardian keeps one wallet in its own Bitcoin Core, named
 `btc-policy-vault-` and 32 hexadecimal characters. `listwallets` shows it.
 
 - It holds **no key** and cannot spend. It records the vault's coins, so that the
@@ -120,11 +70,24 @@ While the wallet cannot be used, the guardian goes on from full scans and new bl
 `"vault_wallet_serving": false`. Signing, Lockdown and Automatic Escape do not depend
 on the wallet.
 
-## 7. Timelocked BIP-68 CSV Recovery (`recover-plan`)
+## 3. Cold Recovery
 
-When guardians are unavailable or retired, plan a recovery spend after `csv_blocks` confirmations using the `WIR-43` backup (validated by Lean `recovery_sequence_matches_lock` and `BtcCodec` Core script-specific dust floors):
+When the guardians cannot sign, two of the three cold keys can spend each coin of the vault once
+its time lock has passed. **No command of this repository builds or signs that transaction for
+you.** Test yours with your own tools before you need it. The
+[mixed regtest](revision-five-transport.md) builds one from the sealed descriptor and confirms it
+on Bitcoin Core.
+
+The lock is the number in `older(…)` of the backup's descriptor. It counts time and not blocks,
+in units of 512 seconds. The transaction has version 2, and the `nSequence` of each input is that
+number.
+
+`recover-plan` checks a fee limit, the dust thresholds and an `nSequence` against a lock **in
+blocks** that you give it. It does not read the lock in the backup, and it refuses every
+`nSequence` that counts time. So it cannot approve the Recovery of a vault, and a plan that it
+prints says nothing about whether the vault's script accepts it:
 
 ```bash
-btc-policy-operator-rs recover-plan \
-  descriptor-backup.json 144 144 <dest_script_pubkey_hex> 40000 500 2000
+LEAN_ABORT_ON_PANIC=1 btc-policy-operator-rs recover-plan \
+  descriptor-backup.json <blocks> <nsequence> <dest_script_pubkey_hex> 40000 500 2000
 ```

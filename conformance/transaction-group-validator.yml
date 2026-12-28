@@ -1,17 +1,7 @@
 schema_revision: 5
 spec_commit: 4874f9fdc192a111b008133ea25958b1633aa8c0
-target: btc-policy-verify-rs
+target: btc-policy-node-rs
 requirements:
-  - id: SPN-26
-    status: verified
-    theorems:
-      - PolicyProofs.law4_spn26_fee_before_dust
-    tests:
-      - crates/policy-node/tests/integration.rs
-      - crates/policy-operator/src/test_sign.rs
-      - crates/policy-verify/tests/verifier_vectors.rs
-    controls:
-      - spn26-dust-before-fee
   - id: CHN-19
     status: verified
     theorems:
@@ -21,10 +11,8 @@ requirements:
       - PolicyProofs.dust_p2sh_exact
       - PolicyProofs.dust_p2pkh_exact
       - PolicyProofs.dust_op_return_zero
-      - PolicyProofs.allAboveDust_implies_mem
     tests:
-      - crates/policy-node/tests/integration.rs
-      - crates/policy-verify/tests/verifier_vectors.rs
+      - crates/policy-ffi/tests/codec.rs
     controls:
       - flat-dust-floor
   - id: BIP-143
@@ -33,6 +21,5 @@ requirements:
       - BtcCodec.bip143_all_signed_fields
       - BtcCodec.parseTx_serializeSegwit
     tests:
-      - crates/policy-node/tests/integration.rs
-      - crates/policy-node/tests/p2wsh_signing_e2e.rs
-      - crates/policy-node/tests/regtest_bitcoind.rs
+      - crates/policy-ffi/tests/codec.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
