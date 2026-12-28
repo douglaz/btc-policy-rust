@@ -280,6 +280,7 @@ impl Manifest {
             if usize::from(member.node_id) != index
                 || vault.script.guardian_pubkeys[index] != signing
                 || channel == coordinator
+                || channel_keys.contains(&channel)
                 || member.transport_endpoints.is_empty()
             {
                 return Err("manifest member mismatch".into());

@@ -14,6 +14,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+const DEMO_WARNING: &str = "WARNING: INSECURE DEMONSTRATION. This guardian does not protect a vault. \
+    A caller chooses the class, the digest and the time of what it signs. Its health report and its \
+    signatures show that the Duress PIN was used. Without --seed-file its keys are public, and \
+    without --config its PINs are. The vault guardian is --v2. See SECURITY.md.";
+
 fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
     spec.split(',')
         .filter(|s| !s.trim().is_empty())
@@ -33,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode = "serve".to_string();
+    let mut insecure_demo = false;
     let mut config_file: Option<String> = None;
     let mut bind = "127.0.0.1:8787".to_string();
     let mut wal_path: Option<String> = None;
@@ -62,6 +68,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--config" if i + 1 < args.len() => {
                 config_file = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--insecure-demo" => {
+                insecure_demo = true;
+                i += 1;
             }
             "--enroll" => {
                 mode = "enroll".to_string();
@@ -141,10 +151,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "{}\n\nLocal policy demonstration:\n  \
-                     btc-policy-node-rs --enroll --node-id N [--seed-file FILE] [--out offer.json]\n  \
-                     btc-policy-node-rs --endorse --node-id N [--seed-file FILE] --bundle endorsement.json [--out echo.json]\n  \
-                     btc-policy-node-rs [--bind ADDR] [--wal PATH] [--seed-file FILE] [--hook BIN] [--rpc-host HOST:PORT --rpc-cookie FILE] [--peers h1:p1,h2:p2] [--tick-secs N] [--network regtest|signet|testnet4] [--node-id N]",
+                    "{}\n\nInsecure demonstration, which protects no vault:\n  \
+                     btc-policy-node-rs --insecure-demo --enroll --node-id N [--seed-file FILE] [--out offer.json]\n  \
+                     btc-policy-node-rs --insecure-demo --endorse --node-id N [--seed-file FILE] --bundle endorsement.json [--out echo.json]\n  \
+                     btc-policy-node-rs --insecure-demo [--config FILE] [--bind ADDR] [--wal PATH] [--seed-file FILE] [--hook BIN] [--rpc-host HOST:PORT --rpc-cookie FILE] [--peers h1:p1,h2:p2] [--tick-secs N] [--network regtest|signet|testnet4] [--node-id N]",
                     policy_node::rev5::USAGE
                 );
                 return Ok(());
@@ -152,6 +162,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             other => return Err(format!("unknown argument: {other}").into()),
         }
     }
+
+    if !insecure_demo {
+        return Err("without --v2 this program is an insecure demonstration that protects no vault: \
+                    use --v2, or accept that with --insecure-demo"
+            .into());
+    }
+    eprintln!("{DEMO_WARNING}");
 
     if let Some(ref cfg_path) = config_file {
         let fcfg = GuardianConfigFile::load(cfg_path).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;

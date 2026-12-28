@@ -356,6 +356,22 @@ fn read_var_bytes(buf: &[u8], pos: &mut usize) -> Result<Vec<u8>, FfiError> {
     Ok(slice.to_vec())
 }
 
+/// Decode the reply first: a state whose reply is unreadable is not installed.
+fn settle_step(
+    states: &mut HashMap<u64, *mut PolicySession>,
+    id: u64,
+    next: *mut PolicySession,
+    commit: bool,
+    reply: &[u8],
+) -> Result<StepReply, FfiError> {
+    let reply = decode_step_reply(reply);
+    let unused = if commit && reply.is_ok() { states.insert(id, next) } else { Some(next) };
+    if let Some(unused) = unused {
+        unsafe { policy_session_free(unused) };
+    }
+    reply
+}
+
 fn decode_step_reply(buf: &[u8]) -> Result<StepReply, FfiError> {
     let mut pos = 0;
     let accepted = read_u8(buf, &mut pos)? != 0;
@@ -541,15 +557,7 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                                 policy_bytes_free(reply_ptr);
                                 v
                             };
-                            if commit {
-                                if let Some(old) = states.insert(id, next_ptr) {
-                                    unsafe { policy_session_free(old) };
-                                }
-                            } else {
-                                // O(1) persistent rollback: discard speculative next state, keep prior untouched.
-                                unsafe { policy_session_free(next_ptr) };
-                            }
-                            let _ = tx.send(decode_step_reply(&bytes));
+                            let _ = tx.send(settle_step(&mut states, id, next_ptr, commit, &bytes));
                         }
                         WorkerCmd::Rev5Step { id, act, commit, tx } => {
                             let Some(&prior) = states.get(&id) else {
@@ -658,10 +666,7 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                                 policy_bytes_free(reply_ptr);
                                 v
                             };
-                            if let Some(old) = states.insert(id, next_ptr) {
-                                unsafe { policy_session_free(old) };
-                            }
-                            let _ = tx.send(decode_step_reply(&bytes));
+                            let _ = tx.send(settle_step(&mut states, id, next_ptr, true, &bytes));
                         }
                         WorkerCmd::LockdownEscape { id, req, tx } => {
                             let Some(&prior) = states.get(&id) else {
@@ -690,10 +695,7 @@ fn runtime() -> Result<&'static Runtime, FfiError> {
                                 policy_bytes_free(reply_ptr);
                                 v
                             };
-                            if let Some(old) = states.insert(id, next_ptr) {
-                                unsafe { policy_session_free(old) };
-                            }
-                            let _ = tx.send(decode_step_reply(&bytes));
+                            let _ = tx.send(settle_step(&mut states, id, next_ptr, true, &bytes));
                         }
                         WorkerCmd::DropSession { id } => {
                             if let Some(old) = states.remove(&id) {
@@ -844,6 +846,10 @@ impl Drop for PolicyEngine {
 
 /// Verified Bitcoin Core script-specific dust threshold (CHN-19) computed by Lean `BtcCodec`.
 pub fn dust_threshold(script_pubkey: &[u8]) -> Result<u64, FfiError> {
+    // `POLICY_MAX_FRAME`: the bridge answers a longer script with a threshold of zero.
+    if script_pubkey.len() > 131_072 {
+        return Err(FfiError::WireDecode("oversized script"));
+    }
     let rt = runtime()?;
     let (tx, rx) = mpsc::sync_channel(1);
     rt.tx

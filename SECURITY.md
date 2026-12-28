@@ -1,8 +1,28 @@
 # Security policy
 
 This experimental Bitcoin soft vault is intended for regtest. Keep real funds
-outside the test ceremonies. The legacy binaries refuse mainnet and revision-five
+outside the test ceremonies. The baseline binaries refuse mainnet and revision-five
 guardian startup requires the explicit `--pilot-mainnet` flag for Bitcoin mainnet.
+
+## The baseline guardian is an insecure demonstration
+
+`btc-policy-node-rs` without `--v2` runs the older baseline guardian. It refuses to
+start without `--insecure-demo` and then prints a warning. Use it to look at the
+policy transitions, never to guard a coin. It does not protect against its caller:
+
+- **The class.** The caller says whether a spend is Hot, Escape or Refresh. The
+  allowlist and the Hot limits apply only to what the caller calls Hot.
+- **The digest.** The caller supplies the digest to sign. The guardian does not
+  compare it with the outputs that it checked.
+- **The time.** The caller supplies the time, also through `/tick`. A later time ends
+  the hold and empties the Hot window.
+- **The Duress PIN is visible.** `/healthz` reports the armed state, and a hold that
+  ends before the duress delay gives a signature only under the Normal PIN.
+- **Public secrets.** Without `--seed-file` its keys come from a constant in the source
+  code. Without `--config` its PINs are constants too, even with a seed file.
+- **Rollback.** Its log detects changed and partly written records. It does not
+  detect a log that was deleted or cut between two records. Records written after
+  such a cut reuse the keystream of the removed ones.
 
 ## Scope
 

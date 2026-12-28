@@ -8,9 +8,12 @@
 //! - Every record authenticates `(magic, version, seq, prev_chain_hash, nonce, ciphertext)`.
 //! - Constant-time MAC verification (`subtle::ConstantTimeEq`).
 //! - Atomic append + `sync_data` + `0o600` Unix permissions on creation.
-//! - Fail-closed corruption detection: any truncation, reordering, sequence gap,
+//! - Fail-closed corruption detection: a partial record, reordering, sequence gap,
 //!   bit flip, or key mismatch returns `WalError::CorruptOrTampered`, signaling
 //!   the guardian node to latch `Action::Poison` (DUR-9).
+//! - No rollback detection: a log that was deleted, or cut between two records, opens
+//!   as a valid shorter log. Records appended after such a cut reuse the keystream of
+//!   the records that it removed.
 
 use hmac::{Hmac, Mac};
 use policy_ffi::{Action, PinVerdict, PolicyConfig, TxClass, TxOut};
@@ -141,7 +144,8 @@ fn chain_hash(
     out
 }
 
-/// Deterministic nonce derived from `(mac_key, seq, prev_hash)` (never reused across sequences).
+/// Deterministic nonce derived from `(mac_key, seq, prev_hash)`. It repeats when a log
+/// is cut back and written again from the same record.
 fn derive_nonce(key: &WalKey, seq: u64, prev_hash: &[u8; 32]) -> [u8; 16] {
     let mut mac = HmacSha256::new_from_slice(&key.mac_key).expect("32-byte key");
     mac.update(b"btc-policy-rust-wal-nonce-v1");

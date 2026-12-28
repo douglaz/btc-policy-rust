@@ -15,10 +15,21 @@ suite from the repository root.
 nix develop --no-update-lock-file --command bash tools/check-all.sh
 ```
 
-To start the local policy demonstration and query its health endpoint:
+The vault guardian is `btc-policy-node-rs --v2`. The [ceremony files](docs/revision-five-ceremony.md)
+and the [transport guide](docs/revision-five-transport.md) describe how to set it up.
+
+### The insecure demonstration
+
+Without `--v2` the same program is the older baseline guardian. It starts only with
+`--insecure-demo`, and **it protects no vault**:
+
+- The caller supplies the class, the digest and the time of what it signs, so a caller can pass
+  every limit and the hold.
+- Its health report and its signatures show that the Duress PIN was used.
+- Without a seed file its keys are public, and without a configuration file its PINs are.
 
 ```sh
-nix develop --no-update-lock-file --command cargo run --locked -p policy-node --bin btc-policy-node-rs -- --network regtest --bind 127.0.0.1:8787
+nix develop --no-update-lock-file --command cargo run --locked -p policy-node --bin btc-policy-node-rs -- --insecure-demo --network regtest --bind 127.0.0.1:8787
 curl http://127.0.0.1:8787/healthz
 ```
 
@@ -44,7 +55,7 @@ both profiles.
   witnessed transactions guardians submit.
 
 This is experimental software for test networks. Keep funds on regtest. The
-legacy node refuses mainnet, and revision-five startup has an explicit pilot
+baseline guardian refuses mainnet, and revision-five startup has an explicit pilot
 flag for mainnet. The proofs cover specified Lean transitions and observations.
 The transport and transaction paths also have integration tests.
 

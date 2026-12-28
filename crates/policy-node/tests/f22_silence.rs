@@ -1,7 +1,8 @@
 //! F22 Interleaved Multi-Pair Empirical SILENCE Audit (`DUR-1` / Law 1 parity).
 //!
 //! Spawns 8 interleaved Normal-vs-Duress twin HTTP guardian pairs and asserts:
-//! - Exact 0-byte divergence across EVERY pre-horizon HTTP surface (`/sign`, `/reorg`, `/tick`, `/carrier`)
+//! - Exact 0-byte divergence on `/sign`, `/reorg`, `/tick` and `/carrier` at the sampled times. `/healthz`
+//!   shows `armed`, and a tick between the hold and the duress delay differs. Neither is covered here.
 //! - Exact constant 512-byte carrier ACK framing (`NCH-21`)
 //! - Post-horizon Normal receipts carry valid secp256k1 DER ECDSA signatures
 //! - Post-horizon Duress twins enter irreversible `Lockdown` with ZERO Hot signatures

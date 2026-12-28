@@ -1,9 +1,36 @@
 # Trust boundary
 
-Lean 4 checks properties of the policy transitions, including Hot budget and
-reorg accounting, pre-horizon observations, Lockdown, quorum, dust, and
-BIP-143 preimage construction. The [formal core](formal-core.md) lists the
-theorems and describes their scope.
+Lean 4 checks properties of the policy transitions. The two guardians have
+separate transitions and separate theorems. The [formal core](formal-core.md)
+lists them.
+
+- **Shared.** Dust thresholds, transaction parsing and BIP-143 preimages.
+- **Baseline guardian, an insecure demonstration.** Hot budget and reorg accounting,
+  pre-horizon observations, Lockdown and quorum. These theorems take the class, the
+  digest and the time from the caller, so they do not show that the running
+  baseline guardian protects a vault.
+- **Revision-five guardian.** The `revision5_*` theorems cover what one guardian's
+  state does with the inputs that Rust passes in:
+  - *Hot window.* Over any run of steps the booked charges stay within the window
+    limit. An accepted Hot spend books its whole charge. A charge leaves only at such an
+    acceptance, and only when its monotonic window and its wall expiry are both past.
+    The amount of the charge and both clock readings come from Rust.
+  - *Signing.* A release answer proves a due row of that commitment. When Rust reports
+    a resident transaction, it also proves that a Refresh replaces a Refresh of the same
+    ordered coins with a higher fee. It refuses no other commitment, and no state
+    releases both a Hot spend or a Refresh and an Escape. That one coin confirms once
+    is Bitcoin's rule and no theorem here.
+  - *Silence.* A clock advance before the cutoff gives the same answer armed or
+    unarmed, and the refusal of a Refresh does not read the arm. The answers to
+    whole request sequences under both PINs are tested, not proved.
+  - *Lockdown and Escape.* Lockdown is final, an armed guardian releases no Hot spend,
+    an Escape needs Lockdown and stays due until its window closes, its row
+    lives that long, and an armed cutoff never moves later at a holder decision.
+    How the cutoff is computed is tested, not proved.
+  - *Admission.* Which outcomes are relayed, stored and repeated.
+
+  No theorem covers reorganizations, refunds of unused charges, the threshold of the
+  federation, or two revision-five guardians together.
 
 The native runtime supplies the evidence those transitions consume. Trust in
 end-to-end operation includes the following components.

@@ -343,3 +343,21 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         }
     }
 }
+
+/// Without `--v2` the program protects no vault. It must not run by accident, and must say so.
+#[test]
+fn the_demonstration_guardian_starts_only_when_asked() {
+    let run = |args: &[&str]| {
+        let output = Command::new(BIN).args(args).output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (output.status.success(), text(output.stdout), text(output.stderr))
+    };
+    for args in [&["--enroll"][..], &[], &["--config", "none.toml"]] {
+        let (started, out, err) = run(args);
+        assert!(!started && out.is_empty(), "{args:?}: {out}");
+        assert!(err.contains("--insecure-demo") && !err.contains("WARNING"), "{err}");
+    }
+    let (started, out, err) = run(&["--insecure-demo", "--enroll"]);
+    assert!(started && serde_json::from_str::<Value>(&out).is_ok());
+    assert_eq!(err.matches("WARNING").count(), 1, "{err}");
+}

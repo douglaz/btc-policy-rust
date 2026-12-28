@@ -198,6 +198,15 @@ already visible to the guardian. An absent Escape can be sent again once the
 cache reaches the active tip, including after a bounded disconnect repair.
 
 The guardian does not send a Hot spend or a refresh again after its broadcast.
+Once the network shows a transaction, the guardian ends every other Hot spend and
+refresh that it holds for one of its coins, even if the network loses it again. A
+refresh accepted later over the same ordered coins with a higher fee replaces a
+refresh that is still in the mempool.
+
+The guardian signs each accepted spend on its own. When it refuses to release one, it
+prints the commitment and the reason once on standard error: the window has closed, a
+transaction in the mempool cannot be replaced, Bitcoin Core does not accept it, or an
+Escape covers too little or pays too little.
 
 Bitcoin Core can do so by itself. The vault wallet records every transaction that spends
 a vault coin, and Core puts an unconfirmed one that left the mempool back when it loads

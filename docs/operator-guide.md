@@ -2,16 +2,26 @@
 
 Step-by-step operational workflow for enrolling guardians, sealing a `t`-of-`n` Protocol v2 vault ceremony, verifying `WIR-43` descriptor backups, operating Hot/Escape/Refresh spends, and executing a timelocked BIP-68 CSV Recovery.
 
+> **Insecure demonstration:** sections 1, 3 and 5 use the baseline guardian, which is
+> `btc-policy-node-rs` without `--v2`. It starts only with `--insecure-demo` and **protects no
+> vault**: the caller supplies the class, the digest and the time of what it signs, its health
+> report and its signatures show that the Duress PIN was used, and without a seed file its keys and
+> PINs are public. With a seed file its PINs are still public unless `--config` names a file that
+> sets them. [SECURITY.md](../SECURITY.md) has the details. For a vault, follow the
+> [revision-five ceremony](revision-five-ceremony.md) and the
+> [transport guide](revision-five-transport.md).
+
 > **Safety Gate (V9):** `btc-policy-node-rs` and `btc-policy-operator-rs` support `regtest`, `signet`, and `testnet4` only and explicitly refuse `mainnet`.
 
 ## 1. Guardian Enrollment (`--enroll`)
 
-Each of the `n` guardians generates its RAM-only `secp256k1` signing key and emits a signed Proof-of-Possession `EnrollmentOffer`:
+Each of the `n` guardians derives its `secp256k1` signing key from its node ID and its own seed file, which holds 32 random bytes in hexadecimal and which only its owner may read. It emits a signed Proof-of-Possession `EnrollmentOffer`. Without `--seed-file` the key comes from a constant in the source code, and anyone can derive it.
 
 ```bash
-btc-policy-node-rs --enroll --node-id 1 --out offer-1.json
-btc-policy-node-rs --enroll --node-id 2 --out offer-2.json
-btc-policy-node-rs --enroll --node-id 3 --out offer-3.json
+(umask 077; for n in 1 2 3; do openssl rand -hex 32 > "node-$n.seed"; done)
+btc-policy-node-rs --insecure-demo --enroll --node-id 1 --seed-file node-1.seed --out offer-1.json
+btc-policy-node-rs --insecure-demo --enroll --node-id 2 --seed-file node-2.seed --out offer-2.json
+btc-policy-node-rs --insecure-demo --enroll --node-id 3 --seed-file node-3.seed --out offer-3.json
 ```
 
 Combine the offers into a JSON array `offers.json`.
@@ -29,7 +39,7 @@ btc-policy-operator-rs ceremony-assemble regtest 2 <user_compressed_pubkey_hex> 
 Each guardian verifies its endorsement bundle and emits an `EchoRestoreAttestation` proving it holds the exact sealed key before serving live traffic:
 
 ```bash
-btc-policy-node-rs --endorse --node-id 1 --bundle endorsement-1.json --out echo-1.json
+btc-policy-node-rs --insecure-demo --endorse --node-id 1 --seed-file node-1.seed --bundle endorsement-1.json --out echo-1.json
 ```
 
 ## 4. Backup Verification (`backup-verify`, `WIR-43`)
@@ -43,16 +53,17 @@ btc-policy-operator-rs backup-verify descriptor-backup.json
 ## 5. Starting Guardians with Encrypted WAL & Isolated Hooks
 
 ```bash
-btc-policy-node-rs \
+btc-policy-node-rs --insecure-demo \
   --network regtest \
   --node-id 1 \
+  --seed-file node-1.seed \
   --bind 127.0.0.1:8781 \
   --wal ./state/node-1.wal \
   --hook /path/to/post-horizon-alert-hook
 ```
 
 - Every state transition (including authenticated `Carrier` frames) is encrypted with SHA-256-CTR + HMAC-SHA256, hash-chained, and `fsync`ed before releasing any signature.
-- Any WAL truncation, key mismatch, or bit flip triggers `DUR-9` fail-closed `Poison` inside the verified Lean kernel on startup.
+- A partly written record, a key mismatch, or a bit flip in the WAL triggers `DUR-9` fail-closed `Poison` inside the verified Lean kernel on startup. A WAL that was deleted, or cut between two records, is accepted: the guardian then starts from the older state, without the charges, the Lockdown or the Poison of the removed records.
 - Alert hooks fire ONLY on post-horizon `Lockdown` or `Poison` inside a scrubbed environment (`env_clear()`, null stdio).
 
 ## 6. Fleet Health & Vault Retirement

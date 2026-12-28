@@ -3,7 +3,8 @@ spec_commit: 4874f9fdc192a111b008133ea25958b1633aa8c0
 target: btc-policy-node-rs
 requirements:
   - id: DUR-1
-    status: verified
+    status: partial
+    limits: transitions only; the baseline guardian's /healthz shows the armed state, and a hold that ends before the duress delay shows the PIN
     theorems:
       - PolicyProofs.law1_pre_horizon_step_silence
       - PolicyProofs.law1_pre_horizon_trace_silence
@@ -119,7 +120,7 @@ requirements:
       - failed-accept-ends-the-guardian
   - id: SPN-39
     status: partial
-    limits: conflicting candidates get no terminal mark
+    limits: a send does not mark its charge as exposed, because no charge is refunded
     implementation: crates/policy-node/src/rev5/runtime.rs
     theorems:
       - PolicyProofs.revision5_settled_blocks_hot
@@ -146,7 +147,7 @@ requirements:
       - crates/policy-node/src/rev5/runtime/drills.rs
   - id: API-19
     status: verified
-    limits: vault_wallet_serving is always false
+    limits: vault_wallet_serving is true only while the wallet served the published cache
     implementation: crates/policy-fed/src/rev5/health.rs
     tests:
       - crates/policy-fed/src/rev5/health.rs
@@ -155,3 +156,54 @@ requirements:
       - tests/regtest/mixed_federation.py
     controls:
       - stale-cache-called-ready
+  - id: POL-19
+    status: verified
+    implementation: lean/PolicyCore/Revision5.lean
+    theorems:
+      - PolicyProofs.revision5_hot_window
+      - PolicyProofs.revision5_hot_window_bound
+    tests:
+      - crates/policy-ffi/src/rev5.rs
+    controls:
+      - wall-step-frees-a-hot-charge
+  - id: SPN-33
+    status: partial
+    limits: no charge is refunded
+    implementation: crates/policy-node/src/rev5/runtime.rs
+    theorems:
+      - PolicyProofs.revision5_settled_blocks_hot
+    tests:
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - settlement-leaves-a-rival-spend-due
+  - id: WTC-25
+    status: verified
+    limits: a replacement accepted before the first Refresh was seen in the mempool ends with that sighting
+    implementation: crates/policy-node/src/rev5/runtime/view.rs
+    theorems:
+      - PolicyProofs.revision5_release_binds_one_commitment
+    tests:
+      - crates/policy-ffi/src/rev5.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - equal-fee-refresh-replaces
+      - replaced-refresh-reported-without-its-fee
+      - replacement-treats-an-absent-parent-as-confirmed
+  - id: DUR-13
+    status: partial
+    limits: one wall time that never goes back stands for the ratchet and the effective time
+    implementation: lean/PolicyCore/Revision5.lean
+    theorems:
+      - PolicyProofs.revision5_armed_cutoff_never_extends
+    tests:
+      - crates/policy-ffi/src/rev5.rs
+  - id: DUR-20
+    status: verified
+    implementation: lean/PolicyCore/Revision5.lean
+    theorems:
+      - PolicyProofs.revision5_escape_row_lives_to_its_close
+    tests:
+      - crates/policy-ffi/src/rev5.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - escape-row-dies-with-its-commitment
