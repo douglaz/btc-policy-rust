@@ -1,14 +1,19 @@
 //! The Operator's scanned inventory (`OPR-50`, `OPR-82`): one complete full scan, brought forward
-//! block by block to the tip that it is reported at.
+//! block by block to the tip that it is reported at, with the chain's own evidence for each coin.
 
 use crate::chain::{bad, scan_rows, Anchor};
 use crate::scan::{text, Backend, Backoff, Limits, Scan};
+use crate::rev5::sats;
 use crate::{BtcError, OPERATOR_RESPONSE_BYTES};
+use policy_ffi::TxOut;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::Duration;
 
+/// The most bytes of creating transactions that one command holds, counted once for each coin.
+const RETAINED: usize = 64 << 20;
 /// How often the command looks at its open scan.
 const TICK: Duration = Duration::from_millis(250);
 
@@ -24,6 +29,24 @@ pub struct Coin {
 pub struct Inventory {
     pub anchor: Anchor,
     pub coins: BTreeMap<String, Coin>,
+}
+
+/// What the block-qualified reads of one bracket prove about a coin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proof {
+    /// The median time past of the block before the coin's, from which BIP-68 counts its lock.
+    pub since: u64,
+    pub coinbase: bool,
+    /// The whole creating transaction, for the coins that were asked for.
+    pub parent: Option<Rc<Vec<u8>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    /// The median time past of the accepted tip.
+    pub time: u64,
+    /// One proof for each coin of the inventory.
+    pub proofs: BTreeMap<String, Proof>,
 }
 
 /// Whether an interrupted command leaves a scan of its own running in the backend.
@@ -46,6 +69,19 @@ impl<B: Backend> Reader<'_, B> {
     /// The confirmed coins of the vault script at the tip, with every tip read of one bracket
     /// agreeing. This makes no other per-coin check.
     pub fn read(&mut self) -> Result<Inventory> {
+        Ok(self.accept(|_, _| Ok(()))?.0)
+    }
+
+    /// The same coins, each proved from its own block inside that bracket (`OPR-82`). `keep` names
+    /// the coins whose creating transactions are returned.
+    pub fn prove(&mut self, keep: &dyn Fn(&str) -> bool) -> Result<(Inventory, Evidence)> {
+        self.accept(|reader, inventory| reader.evidence(inventory, keep))
+    }
+
+    fn accept<T>(
+        &mut self,
+        evidence: impl Fn(&mut Self, &Inventory) -> Result<T>,
+    ) -> Result<(Inventory, T)> {
         self.chain_info(self.backend.quick("getblockchaininfo", json!([]))?)?;
         let mut opened: BTreeMap<String, u32> = BTreeMap::new();
         loop {
@@ -59,12 +95,17 @@ impl<B: Backend> Reader<'_, B> {
                 }
                 *count += 1;
                 let info = self.ask("getblockchaininfo", json!([]))?;
-                let mut tips = vec![self.chain_info(info)?];
-                for _ in 0..2 {
-                    tips.push(text(&self.ask("getbestblockhash", json!([]))?)?);
-                }
-                if tips.iter().all(|tip| tip == hash) {
-                    return Ok(inventory);
+                let info = self.chain_info(info)?;
+                let before = text(&self.ask("getbestblockhash", json!([]))?)?;
+                let opens = info.bestblockhash == *hash
+                    && info.blocks == inventory.anchor.height
+                    && before == *hash;
+                // A failed proof is judged after the closing read: only a tip that moved
+                // meanwhile earns another bracket.
+                let found = opens.then(|| evidence(self, &inventory));
+                let closing = text(&self.ask("getbestblockhash", json!([]))?)?;
+                if let Some(found) = found.filter(|_| closing == *hash) {
+                    return Ok((inventory, found?));
                 }
                 (self.say)(format!(
                     "the tip moved from height {}: these tip reads are discarded, the scan is kept",
@@ -78,17 +119,119 @@ impl<B: Backend> Reader<'_, B> {
         }
     }
 
+    fn evidence(
+        &mut self,
+        inventory: &Inventory,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Evidence> {
+        let mut headers = BTreeMap::new();
+        let tip = self.header(&mut headers, inventory.anchor.height)?;
+        if tip.hash != inventory.anchor.hash {
+            return Err(bad("the tip's height holds another block"));
+        }
+        let mut parents: BTreeMap<String, Rc<Vec<u8>>> = BTreeMap::new();
+        let mut proofs = BTreeMap::new();
+        let mut retained = 0;
+        for (point, coin) in &inventory.coins {
+            let own = self.header(&mut headers, coin.height)?;
+            let since = if coin.height == 0 {
+                own.time
+            } else {
+                let previous = self.header(&mut headers, coin.height - 1)?;
+                if own.previous.as_ref() != Some(&previous.hash) {
+                    return Err(bad("a coin's block does not follow the block below it"));
+                }
+                previous.time
+            };
+            let (txid, vout) = split_outpoint(point).ok_or_else(|| bad("invalid scan coin"))?;
+            let raw = match parents.get(txid) {
+                Some(raw) => Rc::clone(raw),
+                None => {
+                    let params = json!([txid, false, own.hash]);
+                    let raw = text(&self.ask("getrawtransaction", params)?)?;
+                    let raw = hex::decode(raw);
+                    Rc::new(raw.map_err(|_| bad("a creating transaction is not hexadecimal"))?)
+                }
+            };
+            let (_, coinbase) = created_output(&raw, txid, vout)
+                .filter(|(output, _)| {
+                    output.amount == coin.amount && output.script_pubkey == self.script
+                })
+                .ok_or_else(|| bad("a creating transaction does not make the scanned coin"))?;
+            let parent = keep(point).then(|| Rc::clone(&raw));
+            if parent.is_some() {
+                retained += raw.len();
+                if retained > RETAINED {
+                    return Err(bad("the creating transactions of the chosen coins pass 64 MiB"));
+                }
+                parents.insert(txid.to_owned(), raw);
+            }
+            let proof = Proof {
+                since,
+                coinbase,
+                parent,
+            };
+            proofs.insert(point.clone(), proof);
+        }
+        Ok(Evidence {
+            time: tip.time,
+            proofs,
+        })
+    }
+
+    /// The active block at a height. One bracket reads each header once.
+    fn header(&mut self, known: &mut BTreeMap<u64, Header>, height: u64) -> Result<Header> {
+        if let Some(header) = known.get(&height) {
+            return Ok(header.clone());
+        }
+        let hash = self
+            .active_hash(height)?
+            .ok_or_else(|| bad("no active block at the height of a coin"))?;
+        let row = self.ask("getblockheader", json!([hash, true]))?;
+        let time = row["mediantime"]
+            .as_u64()
+            .filter(|time| *time <= u64::from(u32::MAX));
+        let header = time
+            .filter(|_| {
+                row["hash"] == hash.as_str()
+                    && row["height"] == height
+                    && row["confirmations"].as_i64().is_some_and(|count| count >= 1)
+            })
+            .map(|time| Header {
+                previous: row["previousblockhash"].as_str().map(str::to_owned),
+                hash,
+                time,
+            })
+            .ok_or_else(|| bad("a block header does not match its active block"))?;
+        known.insert(height, header.clone());
+        Ok(header)
+    }
+
+    /// The rate of `OPR-36` in sat/vB: the conservative six-block estimate, if there is one, and
+    /// the two floors of the backend's mempool, each rounded up. Read after the inventory.
+    pub fn fee_rate(&mut self) -> Result<u64> {
+        let estimate = self.ask("estimatesmartfee", json!([6, "CONSERVATIVE"]))?;
+        let pool = self.ask("getmempoolinfo", json!([]))?;
+        let quote = |value: &Value| sats(value).ok_or_else(|| bad("a fee quote is malformed"));
+        let mut rate = quote(&pool["incrementalrelayfee"])?.max(quote(&pool["mempoolminfee"])?);
+        if !estimate["feerate"].is_null() {
+            rate = rate.max(quote(&estimate["feerate"])?);
+        }
+        Ok(rate.div_ceil(1_000))
+    }
+
     /// Check the chain and return its tip.
-    fn chain_info(&self, info: Value) -> Result<String> {
+    fn chain_info(&self, info: Value) -> Result<crate::BlockchainInfo> {
         if info["initialblockdownload"] != false {
             return Err(bad("the backend is still in initial block download"));
         }
+        // A type error of the decoder would quote the backend's value (`OPR-8`).
         let chain: crate::BlockchainInfo =
-            serde_json::from_value(info).map_err(|error| BtcError::Protocol(error.to_string()))?;
+            serde_json::from_value(info).map_err(|_| bad("the chain info is malformed"))?;
         if !chain.follows(self.network) {
             return Err(bad("the backend follows another network than the vault"));
         }
-        Ok(chain.bestblockhash)
+        Ok(chain)
     }
 
     fn scan(&mut self) -> Result<Inventory> {
@@ -212,6 +355,36 @@ impl<B: Backend> Reader<'_, B> {
         }
         Ok(true)
     }
+}
+
+#[derive(Clone)]
+struct Header {
+    hash: String,
+    previous: Option<String>,
+    time: u64,
+}
+
+/// The two parts of `txid:vout`.
+pub fn split_outpoint(point: &str) -> Option<(&str, u32)> {
+    let (txid, vout) = point.split_once(':')?;
+    Some((txid, vout.parse().ok()?))
+}
+
+/// One output of a serialized transaction with this id, and whether the transaction is a coinbase.
+/// Nothing if the bytes are not exactly that transaction.
+pub fn created_output(raw: &[u8], txid: &str, vout: u32) -> Option<(TxOut, bool)> {
+    let mut bytes = Bytes(raw);
+    let (id, tx) = bytes.transaction()?;
+    if !bytes.0.is_empty() || display(id) != txid {
+        return None;
+    }
+    let coinbase = tx.spent == [format!("{}:{}", "0".repeat(64), u32::MAX)];
+    let (amount, script) = tx.outputs.get(vout as usize)?;
+    let output = TxOut {
+        amount: *amount,
+        script_pubkey: script.to_vec(),
+    };
+    Some((output, coinbase))
 }
 
 fn scan_stopped(error: &BtcError) -> bool {

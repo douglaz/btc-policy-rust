@@ -2,7 +2,7 @@
 //! real serialized blocks and runs one full scan at a time, as Bitcoin Core does.
 
 use crate::chain::{Cache, ChainSync, Refresher, SyncState, VaultSpend, Watchtower};
-use crate::inventory::{Inventory, Reader};
+use crate::inventory::{Evidence, Inventory, Reader};
 use crate::scan::{Backend, Limits, Pending};
 use crate::tx::{push_compact_size, BitcoinTx, TxInput};
 use crate::wallet::VaultWallet;
@@ -240,6 +240,23 @@ impl World {
                         let age = (self.now.get() - scan.start).as_secs();
                         json!({"progress": (age * 100 / scan.plan.secs).min(scan.plan.stuck)})
                     }
+                }
+            }
+            "getblockheader" if params[1] == true => {
+                let height = chain.iter().position(|block| block.hash == params[0]);
+                let height = height.unwrap();
+                let mut header = self.verbose(height);
+                header.as_object_mut().unwrap().remove("tx");
+                header["mediantime"] = json!(median(height));
+                header
+            }
+            "getrawtransaction" => {
+                assert_eq!(params[1], false);
+                let mut blocks = chain.iter().filter(|block| block.hash == params[2]);
+                let mut txs = blocks.next().unwrap().txs.iter();
+                match txs.find(|tx| tx.txid_display_hex() == params[0]) {
+                    Some(tx) => json!(hex::encode(tx.serialize_wire())),
+                    None => return missing(),
                 }
             }
             other => {
@@ -1205,17 +1222,117 @@ fn coin_of(world: &World) -> String {
 
 /// Run the Operator's real entry point. Returns its lines too.
 fn operate(world: &Rc<World>) -> (Result<Inventory, BtcError>, String) {
+    operate_with(world, |reader| reader.read())
+}
+
+fn operate_with<T>(
+    world: &Rc<World>,
+    read: impl FnOnce(&mut Reader<Rc<World>>) -> Result<T, BtcError>,
+) -> (Result<T, BtcError>, String) {
     let mut said = String::new();
-    let result = Reader {
+    let result = read(&mut Reader {
         backend: world,
         script: &VAULT,
         network: "regtest",
         limits: Limits::FIXED,
         say: &mut |line| said += &(line + "\n"),
         stage: &|_| (),
-    }
-    .read();
+    });
     (result, said)
+}
+
+/// The scripted median time past of a block. No two blocks share one.
+fn median(height: usize) -> u64 {
+    1_700_000_000 + 1_000 * height as u64
+}
+
+/// Four blocks, then a vault coinbase and a payment to the vault in one block, then two blocks.
+/// Returns the world with the outpoints of both coins.
+fn funded() -> (Rc<World>, String, String) {
+    let world = World::new(4);
+    let payment = pay(&coin_of(&world), &VAULT);
+    let paid = format!("{}:0", payment.txid_display_hex());
+    let mined = world.mine(&VAULT, vec![payment]);
+    world.mine(&OTHER, vec![]);
+    world.mine(&OTHER, vec![]);
+    (world, mined, paid)
+}
+
+fn prove(world: &Rc<World>, keep: &str) -> (Result<(Inventory, Evidence), BtcError>, String) {
+    operate_with(world, |reader| reader.prove(&|point| point == keep))
+}
+
+#[test]
+fn each_coin_is_proved_from_its_own_block() {
+    let (world, mined, paid) = funded();
+    // The tip moves inside the first bracket, and then the proof of a coin fails.
+    let (shared, mut moved) = (Rc::downgrade(&world), false);
+    world.fail(move |called, _| {
+        (called == "getrawtransaction" && !std::mem::replace(&mut moved, true)).then(|| {
+            shared.upgrade().unwrap().mine(&OTHER, vec![]);
+            missing()
+        })
+    });
+    let (result, said) = prove(&world, &paid);
+    let (inventory, evidence) = result.unwrap();
+    assert_whole(&world, &inventory);
+    assert_eq!(
+        (world.count("start"), said.matches("are discarded").count()),
+        (1, 1)
+    );
+    assert_eq!((inventory.anchor.height, evidence.time), (7, median(7)));
+    let (coinbase, payment) = (&evidence.proofs[&mined], &evidence.proofs[&paid]);
+    // The lock counts from the block before the coin's (`OPR-62`).
+    assert_eq!((coinbase.since, payment.since), (median(3), median(3)));
+    assert_eq!((coinbase.coinbase, payment.coinbase), (true, false));
+    assert!(coinbase.parent.is_none());
+    let parent = payment.parent.as_ref().unwrap();
+    let block = &world.chain.borrow()[4];
+    assert_eq!(**parent, block.txs[1].serialize_wire());
+}
+
+#[test]
+fn evidence_that_does_not_fit_refuses_the_whole_inventory() {
+    type Change = fn(&World, Value) -> Value;
+    let changes: [(&str, Change); 6] = [
+        ("getrawtransaction", |world, _| {
+            // Another transaction of the same block, with the same output.
+            json!(hex::encode(
+                world.chain.borrow()[4].txs[0].serialize_wire()
+            ))
+        }),
+        ("getblockheader", |_, mut row| {
+            row["confirmations"] = json!(-1);
+            row
+        }),
+        ("getblockheader", |_, mut row| {
+            row["mediantime"] = Value::Null;
+            row
+        }),
+        ("getblockheader", |_, mut row| {
+            row["height"] = json!(row["height"].as_u64().unwrap() + 1);
+            row
+        }),
+        ("getblockheader", |_, mut row| {
+            row["previousblockhash"] = row["hash"].clone();
+            row
+        }),
+        ("getblockheader", |world, mut row| {
+            row["hash"] = json!(world.chain.borrow()[1].hash);
+            row
+        }),
+    ];
+    for (index, (method, change)) in changes.into_iter().enumerate() {
+        let (world, _, paid) = funded();
+        let shared = Rc::downgrade(&world);
+        world.fail(move |called, params| {
+            let world = shared.upgrade().unwrap();
+            (called == method).then(|| Ok(change(&world, world.reply(called, params.clone())?)))
+        });
+        let (result, said) = prove(&world, &paid);
+        assert!(result.is_err(), "change {index}");
+        assert_eq!((world.count("start"), said.contains("discarded")), (1, false));
+    }
 }
 
 fn assert_whole(world: &World, inventory: &Inventory) {
