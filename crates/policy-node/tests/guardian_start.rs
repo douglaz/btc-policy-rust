@@ -101,7 +101,7 @@ impl Guardian {
     }
 }
 
-/// A backend without wallet support, whose every other reply is the chain identity `info` holds.
+/// A backend without wallet support, whose every other reply is `info`.
 fn backend_at(port: u16, info: Arc<Mutex<Value>>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
     thread::spawn(move || {
@@ -310,12 +310,17 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
     let info = Arc::new(Mutex::new(Value::Null));
     backend_at(port, Arc::clone(&info));
     let public = PUBLIC_SIGNET_CHALLENGE.to_ascii_uppercase();
-    let start = |chain: &str, challenge: Option<&str>| {
-        let mut identity = json!({"chain": chain, "blocks": 1, "bestblockhash": "00"});
+    let usable = |chain: &str, challenge: Option<&str>| {
+        let mut reply = json!({"chain": chain, "blocks": 1, "bestblockhash": "00",
+            "initialblockdownload": false, "txindex": {"synced": true},
+            "incrementalfee": 0.00001});
         if let Some(challenge) = challenge {
-            identity["signet_challenge"] = json!(challenge);
+            reply["signet_challenge"] = json!(challenge);
         }
-        *info.lock().unwrap() = identity;
+        reply
+    };
+    let start = |reply: Value| {
+        *info.lock().unwrap() = reply;
         guardian.start(&filled)
     };
     for (chain, challenge) in [
@@ -325,14 +330,29 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         ("regtest", Some(public.as_str())),
     ] {
         assert_eq!(
-            start(chain, challenge),
+            start(usable(chain, challenge)),
             (120, "backend check failed: wrong network".into()),
             "{chain} {challenge:?}"
         );
     }
-    // The missing wallet support is told once, and before the bind.
+    // An unusable backend is refused before the bind. Each fault joins the ones before it and is the
+    // one refused.
     let taken = TcpListener::bind(("127.0.0.1", ports[0])).unwrap();
-    assert_eq!(start("signet", Some(&public)).0, 121);
+    let mut reply = usable("signet", Some(&public));
+    for (member, value, cause) in [
+        ("incrementalfee", json!(0.00001001), "fee is 1001 sat/kvB"),
+        ("txindex", json!({"synced": false}), "index is not synced"),
+        ("txindex", Value::Null, "txindex=1"),
+        ("initialblockdownload", json!(true), "initial block"),
+        ("chain", json!("main"), "wrong network"),
+    ] {
+        reply[member] = value;
+        let (code, message) = start(reply.clone());
+        assert_eq!((code, message.lines().count()), (120, 1), "{message}");
+        assert!(message.contains(cause), "{cause}: {message}");
+    }
+    // The missing wallet support is told once, and before the bind.
+    assert_eq!(start(usable("signet", Some(&public))).0, 121);
     drop(taken);
     let until = Instant::now() + Duration::from_secs(5);
     let warnings = || {

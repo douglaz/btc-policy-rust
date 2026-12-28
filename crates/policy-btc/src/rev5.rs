@@ -558,6 +558,23 @@ pub fn standalone_rate(rpc: &BitcoinRpcClient) -> Result<u64, String> {
     Ok(floor("mempoolminfee")?.max(floor("minrelaytxfee")?))
 }
 
+/// Whether the transaction index is synced. Nothing if the backend has none.
+pub fn index_synced(rpc: &BitcoinRpcClient) -> Result<Option<bool>, String> {
+    let indexes = rpc
+        .call("getindexinfo", json!(["txindex"]))
+        .map_err(|err| err.to_string())?;
+    Ok(indexes["txindex"]["synced"].as_bool())
+}
+
+/// The backend's incremental relay fee in sat/kvB.
+pub fn incremental_rate(rpc: &BitcoinRpcClient) -> Result<u64, String> {
+    let info = rpc
+        .call("getnetworkinfo", json!([]))
+        .map_err(|err| err.to_string())?;
+    sats(&info["incrementalfee"])
+        .ok_or_else(|| "backend did not report an incremental relay fee".into())
+}
+
 /// What the backend's mempool would do with a finalized transaction.
 pub fn acceptance(rpc: &BitcoinRpcClient, txid: &str, raw: &str) -> Result<Acceptance, String> {
     let verdict = rpc

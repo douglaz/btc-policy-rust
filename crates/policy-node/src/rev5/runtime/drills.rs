@@ -44,6 +44,10 @@ const COIN: Coin = (
 type Answer =
     dyn Fn(&str, &Value) -> Option<std::result::Result<Value, i64>> + std::marker::Send + Sync;
 
+fn chain_info(blocks: u64, hash: &str) -> Value {
+    json!({"chain": "regtest", "blocks": blocks, "bestblockhash": hash, "initialblockdownload": false})
+}
+
 fn backend(answer: Arc<Answer>) -> SocketAddr {
     backend_at(Arc::new(move |_, method, params| answer(method, params)))
 }
@@ -74,7 +78,15 @@ fn answer_one(mut stream: TcpStream, answer: &AnswerAt) -> Option<()> {
     let ask: Value = serde_json::from_slice(&body).ok()?;
     let one = |ask: &Value| {
         let id = &ask["id"];
-        Some(match answer(&path, ask["method"].as_str()?, &ask["params"])? {
+        let method = ask["method"].as_str()?;
+        Some(match answer(&path, method, &ask["params"])? {
+            // A start asks these first. A script that does not know them has a usable backend.
+            Err(-5) if method == "getindexinfo" => {
+                json!({"id": id, "result": {"txindex": {"synced": true}}, "error": null})
+            }
+            Err(-5) if method == "getnetworkinfo" => {
+                json!({"id": id, "result": {"incrementalfee": 0.00001}, "error": null})
+            }
             Ok(result) => json!({"id": id, "result": result, "error": null}),
             Err(code) => {
                 json!({"id": id, "result": null, "error": {"code": code, "message": "refused"}})
@@ -484,9 +496,7 @@ impl Script {
         let name = if start { "scan" } else { method };
         *self.calls.lock().unwrap().entry(name.into()).or_default() += 1;
         Some(Ok(match method {
-            "getblockchaininfo" => {
-                json!({"chain": "regtest", "blocks": tip, "bestblockhash": hash(tip)})
-            }
+            "getblockchaininfo" => chain_info(tip, &hash(tip)),
             "getblockhash" => {
                 let left = |left: u64| left.checked_sub(1);
                 if self
@@ -830,9 +840,7 @@ fn check_escape_pass(extra_due: bool) {
     let (reader, counts) = (Arc::clone(&guardian), Arc::clone(&taken));
     let rpc = backend(Arc::new(move |method, params| {
         Some(match method {
-            "getblockchaininfo" => {
-                Ok(json!({"chain": "regtest", "blocks": 0, "bestblockhash": ""}))
-            }
+            "getblockchaininfo" => Ok(chain_info(0, "")),
             "getmempoolentry" => {
                 let id = params[0].as_str().unwrap().to_owned();
                 asked.lock().unwrap().push(id.clone());
@@ -945,9 +953,7 @@ fn lockdown_ends_the_ordinary_release_work() {
             latch.as_ref().unwrap().store(true, Ordering::Release);
         }
         Some(match method {
-            "getblockchaininfo" => {
-                Ok(json!({"chain": "regtest", "blocks": 0, "bestblockhash": ""}))
-            }
+            "getblockchaininfo" => Ok(chain_info(0, "")),
             _ => Err(-5),
         })
     }));
@@ -1634,9 +1640,7 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
             .or_default() += 1;
         let status = *known.lock().unwrap().get(&id).unwrap_or(&(false, false));
         Some(match method {
-            "getblockchaininfo" => {
-                Ok(json!({"chain": "regtest", "blocks": 5, "bestblockhash": "tip"}))
-            }
+            "getblockchaininfo" => Ok(chain_info(5, "tip")),
             "getmempoolentry" if status.0 => Ok(json!({})),
             "getrawtransaction" if status.1 => {
                 Ok(json!({"txid": id, "confirmations": 2, "blockhash": "block"}))

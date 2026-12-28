@@ -93,6 +93,7 @@ pub struct BlockchainInfo {
     pub chain: String,
     pub blocks: u64,
     pub bestblockhash: String,
+    pub initialblockdownload: bool,
     /// The BIP-325 block challenge. Bitcoin Core reports it on signet only.
     #[serde(
         default,
@@ -910,7 +911,8 @@ mod tests {
     #[test]
     fn a_signet_backend_must_name_the_public_challenge() {
         let info = |chain: &str, challenge: Option<&str>| {
-            let mut reply = json!({"chain": chain, "blocks": 1, "bestblockhash": "00"});
+            let mut reply = json!({"chain": chain, "blocks": 1, "bestblockhash": "00",
+                "initialblockdownload": false});
             if let Some(challenge) = challenge {
                 reply["signet_challenge"] = json!(challenge);
             }
@@ -936,7 +938,8 @@ mod tests {
         assert!(info("main", None).follows("bitcoin"));
         assert!(!info("main", None).follows("regtest"));
         let malformed = json!({
-            "chain": "regtest", "blocks": 1, "bestblockhash": "00", "signet_challenge": null,
+            "chain": "regtest", "blocks": 1, "bestblockhash": "00", "initialblockdownload": false,
+            "signet_challenge": null,
         });
         assert!(serde_json::from_value::<BlockchainInfo>(malformed).is_err());
     }

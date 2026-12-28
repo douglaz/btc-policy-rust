@@ -4,12 +4,14 @@ use super::{fail, log, Held, Result as StartResult};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use policy_btc::chain::{Anchor, Cache, ChainSync, VaultSpend};
 use policy_btc::rev5::{
-    acceptance, display_prev, hex_bytes, refresh_coins, rpc_from_auth, spend_coins,
-    standalone_rate, Acceptance, Item, Role, Rules, Spend,
+    acceptance, display_prev, hex_bytes, incremental_rate, index_synced, refresh_coins,
+    rpc_from_auth, spend_coins, standalone_rate, Acceptance, Item, Role, Rules, Spend,
 };
 use policy_btc::scan::{Limits, Pending};
 use policy_btc::wallet::VaultWallet;
-use policy_btc::{tx::BitcoinTx, BitcoinRpcClient, LongCall, MAX_RPC_RESPONSE_BYTES};
+use policy_btc::{
+    tx::BitcoinTx, BitcoinRpcClient, BlockchainInfo, LongCall, MAX_RPC_RESPONSE_BYTES,
+};
 use policy_crypto::rev5::{random, tagged_hash, verify, Key};
 use policy_fed::rev5::{
     canonical_der, endpoint,
@@ -50,9 +52,11 @@ const RETRY: Duration = Duration::from_millis(300);
 const RECEIPT: Duration = Duration::from_secs(4);
 /// Total time allowed to start all required workers.
 const START_PATIENCE: Duration = Duration::from_secs(60);
-/// The longest `prepare`: its workers, then the chain identity and the wallet probe's three calls.
+/// The longest `prepare`: its workers, then three calls for the backend and three for the wallet.
 pub(super) const PREPARE_PATIENCE: Duration =
-    START_PATIENCE.saturating_add(policy_btc::QUICK_CALL.saturating_mul(4));
+    START_PATIENCE.saturating_add(policy_btc::QUICK_CALL.saturating_mul(6));
+/// The highest incremental relay fee of a usable backend, in sat/kvB (`WTC-3`).
+const INCREMENTAL_RATE: u64 = 1000;
 
 pub(super) struct Ready {
     listener: TcpListener,
@@ -260,6 +264,41 @@ impl Ready {
     }
 }
 
+/// `WTC-3`'s refusals in its order. A backend that gives no usable answer is refused without a cause.
+fn check_backend(rpc: &BitcoinRpcClient, network: &str) -> StartResult<BlockchainInfo> {
+    let refuse = |cause: &str| Err(fail(120, format!("backend check failed: {cause}")));
+    let unread = || fail(120, "backend check failed");
+    let info = rpc.get_blockchain_info().map_err(|_| unread())?;
+    if !info.follows(network) {
+        return refuse("wrong network");
+    }
+    if info.initialblockdownload {
+        return refuse(
+            "Bitcoin Core is in initial block download: start again once it has caught up",
+        );
+    }
+    match index_synced(rpc).map_err(|_| unread())? {
+        Some(true) => {}
+        Some(false) => {
+            return refuse(
+                "the transaction index is not synced: start again once getindexinfo reports it synced",
+            )
+        }
+        None => {
+            return refuse(
+                "Bitcoin Core has no transaction index: restart it with txindex=1 and let the index sync",
+            )
+        }
+    }
+    let rate = incremental_rate(rpc).map_err(|_| unread())?;
+    if rate > INCREMENTAL_RATE {
+        return refuse(&format!(
+            "the incremental relay fee is {rate} sat/kvB: restart Bitcoin Core with incrementalrelayfee=0.00001 or less"
+        ));
+    }
+    Ok(info)
+}
+
 pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Ready> {
     if !path.is_absolute() {
         return Err(fail(101, "configuration requires an absolute path"));
@@ -297,12 +336,7 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
     let workers = Workers::prepare(&manifest, local).map_err(|err| fail(143, err))?;
     // MAN-36 and WTC-3 require this preflight before the bind. The workers cannot talk to the
     // backend until claimed.
-    let info = rpc
-        .get_blockchain_info()
-        .map_err(|_| fail(120, "backend check failed"))?;
-    if !info.follows(&manifest.network) {
-        return Err(fail(120, "backend check failed: wrong network"));
-    }
+    let info = check_backend(&rpc, &manifest.network)?;
     let script = &checked.vault.script.script_pubkey;
     let wallet = Arc::new(VaultWallet::new(&checked.wallet, local, script));
     if let Err(error) = wallet.probe(&rpc) {

@@ -73,22 +73,25 @@ refusals that depend on one guardian's own state, such as its clock, are.
 A start exits 120 with `backend check failed` unless the guardian's own Bitcoin
 Core answers and reports the chain the manifest seals. On `signet` it must also
 report the BIP-325 challenge of the public default signet, in either letter case.
-A missing challenge or a custom signet is refused. The guardian then waits for a
-corrected start.
+A missing challenge or a custom signet is refused. The start then refuses, in this
+order, and says what to do:
+
+- a Bitcoin Core in initial block download;
+- one without a transaction index (`txindex=1`), or whose index is not synced;
+- one whose incremental relay fee (`incrementalrelayfee`) is above 1000 sat/kvB.
+
+These checks run once. The guardian then waits for a corrected start.
 
 The start then probes the vault wallet described below, before it binds its port. The
 probe **creates that wallet if it is missing**, still empty, so a start that is refused
 later can leave one behind. A wallet that cannot be used costs a warning, not the start.
 
-`--start` allows up to one minute to reserve all required workers, plus up to four
-minutes for these checks: one call for the chain and up to three for the wallet, with
-one minute each. The workers wait for the generation claim. A worker shortage or a
+`--start` allows up to one minute to reserve all required workers, plus up to six
+minutes for these checks: three calls for the backend and up to three for the wallet,
+with one minute each. The workers wait for the generation claim. A worker shortage or a
 refused claim leaves the ceremony open for another start. Once the generation is
 claimed, the guardian finishes setup before reporting that it has reached the serving
 point.
-
-Start Bitcoin Core with `txindex=1` and let it finish syncing first: a start does
-not check either.
 
 The guardian serves at once and reads the vault's coins in the background with a
 full UTXO-set scan, which can take hours on a public chain. Until that scan has
