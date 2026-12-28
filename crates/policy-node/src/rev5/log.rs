@@ -11,8 +11,14 @@ use std::time::Duration;
 /// How many lines wait for a stalled reader. Later ones are dropped and counted.
 pub const WAITING: usize = 256;
 
+struct Line {
+    text: String,
+    /// The calls behind a panic, not formatted yet. That takes long, so the stream's thread does it.
+    trace: Option<Backtrace>,
+}
+
 struct Queue {
-    lines: VecDeque<String>,
+    lines: VecDeque<Line>,
     dropped: u64,
     served: bool,
     /// The thread has taken a line and has not written it yet.
@@ -51,11 +57,15 @@ impl Stream {
 
     /// Print this line in its turn. It waits for no reader once `start` has run. False when the
     /// line was dropped, so that its caller does not count it as told.
-    pub fn say(&self, line: String) -> bool {
+    pub fn say(&self, text: String) -> bool {
+        self.put(Line { text, trace: None })
+    }
+
+    fn put(&self, line: Line) -> bool {
         let mut queue = self.queue();
         if !queue.served {
             drop(queue);
-            return (self.write)(&line).is_ok();
+            return self.print(&line).is_ok();
         }
         let room = queue.lines.len() < WAITING;
         if room {
@@ -67,8 +77,16 @@ impl Stream {
         room
     }
 
+    fn print(&self, line: &Line) -> io::Result<()> {
+        (self.write)(&line.text)?;
+        match &line.trace {
+            Some(trace) => (self.write)(&trace.to_string()),
+            None => Ok(()),
+        }
+    }
+
     /// The next line, and once all have left, how many were dropped behind them.
-    fn next(&self) -> String {
+    fn next(&self) -> Line {
         let idle = |queue: &mut Queue| queue.lines.is_empty() && queue.dropped == 0;
         let mut queue = self.queue();
         queue.writing = false;
@@ -77,7 +95,10 @@ impl Stream {
         queue.writing = true;
         queue.lines.pop_front().unwrap_or_else(|| {
             let dropped = std::mem::take(&mut queue.dropped);
-            format!("WARNING: {dropped} lines were dropped here, because nothing read this output")
+            let text = format!(
+                "WARNING: {dropped} lines were dropped here, because nothing read this output"
+            );
+            Line { text, trace: None }
         })
     }
 
@@ -94,7 +115,7 @@ impl Stream {
                 .name(self.name.into())
                 .spawn(move || loop {
                     // A closed or full output costs its lines only.
-                    let _ = (self.write)(&self.next());
+                    let _ = self.print(&self.next());
                 })?;
             queue.served = true;
         }
@@ -120,15 +141,16 @@ impl Drop for LastWords {
 
 /// Print panics the same way. The standard hook writes to standard error before it unwinds, so a
 /// panic under the policy lock would keep that lock for as long as a reader stalls. As in that
-/// hook, `RUST_BACKTRACE` adds the calls.
+/// hook, `RUST_BACKTRACE` adds the calls. Only their addresses are taken here: finding their names
+/// is slow, and the poison path waits for the lock (`DUR-7`).
 pub fn take_panics() {
     std::panic::set_hook(Box::new(|panic| {
         let thread = thread::current();
         let name = thread.name().unwrap_or("unnamed");
         let trace = Backtrace::capture();
-        ERR.say(match trace.status() {
-            BacktraceStatus::Captured => format!("the {name} thread {panic}\n{trace}"),
-            _ => format!("the {name} thread {panic}"),
+        ERR.put(Line {
+            text: format!("the {name} thread {panic}"),
+            trace: (trace.status() == BacktraceStatus::Captured).then_some(trace),
         });
     }));
 }
