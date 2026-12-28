@@ -609,30 +609,40 @@ mod tests {
     fn both_pins_get_the_same_answers_until_the_cutoff() {
         let run = |pin| {
             let engine = engine();
-            let first = at(1000, Command { pin, ..of_coin("a") });
+            let old = at(1000, spend("old"));
+            let first = at(1030, Command { pin, ..of_coin("a") });
             let again = Command {
                 nonce: "again".into(),
                 ..first.clone()
             };
-            let mut other = first.clone();
-            (other.nonce, other.pin) = ("other".into(), 1);
+            let other = Command {
+                nonce: "other".into(),
+                pin: 1,
+                ..first.clone()
+            };
             [
+                old.clone(),
+                relayed(1001, &old),
                 first.clone(),
-                relayed(1001, &first),
+                relayed(1031, &first),
+                release("id-old", 1031),
                 again,
-                at(1002, refresh("b", 5)),
-                plain("settle", "id-a", 1003),
-                at(1004, refresh("c", 5)),
-                relayed(1005, &other),
-                other,
-                at(1006, of_coin("d")),
-                at(1007, spend("e")),
-                release("id-a", 1013),
-                release("escape-a", 1013),
-                plain("tick", "", 1013),
+                at(1032, refresh("b", 5)),
+                plain("settle", "id-a", 1033),
+                plain("sent", "id-old", 1033),
+                at(1034, refresh("c", 5)),
+                other.clone(),
+                relayed(1035, &other),
+                at(1036, of_coin("d")),
+                at(1037, spend("e")),
+                release("id-a", 1043),
+                release("escape-a", 1043),
+                plain("tick", "", 1043),
             ]
-            .map(|command| format!("{:?}", engine.step(&command, true).unwrap()))
+            .map(|command| engine.step(&command, true).unwrap())
         };
-        assert_eq!(run(1), run(2));
+        let (normal, duress) = (run(1), run(2));
+        assert_eq!(normal[4].code, "closed");
+        assert_eq!(format!("{normal:?}"), format!("{duress:?}"));
     }
 }

@@ -176,18 +176,20 @@ impl Runtime {
                     "outpoint": spend.outpoint, "script": script}));
             }
         }
-        let settled: Vec<_> = state
+        let coins = spends.iter().map(|spend| spend.outpoint.clone()).collect();
+        self.defeat(&mut state, &coins)?;
+        let escapes: Vec<_> = state
             .candidates
             .iter()
-            .filter(|(_, candidate)| !candidate.settled || candidate.is_escape)
+            .filter(|(_, candidate)| candidate.is_escape)
             .filter(|(_, candidate)| {
                 let txid = candidate.spend.tx.txid_display_hex();
                 spends.iter().any(|spend| spend.txid == txid)
             })
             .map(|(id, _)| id.clone())
             .collect();
-        for id in settled {
-            self.settle_confirmed(&mut state, &id)?;
+        for id in escapes {
+            self.mark_settled(&mut state, &id, "settle")?;
         }
         Ok(())
     }

@@ -20,7 +20,7 @@ use policy_fed::rev5::{
     CheckedManifest, GuardianConfig, Health, Manifest, OperatorLink, PeerRow, VaultChainSync,
     CONFIG_LIMIT, REVISION,
 };
-use policy_ffi::rev5::{Command, Config, Engine, Reply as Decision, Violation};
+use policy_ffi::rev5::{Command, Config, Engine, Reply as Decision, Resident, Violation};
 use policy_ffi::PinVerdict;
 use rustls::{ClientConfig, ClientConnection, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
@@ -347,6 +347,7 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
         unstored: None,
         outbound: BTreeMap::new(),
         candidates: BTreeMap::new(),
+        kept: limits.duress_delay.saturating_add(limits.slack).max(3600),
         authorized: Arc::default(),
         escape_history: Arc::default(),
         authority_epoch: 0,
@@ -388,6 +389,8 @@ struct Candidate {
     settled: bool,
     /// No further export before this time, once the escape operator has the parent.
     export_after: u64,
+    /// The refusals the operator has been told of.
+    refusals: BTreeSet<&'static str>,
 }
 
 struct AcceptanceKey {
@@ -409,6 +412,29 @@ impl Candidate {
             released: false,
             settled: false,
             export_after: 0,
+            refusals: BTreeSet::new(),
+        }
+    }
+
+    /// Tell the operator once why this release was refused. A refusal that could depend on the
+    /// arm answers `waiting`, which is not told, so both PINs leave the same lines (`DUR-1`).
+    fn refuse(&mut self, id: &str, code: &str) {
+        let reason = match code {
+            "closed" => "its release window has closed",
+            "replacement" => {
+                "a transaction in the mempool spends its coins, and only a Refresh of the same \
+                 coins with a higher fee can replace it"
+            }
+            "coverage" => "the Escape does not cover enough of the vault",
+            "fee_floor" => "the Escape pays less than the fee floor",
+            "backend" => "the Bitcoin backend does not accept the transaction",
+            _ => return,
+        };
+        if self.refusals.insert(reason) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "the release of {id} was refused: {reason}"
+            );
         }
     }
 }
@@ -441,6 +467,9 @@ struct State {
     unstored: Option<std::io::Error>,
     outbound: BTreeMap<u16, TcpStream>,
     candidates: BTreeMap<String, Candidate>,
+    /// How long a candidate stays after its commitment expires. An Escape window opens before that
+    /// and closes at `T` and the slack.
+    kept: u64,
     /// The txid of every transaction this guardian accepted (`WTC-18`), for the process lifetime.
     authorized: Arc<History>,
     /// Both PIN paths retain the same checked slot through candidate and acceptance expiry.
@@ -541,7 +570,7 @@ impl State {
             .inspect_err(|_| self.poison(command))?;
         if matches!(
             command.kind.as_str(),
-            "admit" | "receipt" | "release" | "settle"
+            "admit" | "receipt" | "release" | "settle" | "sent"
         ) {
             self.authority_changed();
         }
@@ -1594,11 +1623,42 @@ impl Runtime {
         None
     }
 
-    fn settle(&self, state: &mut State, id: &str) -> Result<()> {
-        if state.candidates.get(id).is_some_and(|known| known.settled) {
+    /// The network has this transaction. `sent` also says that this guardian sent it. Every other
+    /// Hot spend or Refresh of its coins is defeated for good, even if the network loses it again
+    /// (`SPN-33`). A replacement accepted after that stays open until a confirmation defeats it.
+    fn settle(&self, state: &mut State, id: &str, kind: &str, confirmed: bool) -> Result<()> {
+        let Some(known) = state.candidates.get(id) else {
+            return Ok(());
+        };
+        if known.settled && !confirmed {
             return Ok(());
         }
-        let mut cmd = self.command("settle");
+        let coins: BTreeSet<_> = outpoints(&known.spend).into_iter().collect();
+        self.defeat(state, &coins)?;
+        self.mark_settled(state, id, kind)
+    }
+
+    /// End each open Hot spend and Refresh that spends one of these coins.
+    fn defeat(&self, state: &mut State, coins: &BTreeSet<String>) -> Result<()> {
+        let defeated: Vec<_> = state
+            .candidates
+            .iter()
+            .filter(|(_, candidate)| !candidate.is_escape && !candidate.settled)
+            .filter(|(_, candidate)| {
+                outpoints(&candidate.spend)
+                    .iter()
+                    .any(|coin| coins.contains(coin))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in defeated {
+            self.mark_settled(state, &id, "settle")?;
+        }
+        Ok(())
+    }
+
+    fn mark_settled(&self, state: &mut State, id: &str, kind: &str) -> Result<()> {
+        let mut cmd = self.command(kind);
         cmd.id = id.into();
         state.apply(&cmd, true)?;
         if let Some(candidate) = state.candidates.get_mut(id) {
@@ -1607,37 +1667,13 @@ impl Runtime {
         Ok(())
     }
 
-    fn settle_confirmed(&self, state: &mut State, id: &str) -> Result<()> {
-        if let Some(escape) = state
-            .candidates
-            .get(id)
-            .filter(|candidate| candidate.is_escape)
-        {
-            let coins: BTreeSet<_> = outpoints(&escape.spend).into_iter().collect();
-            let conflicts: Vec<_> = state
-                .candidates
-                .iter()
-                .filter(|(_, candidate)| !candidate.is_escape && !candidate.settled)
-                .filter(|(_, candidate)| {
-                    outpoints(&candidate.spend)
-                        .iter()
-                        .any(|coin| coins.contains(coin))
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            for conflict in conflicts {
-                self.settle(state, &conflict)?;
-            }
-        }
-        self.settle(state, id)
-    }
-
     fn release_pass(&self, mempool: &mut MempoolRead) -> Result<()> {
         let spends = std::mem::take(&mut *self.spends.lock().expect("vault spends"));
         self.record(&spends, None)?;
         let (locked, work, observe) = {
             let mut state = self.state();
             let now = wall();
+            let kept = state.kept;
             let decision = state.apply(&self.command("tick"), true)?;
             if self.poisoned() {
                 return Ok(());
@@ -1648,7 +1684,7 @@ impl Runtime {
             });
             state
                 .candidates
-                .retain(|_, candidate| candidate.expires.saturating_add(3600) >= now);
+                .retain(|_, candidate| now <= candidate.expires.saturating_add(kept));
             // Ask the core before spending any backend time on an Escape. Amounts and the
             // current view are checked again at assembly and at the final fence.
             let due = |id: &str| {
@@ -1716,7 +1752,7 @@ impl Runtime {
                 return Ok(());
             };
             if reply.is_ok() && observe.binary_search_by(|(key, _)| key.cmp(id)).is_ok() {
-                self.settle(&mut self.state(), id)?;
+                self.settle(&mut self.state(), id, "settle", false)?;
             }
             mempool.call = None;
             return Ok(());
@@ -1779,14 +1815,17 @@ impl Runtime {
                 &view,
                 self.vault.lock().expect("vault cache").as_ref(),
             ) {
-                if view.presence == Presence::Confirmed {
-                    self.settle_confirmed(&mut state, id)?;
-                } else {
-                    self.settle(&mut state, id)?;
-                }
+                let confirmed = view.presence == Presence::Confirmed;
+                self.settle(&mut state, id, "settle", confirmed)?;
             }
             return Ok(());
         }
+        command.fee = spend.fee;
+        command.resident = view.resident().map(|old| Resident {
+            refresh: old.role == Role::Refresh,
+            coins: outpoints(&old.spend),
+            fee: old.spend.fee,
+        });
         let below = if let Some(rate) = rate {
             let fee = u128::from(spend.fee) * 1000;
             let rate = u128::from(rate);
@@ -1799,7 +1838,6 @@ impl Runtime {
             };
             command.vault_amount = amount;
             command.escape_amount = self.escape_amount(spend);
-            command.fee = spend.fee;
             command.size = upper;
             fee < rate * u128::from(lower)
         } else {
@@ -1827,12 +1865,19 @@ impl Runtime {
             Acceptance::Accepted if !below => {
                 let fenced = self.fence(&command, &view, &fresh, false)?;
                 if fenced.map(drop).is_some() && self.rpc.send_raw_transaction(&raw).is_ok() {
-                    self.settle(&mut self.state(), id)?;
+                    self.settle(&mut self.state(), id, "sent", false)?;
                 }
             }
             Acceptance::BelowFee if below => {
                 command.kind = "export".into();
                 self.export(id, &tx, raw, vsize, &command, (&view, &fresh))?;
+            }
+            // Another guardian can have sent it since the view. Only a view that still holds
+            // makes this the backend's own refusal.
+            _ if view.matches(&fresh) => {
+                if let Some(candidate) = self.state().candidates.get_mut(id) {
+                    candidate.refuse(id, "backend");
+                }
             }
             _ => {}
         }
@@ -2016,13 +2061,14 @@ impl Runtime {
         let decision = state.apply(&current, initiate)?;
         view.pinned.epoch = state.authority_epoch;
         drop(cache);
-        if self.poisoned() || decision.code != "release" {
-            return Ok(None);
-        }
         let candidate = state
             .candidates
             .get_mut(id)
             .expect("candidate in the locked store");
+        if self.poisoned() || decision.code != "release" {
+            candidate.refuse(id, &decision.code);
+            return Ok(None);
+        }
         if initiate {
             let kind = if candidate.is_escape {
                 "escape"

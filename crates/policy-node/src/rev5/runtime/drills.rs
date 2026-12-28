@@ -243,6 +243,7 @@ impl Federation {
             ("combine_slack_secs", slack),
             ("delivery_horizon_secs", 1),
             ("escape_feerate_floor", 1),
+            ("refresh_min_interval_secs", 1),
         ] {
             spec["policy"][name] = json!(value);
         }
@@ -333,17 +334,51 @@ impl Federation {
 
     /// The ruling on a Hot spend of one coin, and the txid of its Escape.
     fn ask(&self, coin: Coin, pin: &str) -> (Value, String) {
-        let (spend, _) = self.psbt(coin, &self.hot, HOT_FEE);
-        let (escape, txid) = self.psbt(coin, &self.escape, ESCAPE_FEE);
-        let nonce = hex::encode(random::<32>().unwrap());
-        let mut body = json!({"spend": {"spend": spend, "escape": escape, "pin": pin,
-            "nonce": nonce, "expiry": wall() + 100 + LONGER.get(), "policy_version": 1, "coord_sig": ""}});
+        self.spend(coin, pin, HOT_FEE, 100 + LONGER.get())
+    }
+
+    /// The ruling on a Hot spend that pays this fee and expires after so many seconds. The Escape
+    /// of each fee is another transaction.
+    fn spend(&self, coin: Coin, pin: &str, fee: u64, lives: u64) -> (Value, String) {
+        let (spend, _) = self.psbt(coin, &self.hot, fee);
+        let (escape, txid) = self.psbt(coin, &self.escape, ESCAPE_FEE + fee % HOT_FEE);
+        let fields = json!({"spend": spend, "escape": escape, "pin": pin});
+        (self.sign("spend", fields, lives), txid)
+    }
+
+    /// Submit a Refresh of one coin. Returns its txid.
+    #[track_caller]
+    fn refresh(&self, coin: Coin, fee: u64) -> String {
+        let (refresh, txid) = self.psbt(coin, &self.vault.script_pubkey, fee);
+        let reply = self.sign("refresh", json!({"refresh": refresh}), 100);
+        assert!(reply["accepted"].is_object(), "{reply}");
+        txid
+    }
+
+    fn sign(&self, kind: &str, mut fields: Value, lives: u64) -> Value {
+        fields["nonce"] = json!(hex::encode(random::<32>().unwrap()));
+        fields["expiry"] = json!(wall() + lives);
+        fields["policy_version"] = json!(1);
+        fields["coord_sig"] = json!("");
+        let mut body = json!({kind: fields});
         let unsigned = Request::parse(body.to_string().as_bytes()).unwrap();
         let signature = self.coordinator.sign(&unsigned.digest(&self.wallet));
-        body["spend"]["coord_sig"] = json!(hex::encode(signature.unwrap()));
+        body[kind]["coord_sig"] = json!(hex::encode(signature.unwrap()));
         let body = body.to_string();
-        let reply = http(self.ports[0], "POST", "/sign", body.as_bytes(), 10);
-        (reply.expect("a ruling"), txid)
+        http(self.ports[0], "POST", "/sign", body.as_bytes(), 10).expect("a ruling")
+    }
+
+    /// Wait until every guardian's row of this transaction passes a check.
+    #[track_caller]
+    fn until_row(&self, what: &str, txid: &str, check: impl Fn(&Candidate) -> bool) {
+        for (runtime, ..) in &self.members {
+            until(15, what, || {
+                let state = runtime.state();
+                let mut rows = state.candidates.values();
+                rows.any(|row| row.spend.tx.txid_display_hex() == txid && check(row))
+                    .then_some(())
+            });
+        }
     }
 
     #[track_caller]
@@ -998,11 +1033,55 @@ fn a_hot_spend_that_the_network_loses_is_not_sent_again() {
     let federation = script.federation(SLACK);
     *script.next.lock().unwrap() = federation.psbt(COIN, &federation.hot, HOT_FEE).1;
     federation.submit(COIN, NORMAL_PIN);
+    // `SPN-33`: a second spend of the coin is defeated by the first, and stays so.
+    thread::sleep(2 * RETRY);
+    let reply = federation.spend(COIN, NORMAL_PIN, HOT_FEE + 1, 100).0;
+    assert!(reply["accepted"].is_object(), "{reply}");
     script.until_sent_after(0);
     federation.until_settled();
     let sent = script.evict();
-    thread::sleep(5 * RETRY);
+    thread::sleep(Duration::from_secs(HOLD) + 3 * RETRY);
     assert_eq!(script.count("sendrawtransaction"), sent);
+}
+
+/// `DUR-20`: with a long delay, an Escape's window can close hours after its commitment expired.
+#[test]
+fn an_escape_is_kept_until_the_last_window_it_can_have() {
+    LONGER.set(7200);
+    let script = Script::default();
+    let rpc = backend(Arc::new(move |method, params| script.answer(method, params)));
+    let federation = Federation::prepared(rpc, 1, SLACK);
+    let runtime = &federation.members[0].0;
+    for (id, age) in [("kept", 7000), ("dropped", 7400)] {
+        let (psbt, _) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
+        let spend = Spend::decode(&psbt, &federation.vault).unwrap();
+        let candidate = Candidate::new(spend, wall() - age, true, 0);
+        runtime.state().candidates.insert(id.into(), candidate);
+    }
+    let _ = runtime.release_pass(&mut MempoolRead::default());
+    assert!(runtime.state().candidates.keys().eq(["kept"]));
+}
+
+/// Pass a transaction through the policy checks, which also derive what a guardian signs.
+fn check(runtime: &Runtime, spend: &mut Spend, role: Role) {
+    let coins: Vec<_> = spend
+        .prevouts
+        .iter()
+        .map(|output| policy_btc::rev5::Coin {
+            output: Some(output.clone()),
+            age: None,
+        })
+        .collect();
+    let rules = Rules {
+        vault: &runtime.checked.vault.script,
+        hot: &runtime.checked.hot,
+        escape: &runtime.checked.escape,
+    };
+    let verdict = spend.check(role, &rules, &coins);
+    assert!(
+        verdict.early.is_none() && verdict.late.is_none(),
+        "{verdict:?}"
+    );
 }
 
 /// Start at the same authority boundary as an ordinary due pass, with a proved cache and one
@@ -1014,17 +1093,7 @@ fn due_escape(federation: &Federation, script: &Script) -> Arc<Spend> {
     let (psbt, txid) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
     *script.next.lock().unwrap() = txid;
     let mut spend = Spend::decode(&psbt, &federation.vault).unwrap();
-    let coin = policy_btc::rev5::Coin {
-        output: Some(spend.prevouts[0].clone()),
-        age: None,
-    };
-    let rules = Rules {
-        vault: &federation.vault,
-        hot: &runtime.checked.hot,
-        escape: &runtime.checked.escape,
-    };
-    let verdict = spend.check(Role::Escape, &rules, &[coin]);
-    assert!(verdict.early.is_none() && verdict.late.is_none());
+    check(runtime, &mut spend, Role::Escape);
     let mut candidate = Candidate::new(spend, wall() + 300, true, 0);
     let peer = &federation.members[1].0.held.signing;
     candidate.partials[0].insert(1, peer.sign(&candidate.spend.digests[0]).unwrap());
@@ -1406,7 +1475,7 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
     let make = |inputs: &[(&str, u32)], n: usize, value: u64| {
         let inputs = inputs
             .iter()
-            .map(|(txid, vout)| TxInput::from_display_txid_hex(txid, *vout, 1).unwrap())
+            .map(|(txid, vout)| TxInput::from_display_txid_hex(txid, *vout, 0xffff_fffd).unwrap())
             .collect();
         let coin = TxOut {
             amount: 10_000,
@@ -1424,8 +1493,14 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
             0,
         );
         let mut psbt = PsbtV0::from_unsigned_tx(&tx);
-        for input in &mut psbt.inputs {
+        for (index, input) in psbt.inputs.iter_mut().enumerate() {
             input.witness_utxo = Some(coin.clone());
+            let script = &federation.vault.witness_script;
+            let digest = tx.bip143_sighash(index as u32, script, coin.amount, 1);
+            let mut signature = federation.user.sign(&digest.unwrap()).unwrap();
+            signature.push(1);
+            let user = federation.user.public_key();
+            input.partial_sigs.insert(user, signature);
         }
         let spend = Spend::decode(&STANDARD.encode(psbt.serialize()), &federation.vault).unwrap();
         (tx.txid_display_hex(), Arc::new(spend))
@@ -1435,6 +1510,7 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
     let (right, r) = make(&[(&common, 1)], 1, 10_000);
     let inputs = [(&*left, 0), (&*right, 0)];
     let (_, target) = make(&inputs, 1, 19_000);
+    let (_, cheaper) = make(&inputs, 1, 19_600);
     let (prior, p) = make(&inputs, 1, 19_500);
     branch.lock().unwrap().extend([left.clone(), right.clone()]);
     records.lock().unwrap().extend([
@@ -1536,6 +1612,44 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
     records.lock().unwrap().insert(common, (true, false));
     *replaced.lock().unwrap() = Some(prior);
     assert!(try_view().is_ok());
+
+    // The release itself. The guardian signs only the replacement with the higher fee.
+    let runtime = &federation.members[0].0;
+    for (spend, signed) in [(&cheaper, false), (&target, true)] {
+        let id = spend.tx.txid_display_hex();
+        let now = wall();
+        let admit = Command {
+            seen: now,
+            expiry: now + 300,
+            refresh: true,
+            present: true,
+            nonce: id.clone(),
+            key: id.clone(),
+            id: id.clone(),
+            coins: outpoints(spend),
+            fee: spend.fee,
+            size: 1000,
+            age: 1000,
+            ..runtime.command("admit")
+        };
+        let mut spend = Spend::clone(spend);
+        check(runtime, &mut spend, Role::Refresh);
+        let candidate = Candidate::new(spend, now + 300, false, 0);
+        let row = Arc::clone(&candidate.spend);
+        {
+            let mut state = runtime.state();
+            assert_eq!(state.apply(&admit, true).unwrap().code, "accepted");
+            state.authorized = Arc::clone(&history);
+            state.authorize(&candidate, Role::Refresh);
+            state.candidates.insert(id.clone(), candidate);
+        }
+        runtime.release_one(&id, &row, false).unwrap();
+        let state = runtime.state();
+        let row = &state.candidates[&id];
+        assert_eq!(row.released, signed);
+        assert_eq!(row.partials[0].contains_key(&0), signed);
+        assert_eq!(row.refusals.is_empty(), signed);
+    }
     records.lock().unwrap().remove(&right);
     assert!(
         try_view().is_err(),
@@ -1726,6 +1840,53 @@ fn live_bitcoind_a_long_scan_ends_in_a_current_cache_and_a_confirmed_escape() {
     .unwrap();
     assert_eq!(inventory.anchor.height, 173);
     assert!(inventory.coins.is_empty());
+}
+
+/// `SPN-46` and `WTC-25`, then the same for Hot spends: a transaction that no block takes holds up
+/// no later one of its coin.
+#[test]
+fn live_bitcoind_a_stuck_refresh_and_a_stuck_spend_give_way() {
+    let Some(core) = live_core() else { return };
+    core.mine(101);
+    let federation = Federation::prepared(core.address.parse().unwrap(), 2, 20);
+    federation.serve();
+    let coins = [(); 2].map(|()| core.fund(&federation.vault.script_pubkey, 0.1));
+    let coins = coins
+        .each_ref()
+        .map(|(txid, vout)| (txid.as_str(), *vout, 10_000_000));
+    core.mine(12);
+    federation.until_ready(20);
+    let pool = || core.call("", "getrawmempool", json!([]));
+    let confirm = |txid: &str| {
+        until(20, "the transaction", || {
+            (pool() == json!([txid])).then_some(())
+        });
+        core.mine(1);
+        let tx = core.call("", "getrawtransaction", json!([txid, true]));
+        assert_eq!(tx["confirmations"], 1);
+    };
+
+    let stuck = federation.refresh(coins[0], 2000);
+    federation.until_row("the first Refresh", &stuck, |row| row.settled);
+    let cheaper = federation.refresh(coins[0], 1999);
+    federation.until_row("a refusal", &cheaper, |row| !row.refusals.is_empty());
+    assert_eq!(pool(), json!([stuck]));
+    confirm(&federation.refresh(coins[0], 9000));
+
+    // Core relays no transaction that pays 5 sats. Both guardians sign it and it expires.
+    let lives = HOLD + 20 + 2;
+    let expired = wall() + lives;
+    let reply = federation.spend(coins[1], NORMAL_PIN, 5, lives).0;
+    assert!(reply["accepted"].is_object(), "{reply}");
+    let (_, stuck) = federation.psbt(coins[1], &federation.hot, 5);
+    federation.until_row("a signed spend", &stuck, |row| {
+        row.partials[0].len() == 2 && !row.refusals.is_empty()
+    });
+    until(lives, "its expiry", || (wall() > expired).then_some(()));
+    assert_eq!(pool(), json!([]));
+    let reply = federation.spend(coins[1], NORMAL_PIN, HOT_FEE, 100).0;
+    assert!(reply["accepted"].is_object(), "{reply}");
+    confirm(&federation.psbt(coins[1], &federation.hot, HOT_FEE).1);
 }
 
 fn live_core() -> Option<Core> {

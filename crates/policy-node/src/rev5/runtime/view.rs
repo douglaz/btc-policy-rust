@@ -384,6 +384,16 @@ impl View {
         self.tip == fresh.tip && self.observations == fresh.observations
     }
 
+    /// The Refresh in the mempool that the target replaces. `ReadPlan::replacement` has checked
+    /// that it is authorized and spends every input.
+    pub(super) fn resident(&self) -> Option<&Authorized> {
+        let first = Point::input(self.pinned.target.tx.inputs.first()?);
+        match self.observations.0.get(&Query::Spender(first)) {
+            Some(Fact::Spender(Some(txid))) => self.pinned.history.get(txid),
+            _ => None,
+        }
+    }
+
     pub(super) fn prepare<T>(
         rpc: &BitcoinRpcClient,
         pinned: Pinned,
