@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 ripemd.workspace = true
+rustix.workspace = true
 policy-crypto = { path = "../policy-crypto" }
 hex.workspace = true
 policy-ffi = { path = "../policy-ffi" }

@@ -20,8 +20,9 @@ pub mod wallet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -32,6 +33,8 @@ pub(crate) const OPERATOR_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// The one deadline of a quick call, from before connect to the complete reply (`WTC-4`).
 pub const QUICK_CALL: Duration = Duration::from_secs(60);
 const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
+/// The largest backend cookie (`OPR-17`).
+const COOKIE_LIMIT: usize = 4_096;
 /// What `call_trimmed` keeps of a string: more than a vault script or a hash needs in hex.
 const TRIMMED: usize = 128;
 
@@ -61,6 +64,35 @@ impl BtcError {
             self,
             Self::Network(_) | Self::HttpStatus(503, _) | Self::Rpc { code: -28, .. }
         )
+    }
+
+    /// The same failure in this program's words. The backend chose the text of a refusal, so none
+    /// of it may reach a diagnostic (`OPR-8`). The status and a code of Core's range stay.
+    fn in_own_words(self) -> Self {
+        match self {
+            Self::HttpStatus(status, _) => {
+                let reason = match status {
+                    401 | 403 => "the backend refused the credentials",
+                    503 => "the backend is too busy",
+                    _ => "the backend refused the request",
+                };
+                Self::HttpStatus(status, reason.into())
+            }
+            Self::Rpc { code, .. } => {
+                let code = if (-999..0).contains(&code) { code } else { -1 };
+                let message = match code {
+                    -5 => "not found",
+                    -8 => "a parameter was refused, or a scan is running",
+                    -25 | -26 => "the transaction was refused",
+                    -27 => "the transaction is already in the chain",
+                    -28 => "the backend is starting",
+                    _ => "the backend refused the call",
+                };
+                let message = message.into();
+                Self::Rpc { code, message }
+            }
+            other => other,
+        }
     }
 }
 
@@ -200,12 +232,20 @@ impl Drop for LongCall {
     }
 }
 
+#[derive(Clone)]
+enum Login {
+    /// The value of the authorization header.
+    Held(Zeroizing<String>),
+    /// A cookie file that is read again for each call and held for none (`OPR-17`).
+    Cookie(PathBuf),
+}
+
 /// Pure-std HTTP/1.1 Bitcoin Core JSON-RPC 1.0 client with zeroized Basic/cookie auth.
 #[derive(Clone)]
 pub struct BitcoinRpcClient {
     host_port: String,
     wallet_path: String,
-    auth_header_value: Zeroizing<String>,
+    login: Login,
     timeout: Duration,
     operator_framing: bool,
 }
@@ -227,7 +267,7 @@ impl BitcoinRpcClient {
         Self {
             host_port: host_port.into(),
             wallet_path,
-            auth_header_value: encoded,
+            login: Login::Held(encoded),
             timeout: QUICK_CALL,
             operator_framing: false,
         }
@@ -248,6 +288,18 @@ impl BitcoinRpcClient {
             .split_once(':')
             .ok_or_else(|| BtcError::Protocol("malformed .cookie file".into()))?;
         Ok(Self::with_credentials(host_port, user, pass, wallet_name))
+    }
+
+    /// The Operator's client with a private cookie file, which each call reads anew. So a restart
+    /// of Bitcoin Core during a long scan does not end the command.
+    pub fn with_cookie_file(address: SocketAddr, cookie: impl Into<PathBuf>) -> Self {
+        Self {
+            host_port: address.to_string(),
+            wallet_path: "/".into(),
+            login: Login::Cookie(cookie.into()),
+            timeout: QUICK_CALL,
+            operator_framing: true,
+        }
     }
 
     /// The same backend at the endpoint of one of its wallets.
@@ -431,26 +483,38 @@ impl BitcoinRpcClient {
     ) -> Result<Value, BtcError> {
         let batch = request.is_array();
         let payload = request.to_string();
-        let req = Zeroizing::new(format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            self.wallet_path,
-            self.host_port,
-            self.auth_header_value.as_str(),
-            payload.len(),
-            payload
-        ));
+        let login = match &self.login {
+            Login::Held(value) => Zeroizing::new(value.as_bytes().to_vec()),
+            Login::Cookie(path) => cookie_login(path)?,
+        };
+        let head = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: ",
+            self.wallet_path, self.host_port
+        );
+        let tail = format!(
+            "\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        // One allocation, so that no unwiped copy of the credential is left behind.
+        let mut req = Zeroizing::new(Vec::with_capacity(head.len() + login.len() + tail.len()));
+        for part in [head.as_bytes(), &login, tail.as_bytes()] {
+            req.extend_from_slice(part);
+        }
+        drop(login);
         stream
-            .write_all(req.as_bytes())
+            .write_all(&req)
             .map_err(|e| BtcError::Network(e.to_string()))?;
         stream
             .flush()
             .map_err(|e| BtcError::Network(e.to_string()))?;
+        drop(req);
         if !quick {
             stream.deadline = None;
         }
 
         if self.operator_framing {
-            return read_operator_reply(stream, limit.min(OPERATOR_RESPONSE_BYTES));
+            return read_operator_reply(stream, limit.min(OPERATOR_RESPONSE_BYTES))
+                .map_err(BtcError::in_own_words);
         }
 
         let mut reader = BufReader::new(stream);
@@ -534,6 +598,62 @@ impl BitcoinRpcClient {
             .map(ToOwned::to_owned)
             .ok_or_else(|| BtcError::Protocol("sendrawtransaction non-string".into()))
     }
+}
+
+/// The authorization header's value from a cookie file: one `user:password` line in a regular file
+/// that only this user can read (`OPR-16`, `OPR-17`). A file that is not there is no answer: Core
+/// removes its cookie when it stops and writes another when it starts.
+fn cookie_login(path: &Path) -> Result<Zeroizing<Vec<u8>>, BtcError> {
+    let refused = |reason: &str| {
+        let path = path.display();
+        BtcError::Protocol(format!("the cookie file {path} {reason}"))
+    };
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                BtcError::Network(format!("no cookie file {}", path.display()))
+            }
+            _ => refused(&format!("cannot be opened: {err}")),
+        })?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| refused(&format!("cannot be read: {err}")))?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(refused("must be a regular file that only its owner can read"));
+    }
+    let mut text = Zeroizing::new(vec![0; COOKIE_LIMIT + 1]);
+    let mut end = 0;
+    while end < text.len() {
+        match file.read(&mut text[end..]) {
+            Ok(0) => break,
+            Ok(count) => end += count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(refused(&format!("cannot be read: {err}"))),
+        }
+    }
+    let line = text[..end].trim_ascii();
+    if end > COOKIE_LIMIT
+        || std::str::from_utf8(line).is_err()
+        || !line.contains(&b':')
+        || line.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        return Err(refused("must hold one short user:password line"));
+    }
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    const BASIC: &[u8] = b"Basic ";
+    let mut login = Zeroizing::new(vec![0; BASIC.len() + line.len().div_ceil(3) * 4]);
+    login[..BASIC.len()].copy_from_slice(BASIC);
+    STANDARD
+        .encode_slice(line, &mut login[BASIC.len()..])
+        .expect("the buffer has the encoded size");
+    Ok(login)
 }
 
 /// Read the raw response through EOF or one byte past the cap, including the headers. This keeps
@@ -943,6 +1063,76 @@ mod tests {
 
     /// A valid block's verbose reply can pass any bound, because it repeats the script of every
     /// spent output three times.
+    #[test]
+    fn the_operators_client_reads_a_private_cookie_for_each_call_and_quotes_no_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("cookie-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let cookie = folder.join("cookie");
+        let write = |text: &[u8], mode| {
+            std::fs::write(&cookie, text).unwrap();
+            std::fs::set_permissions(&cookie, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let expected = Arc::new(Mutex::new(String::new()));
+        let shared = Arc::clone(&expected);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = vec![0; 8_192];
+                let size = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..size]).into_owned();
+                let line = format!("\r\nAuthorization: Basic {}\r\n", shared.lock().unwrap());
+                let body = if request.contains(&line) {
+                    r#"{"result":null,"error":{"code":-5,"message":"CHOSEN-BY-THE-BACKEND"}}"#
+                } else {
+                    "CHOSEN-BY-THE-BACKEND"
+                };
+                let size = body.len();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 401 No\r\nContent-Length: {size}\r\n\r\n{body}"
+                );
+            }
+        });
+        let rpc = BitcoinRpcClient::with_cookie_file(address, &cookie);
+        let call = || rpc.call("getblockcount", json!([])).unwrap_err();
+        for login in ["user:first", "user:second\n"] {
+            write(login.as_bytes(), 0o600);
+            *expected.lock().unwrap() = base64_encode(login.trim().as_bytes());
+            let error = call();
+            assert!(matches!(error, BtcError::Rpc { code: -5, .. }), "{error}");
+            assert!(!error.to_string().contains("CHOSEN"), "{error}");
+        }
+        write(b"user:other", 0o600);
+        let error = call().to_string();
+        assert!(error.contains("401") && !error.contains("CHOSEN"), "{error}");
+
+        write(&[b"user:", &[b'x'; COOKIE_LIMIT - 5][..]].concat(), 0o600);
+        assert!(call().to_string().contains("401"), "exactly the cap");
+        for (text, mode) in [
+            (&[b"user:", &[b'x'; COOKIE_LIMIT - 4][..]].concat()[..], 0o600),
+            (b"user:other", 0o640),
+            (b"nocolon", 0o600),
+            (b"user:a\nb", 0o600),
+            (b"user:\xff", 0o600),
+        ] {
+            write(text, mode);
+            assert!(matches!(call(), BtcError::Protocol(_)), "{text:?}");
+        }
+        let link = folder.join("link");
+        std::os::unix::fs::symlink(&cookie, &link).unwrap();
+        write(b"user:other", 0o600);
+        let linked = BitcoinRpcClient::with_cookie_file(address, &link);
+        let refused = linked.call("getblockcount", json!([])).unwrap_err();
+        assert!(matches!(refused, BtcError::Protocol(_)), "{refused}");
+        std::fs::remove_file(&cookie).unwrap();
+        // Bitcoin Core is between two starts.
+        assert!(call().unanswered());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn a_trimmed_reply_is_bounded_by_what_it_keeps() {
         let long = "ab".repeat(50_000);
