@@ -374,6 +374,13 @@ fn a_wallet_that_does_not_answer_holds_up_no_walk_and_is_asked_ever_less_often()
     guardian.import();
     assert_eq!((guardian.served(), world.count("start")), (true, 1));
 
+    // It has one refresh for that, whatever the tip does meanwhile.
+    for scans in [1, 2] {
+        world.mine(&VAULT, vec![]);
+        guardian.pass();
+        assert_eq!(world.count("start"), scans);
+    }
+
     // The wallet imports well and never lists its coins.
     world.fail(|method, _| (method == "listunspent").then(|| lost().unwrap()));
     world.mine(&VAULT, vec![]);

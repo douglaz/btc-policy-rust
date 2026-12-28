@@ -310,6 +310,9 @@ pub struct Refresher<C> {
     served: bool,
     /// The cache matches the tip of the last successful tip read.
     current: bool,
+    /// A walk has failed since the cache was last at the tip. The first one alone may wait for the
+    /// wallet (`WTC-6`).
+    failed: bool,
 }
 
 /// Where the refresher puts what it learns: its report, the cache in service, and whether the
@@ -328,6 +331,7 @@ impl<C: Pending> Refresher<C> {
             cache: None,
             served: false,
             current: false,
+            failed: false,
         }
     }
 
@@ -376,6 +380,7 @@ impl<C: Pending> Refresher<C> {
                 Err(error) => say(format!("WARNING: unusable full scan: {error}")),
             }
         }
+        self.failed &= !self.current;
         self.current = false;
         let Ok(tip) = tip(backend) else {
             publish(self.sync(), None, false);
@@ -435,9 +440,14 @@ impl<C: Pending> Refresher<C> {
             .and_then(|base| self.walk(backend, &tip, base.clone()));
         // Without a cache to walk from, or after a walk that was discarded whole, only a scan
         // helps for certain. The next refresh tries the walk again while it runs. A usable wallet
-        // that was asked just now has until then to make the scan needless.
-        if walked.is_err() && self.scanned.is_none() && !asked {
-            self.scan.want(backend);
+        // that was asked just now has until then to make the scan needless, once: neither a later
+        // failure nor a newer tip renews that wait.
+        if walked.is_err() {
+            let waits = asked && !self.failed;
+            self.failed = true;
+            if self.scanned.is_none() && !waits {
+                self.scan.want(backend);
+            }
         }
         match walked {
             // The wallet work can find that a repair is due while the walk is under way.
