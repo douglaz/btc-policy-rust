@@ -609,15 +609,7 @@ dependencies = [
 name = "policy-verify"
 version = "0.1.0"
 dependencies = [
- "hex",
- "policy-btc",
- "policy-crypto",
  "policy-fed",
- "policy-ffi",
- "policy-operator",
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]
