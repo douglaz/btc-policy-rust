@@ -438,6 +438,16 @@ impl<C: Pending> Refresher<C> {
         let walked = base
             .ok_or_else(|| bad("no cache"))
             .and_then(|base| self.walk(backend, &tip, base.clone()));
+        // The wallet can have answered during a failed walk too. While that tip is still active, its
+        // coins need neither a scan nor another walk.
+        if walked.is_err()
+            && !self.wallet.replacing()
+            && tip.active(backend).is_ok_and(|active| active)
+            && self.adopt(&tip)
+        {
+            publish(self.sync(), self.cache.as_ref(), self.served);
+            return (vec![], false);
+        }
         // Without a cache to walk from, or after a walk that was discarded whole, only a scan
         // helps for certain. The next refresh tries the walk again while it runs. A usable wallet
         // that was asked just now has until then to make the scan needless, once: neither a later

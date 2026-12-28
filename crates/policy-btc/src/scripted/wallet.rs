@@ -352,6 +352,30 @@ fn a_new_guardian_repairs_the_wallet_that_an_earlier_one_left() {
 }
 
 #[test]
+fn an_answer_that_comes_during_a_failed_walk_needs_no_scan() {
+    let (world, _) = old_coins(true);
+    let mut guardian = Guardian::new(&world);
+    guardian.run(102);
+    guardian.import();
+    // The first failed walk uses up the one wait for the wallet.
+    world.mine(&VAULT, vec![]);
+    world.fail(|method, _| (method == "getblock").then(|| lost().unwrap()));
+    guardian.pass();
+    world.mine(&VAULT, vec![]);
+    let (mut worker, shared) = (importer(&guardian), Rc::downgrade(&world));
+    world.fail(move |method, _| {
+        (method == "getblock").then(|| {
+            let world = shared.upgrade().unwrap();
+            while worker.pass(&world, &mut |_| ()) {}
+            lost().unwrap()
+        })
+    });
+    guardian.pass();
+    assert!(guardian.served(), "{:?}", guardian.said);
+    assert_eq!((guardian.state(), world.count("start")), (SyncState::Ready, 1));
+}
+
+#[test]
 fn a_wallet_that_does_not_answer_holds_up_no_walk_and_is_asked_ever_less_often() {
     let (world, _) = old_coins(true);
     let mut guardian = Guardian::new(&world);

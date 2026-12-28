@@ -192,7 +192,11 @@ impl Backend for Rc<World> {
 impl World {
     fn reply(&self, method: &str, params: Value) -> Result<Value, BtcError> {
         self.calls.borrow_mut().push(format!("{method} {params}"));
-        if let Some(answer) = (self.fault.borrow_mut())(method, &params) {
+        // A fault may make calls of its own, which meet no fault.
+        let mut fault = self.fault.replace(Box::new(|_, _| None));
+        let answer = fault(method, &params);
+        *self.fault.borrow_mut() = fault;
+        if let Some(answer) = answer {
             return answer;
         }
         let chain = self.chain.borrow();
