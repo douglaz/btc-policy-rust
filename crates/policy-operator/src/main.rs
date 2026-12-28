@@ -4,14 +4,14 @@ use policy_btc::psbt::PsbtV0;
 use policy_btc::BitcoinRpcClient;
 use policy_fed::PeerEndpoint;
 use policy_ffi::TxOut;
+use policy_operator::recover::{self, At};
 use policy_operator::watch::snapshot_vault;
 use policy_operator::workflow::{plan_escape_with_optional_cpfp, SpendInputRef};
 use policy_operator::{escape_warning, federation_status, plan_recovery, verify_descriptor_backup_file};
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
@@ -25,13 +25,21 @@ fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
         .collect()
 }
 
-/// An interrupted `watch` exits 1 and says what it leaves behind (`OPR-50`).
-fn exit_on_interrupt(scanning: Arc<AtomicBool>) -> std::io::Result<()> {
+/// An interrupted `watch` or `recover` exits 1 and says what it leaves behind (`OPR-50`).
+fn exit_on_interrupt(at: Arc<Mutex<At>>) -> std::io::Result<()> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     std::thread::spawn(move || {
         if signals.forever().next().is_some() {
-            eprintln!("interrupted: the vault's coins were not read, nothing was written or sent");
-            if scanning.load(Ordering::Acquire) {
+            let at = *at.lock().expect("the command's place");
+            eprintln!(
+                "interrupted: {}",
+                match at {
+                    At::Writing =>
+                        "the file of --out may exist, and a broadcast that was asked for may have been sent",
+                    _ => "the vault's coins were not read, nothing was written or sent",
+                }
+            );
+            if at == At::Scanning {
                 eprintln!(
                     "Bitcoin Core may still be finishing this program's full scan. Its result is \
                      lost. A later run waits for it to end, then starts its own."
@@ -61,6 +69,15 @@ fn print_usage() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    if raw.first().is_some_and(|name| name == "recover") {
+        let at = Arc::new(Mutex::new(At::Reading));
+        exit_on_interrupt(Arc::clone(&at))?;
+        let status = recover::run(&raw[1..], &mut std::io::stdout(), &mut std::io::stderr(), &|now| {
+            *at.lock().expect("the command's place") = now;
+        });
+        std::process::exit(status.into());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage();
@@ -159,15 +176,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some([host, cookie]) => Some(BitcoinRpcClient::from_cookie_file(host, cookie, None)?),
                 _ => None,
             };
-            let scanning = Arc::new(AtomicBool::new(false));
-            exit_on_interrupt(Arc::clone(&scanning))?;
+            let at = Arc::new(Mutex::new(At::Reading));
+            exit_on_interrupt(Arc::clone(&at))?;
             let snap = snapshot_vault(
                 threshold,
                 &peers,
                 &backup,
                 rpc.as_ref(),
                 Duration::from_secs(5),
-                &scanning,
+                &|now| *at.lock().expect("the command's place") = now,
             );
             println!("{}", serde_json::to_string_pretty(&snap)?);
             // Coins that were asked for and not read are a refusal (`OPR-82`).

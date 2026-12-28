@@ -6,6 +6,7 @@
 //! The dust thresholds and the block-based BIP-68 check are Lean's, through `policy-ffi`.
 
 mod independence;
+pub mod recover;
 pub mod watch;
 pub mod workflow;
 

@@ -30,6 +30,11 @@ pub fn size_limit(name: &str) -> Option<usize> {
 
 /// Read a regular file of at most `limit` bytes. The size is judged before the content.
 pub fn read_public_file(path: &Path, limit: usize) -> Result<String, String> {
+    String::from_utf8(read_public_bytes(path, limit)?).map_err(|_| "artifact is not UTF-8".into())
+}
+
+/// The same for a file that need not be text.
+pub fn read_public_bytes(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let regular = |metadata: std::io::Result<std::fs::Metadata>| match metadata {
@@ -54,7 +59,7 @@ pub fn read_public_file(path: &Path, limit: usize) -> Result<String, String> {
     if bytes.len() > limit {
         return Err(format!("artifact exceeds its size limit of {limit} bytes"));
     }
-    String::from_utf8(bytes).map_err(|_| "artifact is not UTF-8".into())
+    Ok(bytes)
 }
 
 /// Read one file of a ceremony folder under the limit of its name.

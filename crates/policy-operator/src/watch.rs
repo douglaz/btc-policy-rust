@@ -4,14 +4,14 @@
 //! Polls guardian `/healthz` states and Bitcoin Core's confirmed vault coins to report fleet
 //! quorum health, Lockdown alerts, and the vault balance.
 
+use crate::recover::At;
 use crate::{escape_warning, federation_status, DescriptorBackup, OperatorError};
-use policy_btc::inventory::{Reader, Stage};
+use policy_btc::inventory::Reader;
 use policy_btc::rev5::Vault;
 use policy_btc::scan::Limits;
 use policy_btc::BitcoinRpcClient;
 use policy_fed::PeerEndpoint;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,11 +26,11 @@ pub struct WatchSnapshot {
 }
 
 /// The confirmed coins of the backup's vault, however long the full scan takes (`OPR-50`,
-/// `OPR-82`). `scanning` says whether Bitcoin Core may be running a scan of this program.
+/// `OPR-82`). `at` is told whether Bitcoin Core may be running a scan of this program.
 fn vault_coins(
     backup: &DescriptorBackup,
     rpc: &BitcoinRpcClient,
-    scanning: &AtomicBool,
+    at: &dyn Fn(At),
 ) -> Result<(usize, u64), OperatorError> {
     let vault = Vault::parse(&backup.vault_descriptor)
         .map_err(|_| OperatorError::InvalidBackup("unknown vault descriptor form".into()))?;
@@ -45,7 +45,7 @@ fn vault_coins(
         },
         limits: Limits::FIXED,
         say: &mut |text| eprintln!("{text}"),
-        stage: &|stage| scanning.store(stage == Stage::Scanning, Ordering::Release),
+        stage: &|stage| at(stage.into()),
     }
     .read()
     .map_err(|error| OperatorError::Io(error.to_string()))?;
@@ -64,9 +64,9 @@ pub fn snapshot_vault(
     backup: &DescriptorBackup,
     rpc: Option<&BitcoinRpcClient>,
     timeout: Duration,
-    scanning: &AtomicBool,
+    at: &dyn Fn(At),
 ) -> WatchSnapshot {
-    let coins = rpc.map(|rpc| vault_coins(backup, rpc, scanning));
+    let coins = rpc.map(|rpc| vault_coins(backup, rpc, at));
     let statuses = federation_status(peers, timeout);
     let mut online = 0usize;
     let mut locked = 0usize;

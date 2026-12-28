@@ -1,0 +1,661 @@
+//! `recover plan` and `recover finalize` (`OPR-72` to `OPR-76`): the way out of a vault with two of
+//! its three recovery keys and a Bitcoin Core, when every guardian and the coordinator are gone.
+//!
+//! No private key enters this program. The holders sign the artifact of `plan` elsewhere, and
+//! `finalize` checks what comes back against the descriptor and the chain. It never asks a guardian.
+
+use crate::rev5::{create_file, Backup};
+use policy_btc::address::{address_of, script_of};
+use policy_btc::inventory::{split_outpoint, Evidence, Inventory, Reader, Stage};
+use policy_btc::recovery::Funds;
+use policy_btc::rev5::Vault;
+use policy_btc::scan::Limits;
+use policy_btc::{BitcoinRpcClient, BtcError};
+use policy_crypto::sha256;
+use policy_fed::rev5::{artifact_json, read_public_bytes, read_public_file, trimmed, MAX_BODY, REVISION};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::io::{ErrorKind, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+/// The largest PSBT file: 64 MiB of previous transactions in base64, with room for the rest.
+const PSBT_LIMIT: usize = 96 << 20;
+/// The confirmations that a coinbase output needs before a block can spend it.
+const COINBASE_MATURITY: u64 = 100;
+
+pub const USAGE: &str = "\
+Usage:
+  btc-policy-operator-rs recover plan (--sealed <DIR> | --backup <descriptor-backup.json>)
+    --core <IP:PORT> --core-auth <PATH> --to <ADDRESS> --out <NEW_PATH> [--coin <TXID:VOUT> ...]
+  btc-policy-operator-rs recover finalize (--sealed <DIR> | --backup <descriptor-backup.json>)
+    --core <IP:PORT> --core-auth <PATH> --psbt <PATH> --out <NEW_PATH> [--broadcast yes]
+";
+
+const HELP: &str = "
+Recovery moves a vault's coins with two of its three recovery keys. It needs the descriptor backup,
+those keys and your own Bitcoin Core: no guardian, no coordinator and no PIN.
+
+`plan` reads the vault's confirmed coins, reports when each one matures, and writes one payment of
+them to --to as an unsigned PSBT. It refuses if a coin that it would spend is immature. --coin names
+the coins to spend. Without it, `plan` spends all of them.
+
+Two recovery-key holders sign the PSBT, each on their own machine. This program takes no key. Before
+signing, each holder checks with their own descriptor backup and their own Bitcoin Core that every
+input is a coin of the vault, that the payment goes to the address you told them by another way, and
+that there is no other payment.
+
+`finalize` checks that the PSBT is exactly a Recovery of this vault's unspent coins, writes the final
+transaction to --out as hexadecimal, and asks Bitcoin Core whether its mempool would take it. It sends
+the transaction only with --broadcast yes.
+
+--core-auth is a file with one user:password line, such as Bitcoin Core's .cookie, that only you can
+read. The scan of a public chain can take long. You can stop it at any time.
+
+A vault that this program's live commands cannot operate, such as one of an older revision, also
+leaves this way as each coin matures. It cannot be rotated.
+
+If you were coerced, follow this order (OPS-11 to OPS-16). First cut the power of the coordinator.
+Do nothing while you may still be captive. Once you are safe, verify Lockdown with /healthz of every
+guardian and with nothing else. Do not send anything through a relay that may be hostile.
+";
+
+/// Why a command stops. The two kinds have their own exit statuses (`OPR-4`).
+#[derive(Debug)]
+pub enum Stop {
+    Usage(String),
+    Refused(String),
+}
+
+impl From<String> for Stop {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(reason: &str) -> Self {
+        Self::Refused(reason.into())
+    }
+}
+
+/// Where a command is, for the message of an interrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    Reading,
+    Scanning,
+    /// The chain is read. From here on a file can exist and a transaction can be sent.
+    Writing,
+}
+
+impl From<Stage> for At {
+    fn from(stage: Stage) -> Self {
+        match stage {
+            Stage::Scanning => Self::Scanning,
+            Stage::Reading => Self::Reading,
+        }
+    }
+}
+
+/// The arguments after `recover`. Returns the exit status.
+pub fn run(
+    args: &[OsString],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    at: &dyn Fn(At),
+) -> u8 {
+    let written = match command(args, out, err, at) {
+        Ok(()) => return 0,
+        Err(Stop::Usage(reason)) => (2, write!(err, "{reason}\n{USAGE}")),
+        Err(Stop::Refused(reason)) => (1, writeln!(err, "refused: {reason}")),
+    };
+    // There is nowhere left to report that standard error is closed.
+    let _ = written.1.and_then(|()| err.flush());
+    written.0
+}
+
+fn command(
+    args: &[OsString],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    at: &dyn Fn(At),
+) -> Result<(), Stop> {
+    let usage = |reason: &str| Stop::Usage(reason.into());
+    let (name, rest) = args
+        .split_first()
+        .ok_or_else(|| usage("recover needs plan or finalize"))?;
+    if name == "--help" || rest.iter().any(|arg| arg == "--help") {
+        return say(out, &format!("{USAGE}{HELP}"));
+    }
+    let plan = match name.to_str() {
+        Some("plan") => true,
+        Some("finalize") => false,
+        _ => return Err(usage("recover is `recover plan` or `recover finalize`")),
+    };
+    let own: &[&str] = if plan {
+        &["--to", "--coin"]
+    } else {
+        &["--psbt", "--broadcast"]
+    };
+    let args = Args::read(rest, own)?;
+    let source = match (args.path("--sealed"), args.path("--backup")) {
+        (Some(folder), None) => Source::Sealed(folder),
+        (None, Some(file)) => Source::Backup(file),
+        _ => return Err(usage("give either --sealed or --backup")),
+    };
+    let core = args.need("--core")?;
+    let core = core
+        .to_str()
+        .and_then(|text| text.parse::<SocketAddr>().ok())
+        .filter(|address| address.port() != 0)
+        .ok_or_else(|| usage("--core is IP:PORT, or [IP]:PORT for IPv6"))?;
+    let shared = Shared {
+        source,
+        core,
+        cookie: args.need("--core-auth")?.into(),
+        file: args.need("--out")?.into(),
+    };
+    if plan {
+        let to = args.need("--to")?;
+        let to = to.to_str().ok_or_else(|| usage("--to is an address"))?;
+        let mut chosen = BTreeSet::new();
+        for coin in args.all("--coin") {
+            let coin = coin.to_str().and_then(outpoint);
+            let coin = coin.ok_or_else(|| usage("--coin is TXID:VOUT"))?;
+            if !chosen.insert(coin) {
+                return Err(usage("--coin names one coin twice"));
+            }
+        }
+        shared.plan(to, &chosen, out, err, at)
+    } else {
+        let send = match args.all("--broadcast").next() {
+            None => false,
+            Some(value) if value == "yes" => true,
+            Some(_) => return Err(usage("--broadcast takes only yes")),
+        };
+        shared.finalize(Path::new(args.need("--psbt")?), send, out, err, at)
+    }
+}
+
+/// The outpoint in Bitcoin Core's spelling.
+fn outpoint(text: &str) -> Option<String> {
+    let (txid, vout) = split_outpoint(text)?;
+    let hexadecimal = txid.len() == 64 && txid.bytes().all(|byte| byte.is_ascii_hexdigit());
+    hexadecimal.then(|| format!("{}:{vout}", txid.to_ascii_lowercase()))
+}
+
+struct Args<'a>(Vec<(&'static str, &'a OsString)>);
+
+impl<'a> Args<'a> {
+    fn read(args: &'a [OsString], own: &[&'static str]) -> Result<Self, Stop> {
+        const SHARED: [&str; 5] = ["--sealed", "--backup", "--core", "--core-auth", "--out"];
+        let mut read: Vec<(&str, &OsString)> = Vec::new();
+        for pair in args.chunks(2) {
+            let known = SHARED.iter().chain(own).find(|name| pair[0] == **name);
+            // The argument is not repeated: it may hold any bytes.
+            let name = *known.ok_or_else(|| Stop::Usage("unknown argument".into()))?;
+            let [_, value] = pair else {
+                return Err(Stop::Usage(format!("{name} needs a value")));
+            };
+            if name != "--coin" && read.iter().any(|(seen, _)| *seen == name) {
+                return Err(Stop::Usage(format!("{name} is given twice")));
+            }
+            read.push((name, value));
+        }
+        Ok(Self(read))
+    }
+
+    fn all(&self, name: &'a str) -> impl Iterator<Item = &'a OsString> + '_ {
+        let rows = self.0.iter();
+        rows.filter(move |(given, _)| *given == name)
+            .map(|(_, value)| *value)
+    }
+
+    fn need(&self, name: &'static str) -> Result<&'a OsString, Stop> {
+        let missing = || Stop::Usage(format!("{name} is missing"));
+        self.all(name).next().ok_or_else(missing)
+    }
+
+    fn path(&self, name: &'static str) -> Option<PathBuf> {
+        self.all(name).next().map(PathBuf::from)
+    }
+}
+
+/// Write to one of the command's streams. A lost line is a failure (`OPR-4`).
+fn say(stream: &mut dyn Write, text: &str) -> Result<(), Stop> {
+    let written = stream.write_all(text.as_bytes());
+    let written = written.and_then(|()| stream.flush());
+    written.map_err(|err| Stop::Refused(format!("the output cannot be written: {err}")))
+}
+
+enum Source {
+    Sealed(PathBuf),
+    Backup(PathBuf),
+}
+
+/// What Recovery needs from the cold artifacts.
+struct Cold {
+    vault: Vault,
+    network: String,
+}
+
+impl Source {
+    fn read(&self) -> Result<Cold, String> {
+        let (descriptor, network) = match self {
+            Self::Backup(file) => {
+                let backup = read_backup(file)?;
+                (backup.vault_descriptor, backup.network)
+            }
+            Self::Sealed(folder) => sealed(folder)?,
+        };
+        if !["bitcoin", "signet", "regtest"].contains(&network.as_str()) {
+            return Err("the network is not bitcoin, signet or regtest".into());
+        }
+        let vault = Vault::parse_cold(&descriptor)?;
+        Ok(Cold { vault, network })
+    }
+}
+
+fn read_backup(file: &Path) -> Result<Backup, String> {
+    let name = file.display();
+    let text = read_public_file(file, MAX_BODY).map_err(|err| format!("{name}: {err}"))?;
+    artifact_json(&text).map_err(|err| format!("{name}: {err}"))
+}
+
+/// The descriptor and the network of a sealed set of revision 4 or 5 (`OPR-12`). Every copy of either
+/// that the set holds must agree. A rule that Recovery does not need is not applied, so that no such
+/// rule can close the last way out.
+fn sealed(folder: &Path) -> Result<(String, String), String> {
+    let read = |name: &str| {
+        let text = read_public_file(&folder.join(name), MAX_BODY);
+        text.map_err(|err| format!("{name}: {err}"))
+    };
+    let manifest: Map<String, Value> = serde_json::from_str(&read("manifest.json")?)
+        .map_err(|_| "manifest.json is not a JSON object")?;
+    match manifest.get("protocol_version").and_then(Value::as_u64) {
+        Some(revision) if (4..=u64::from(REVISION)).contains(&revision) => {}
+        Some(1..=3) => return Err("no vault was sealed at manifest revision 1, 2 or 3".into()),
+        _ => return Err("manifest.json has no revision that this program knows".into()),
+    }
+    let descriptor = trimmed(&read("descriptor.txt")?).to_owned();
+    let wallet = hex::encode(sha256(descriptor.as_bytes()));
+    if trimmed(&read("wallet-id.txt")?) != wallet {
+        return Err("wallet-id.txt is not the identity of descriptor.txt".into());
+    }
+    let mut networks = BTreeSet::new();
+    let mut agrees = true;
+    for (name, own) in [("vault_descriptor", &descriptor), ("wallet_id", &wallet)] {
+        agrees &= manifest.get(name).is_none_or(|value| value == own);
+    }
+    if let Some(network) = manifest.get("network") {
+        networks.insert(network.as_str().unwrap_or_default().to_owned());
+    }
+    let backup = folder.join("descriptor-backup.json");
+    match backup.symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        _ => {
+            let backup = read_backup(&backup)?;
+            agrees &= backup.vault_descriptor == descriptor;
+            networks.insert(backup.network);
+        }
+    }
+    let lock = manifest.get("recovery_timelock");
+    let vault = Vault::parse_cold(&descriptor)?;
+    agrees &= lock.is_none_or(|lock| *lock == vault.recovery_lock);
+    let network = networks.pop_first().ok_or("the sealed set names no network")?;
+    if !agrees || !networks.is_empty() {
+        return Err("the files of the sealed set name different vaults or networks".into());
+    }
+    Ok((descriptor, network))
+}
+
+/// When a coin can be spent by a Recovery, from the evidence of one accepted tip.
+struct Maturity {
+    due: u64,
+    wait: u64,
+    /// Blocks that a coinbase output still needs.
+    blocks: u64,
+}
+
+impl Maturity {
+    fn ready(&self) -> bool {
+        self.wait == 0 && self.blocks == 0
+    }
+}
+
+struct Chain {
+    inventory: Inventory,
+    evidence: Evidence,
+    /// How long the vault's lock lasts, in seconds.
+    lasts: u64,
+}
+
+impl Chain {
+    /// `OPR-62`: the lock of a coin counts from the median time past of the block before its own.
+    fn maturity(&self, point: &str) -> Maturity {
+        let proof = &self.evidence.proofs[point];
+        let due = proof.since + self.lasts;
+        let confirmations = self.inventory.anchor.height + 1 - self.inventory.coins[point].height;
+        Maturity {
+            due,
+            wait: due.saturating_sub(self.evidence.time),
+            blocks: if proof.coinbase {
+                COINBASE_MATURITY.saturating_sub(confirmations)
+            } else {
+                0
+            },
+        }
+    }
+
+    /// One line for each coin of the vault, and the earliest maturity of them all.
+    fn report(&self, spent: &BTreeSet<String>) -> String {
+        let mut text = format!(
+            "tip: height {}, median time past {}\n",
+            self.inventory.anchor.height, self.evidence.time
+        );
+        for (point, coin) in &self.inventory.coins {
+            let maturity = self.maturity(point);
+            let state = if maturity.wait > 0 {
+                format!("matures in {}", duration(maturity.wait))
+            } else if maturity.blocks > 0 {
+                format!("a coinbase output, {} blocks too young", maturity.blocks)
+            } else {
+                "mature".into()
+            };
+            let mark = if spent.contains(point) {
+                ", spent here"
+            } else {
+                ""
+            };
+            text += &format!(
+                "coin {point}: {} sat, height {}, due at median time past {}: {state}{mark}\n",
+                coin.amount, coin.height, maturity.due
+            );
+        }
+        let points = self.inventory.coins.keys();
+        if let Some(first) = points.map(|point| self.maturity(point)).min_by_key(|m| m.due) {
+            text += &format!(
+                "earliest maturity: median time past {}, {}\n",
+                first.due,
+                match first.wait {
+                    0 => "reached".into(),
+                    wait => format!("in {}", duration(wait)),
+                }
+            );
+        }
+        text
+    }
+
+    /// Refuse an attempt that the network would reject as premature (`OPR-72`).
+    fn refuse_immature(&self, spent: &BTreeSet<String>) -> Result<(), Stop> {
+        let waiting: Vec<_> = spent
+            .iter()
+            .map(|point| self.maturity(point))
+            .filter(|maturity| !maturity.ready())
+            .collect();
+        let Some(last) = waiting.iter().map(|maturity| maturity.wait).max() else {
+            return Ok(());
+        };
+        let when = if last > 0 {
+            format!("the last of them matures in {} of chain time", duration(last))
+        } else {
+            "a coinbase output needs 100 confirmations".into()
+        };
+        Err(Stop::Refused(format!(
+            "{} of the {} coins to spend are immature, and {when}. Nothing was written. Wait, or spend \
+             only mature coins of the report above: name each one with --coin",
+            waiting.len(),
+            spent.len()
+        )))
+    }
+}
+
+fn duration(secs: u64) -> String {
+    let (days, hours, minutes) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
+    format!("{secs} s ({days} d {hours} h {minutes} min)")
+}
+
+/// The lines of the report for a payment.
+fn payment(tx: &policy_btc::tx::BitcoinTx, fee: u64, cold: &Cold) -> String {
+    let output = &tx.outputs[0];
+    let to = address_of(&output.script_pubkey, &cold.network)
+        .unwrap_or_else(|| format!("script {}", hex::encode(&output.script_pubkey)));
+    format!(
+        "recovery {}: {} inputs, version {}, sequence {}\n  pays {} sat to {to}\n  fee {fee} sat\n",
+        tx.txid_display_hex(),
+        tx.inputs.len(),
+        tx.version,
+        cold.vault.recovery_lock,
+        output.amount,
+    )
+}
+
+struct Shared {
+    source: Source,
+    core: SocketAddr,
+    cookie: PathBuf,
+    file: PathBuf,
+}
+
+impl Shared {
+    fn client(&self) -> BitcoinRpcClient {
+        BitcoinRpcClient::with_cookie_file(self.core, &self.cookie)
+    }
+
+    /// Refuse a used path before a scan that can take hours. The file is still created exclusively.
+    fn refuse_used_path(&self) -> Result<(), Stop> {
+        let parent = self.file.parent().filter(|path| !path.as_os_str().is_empty());
+        if !parent.unwrap_or(Path::new(".")).is_dir() {
+            return Err("the folder of --out does not exist".into());
+        }
+        if self.file.symlink_metadata().is_ok() {
+            return Err("--out exists already, and this program replaces no file".into());
+        }
+        Ok(())
+    }
+
+    fn write(&self, text: &str) -> Result<(), Stop> {
+        create_file(&self.file, text)
+            .map_err(|err| Stop::Refused(format!("--out cannot be written: {err}")))
+    }
+
+    fn plan(
+        &self,
+        to: &str,
+        chosen: &BTreeSet<String>,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+        at: &dyn Fn(At),
+    ) -> Result<(), Stop> {
+        let cold = self.source.read()?;
+        let script = script_of(to, &cold.network)?;
+        self.refuse_used_path()?;
+        let (chain, rate) = read_chain(&self.client(), &cold, err, at, |reader| {
+            let keep = |point: &str| chosen.is_empty() || chosen.contains(point);
+            let found = reader.prove(&keep)?;
+            Ok((found, reader.fee_rate()?))
+        })?;
+        let spent: BTreeSet<String> = if chosen.is_empty() {
+            chain.inventory.coins.keys().cloned().collect()
+        } else {
+            chosen.clone()
+        };
+        if spent.is_empty() {
+            return Err("the vault holds no confirmed coin".into());
+        }
+        if let Some(point) = spent
+            .iter()
+            .find(|point| !chain.inventory.coins.contains_key(*point))
+        {
+            return Err(Stop::Refused(format!(
+                "--coin {point} is not an unspent confirmed coin of this vault"
+            )));
+        }
+        say(out, &chain.report(&spent))?;
+        chain.refuse_immature(&spent)?;
+        let mut coins: Vec<_> = spent
+            .iter()
+            .map(|point| Funds {
+                point: point.clone(),
+                amount: chain.inventory.coins[point].amount,
+                parent: chain.evidence.proofs[point]
+                    .parent
+                    .clone()
+                    .expect("the parent of a chosen coin"),
+            })
+            .collect();
+        // Canonical order: by transaction, then by the number of the output.
+        coins.sort_by(|a, b| split_outpoint(&a.point).cmp(&split_outpoint(&b.point)));
+        let (psbt, tx, fee) = cold
+            .vault
+            .compose_recovery(&coins, &script, rate)
+            .map_err(|reason| format!("{reason}. Choose other coins with --coin"))?;
+        at(At::Writing);
+        self.write(&(psbt.to_base64() + "\n"))?;
+        say(
+            out,
+            &format!(
+                "{}wrote the unsigned PSBT. Two recovery-key holders sign it, then run recover finalize.\n\
+                 Tell each holder the address by another way than this file.\n",
+                payment(&tx, fee, &cold)
+            ),
+        )
+    }
+
+    fn finalize(
+        &self,
+        psbt: &Path,
+        send: bool,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+        at: &dyn Fn(At),
+    ) -> Result<(), Stop> {
+        let cold = self.source.read()?;
+        self.refuse_used_path()?;
+        // The artifact alone is judged first, so that a bad one costs no scan.
+        let bytes = read_public_bytes(psbt, PSBT_LIMIT).map_err(|err| format!("--psbt: {err}"))?;
+        let signed = cold
+            .vault
+            .finalize_recovery(&bytes)
+            .map_err(|reason| format!("the PSBT is not a signed Recovery of this vault: {reason}"))?;
+        let chain = read_chain(&self.client(), &cold, err, at, |reader| {
+            reader.prove(&|_| false).map(|found| (found, ()))
+        })?
+        .0;
+        let coins: BTreeMap<_, _> = signed.coins.iter().cloned().collect();
+        for (index, (point, amount)) in signed.coins.iter().enumerate() {
+            match chain.inventory.coins.get(point) {
+                Some(coin) if coin.amount == *amount => {}
+                _ => {
+                    return Err(Stop::Refused(format!(
+                        "input {index} is not an unspent confirmed coin of this vault"
+                    )))
+                }
+            }
+        }
+        let spent = coins.into_keys().collect();
+        say(out, &chain.report(&spent))?;
+        chain.refuse_immature(&spent)?;
+        at(At::Writing);
+        let raw = hex::encode(signed.tx.serialize_wire());
+        // On disk first, so that the exact bytes outlive a broadcast whose answer is lost.
+        self.write(&format!("{raw}\n"))?;
+        let txid = signed.tx.txid_display_hex();
+        let report = payment(&signed.tx, signed.fee, &cold);
+        say(out, &format!("{report}wrote the final transaction.\n"))?;
+        let sender = Sender(self.client());
+        sender.test(&txid, &raw)?;
+        if !send {
+            return say(
+                out,
+                "Bitcoin Core would take it. Nothing was sent: that needs --broadcast yes.\n",
+            );
+        }
+        sender.send(&txid, &raw)?;
+        say(out, "sent: Bitcoin Core took the transaction into its mempool.\n")
+    }
+}
+
+/// Read the vault's coins with their evidence, and what else belongs to the same run.
+fn read_chain<T>(
+    client: &BitcoinRpcClient,
+    cold: &Cold,
+    err: &mut dyn Write,
+    at: &dyn Fn(At),
+    read: impl FnOnce(
+        &mut Reader<'_, BitcoinRpcClient>,
+    ) -> Result<((Inventory, Evidence), T), BtcError>,
+) -> Result<(Chain, T), Stop> {
+    let mut lost = None;
+    let result = read(&mut Reader {
+        backend: client,
+        script: &cold.vault.script.script_pubkey,
+        network: &cold.network,
+        limits: Limits::FIXED,
+        say: &mut |line| lost = say(err, &format!("{line}\n")).err().or(lost.take()),
+        stage: &|stage| at(stage.into()),
+    });
+    let ((inventory, evidence), more) = result.map_err(|error| error.to_string())?;
+    if let Some(stop) = lost {
+        return Err(stop);
+    }
+    let chain = Chain {
+        inventory,
+        evidence,
+        lasts: cold.vault.recovery_wait(),
+    };
+    Ok((chain, more))
+}
+
+/// The one client that can change anything (`OPR-75`). The chain reader has another, and never
+/// calls these two methods.
+struct Sender(BitcoinRpcClient);
+
+impl Sender {
+    fn test(&self, txid: &str, raw: &str) -> Result<(), Stop> {
+        let kept = "The final transaction is in --out and nothing was sent";
+        let reply = self.0.call("testmempoolaccept", json!([[raw]]));
+        let reply = reply.map_err(|error| format!("the mempool test failed: {error}. {kept}"))?;
+        let row = &reply[0];
+        if reply.as_array().map(Vec::len) != Some(1) || row["txid"] != txid {
+            return Err(format!("the mempool test answered for another transaction. {kept}").into());
+        }
+        if row["allowed"] == true {
+            return Ok(());
+        }
+        // Bitcoin Core's reason is never printed, only compared (`OPR-8`).
+        let reason = match row["reject-reason"].as_str().unwrap_or_default() {
+            "txn-already-in-mempool" | "txn-same-nonwitness-data-in-mempool" => {
+                "it has this transaction already"
+            }
+            "min relay fee not met" | "mempool min fee not met" => {
+                "the fee is below what it relays now"
+            }
+            "insufficient fee" | "txn-mempool-conflict" => {
+                "an unconfirmed transaction spends one of these coins already"
+            }
+            "missing-inputs" | "bad-txns-inputs-missingorspent" => {
+                "one of these coins is spent or unknown"
+            }
+            "non-BIP68-final" => "a coin is immature",
+            "max-fee-exceeded" => "the fee is above its safety limit",
+            _ => "its reason is not one that this program knows",
+        };
+        Err(format!("Bitcoin Core does not take the transaction: {reason}. {kept}").into())
+    }
+
+    fn send(&self, txid: &str, raw: &str) -> Result<(), Stop> {
+        let unknown = "The transaction may have been sent. It is in --out, and sending the same bytes \
+                       again is safe. Look for it before anything else";
+        match self.0.call("sendrawtransaction", json!([raw])) {
+            Ok(reply) if reply == txid => Ok(()),
+            Ok(_) => Err(format!("Bitcoin Core answered for another transaction. {unknown}").into()),
+            Err(error @ BtcError::Rpc { .. }) if !error.unanswered() => Err(format!(
+                "Bitcoin Core refused the broadcast: {error}. The final transaction is in --out"
+            )
+            .into()),
+            Err(error) => Err(format!("no complete answer to the broadcast: {error}. {unknown}").into()),
+        }
+    }
+}

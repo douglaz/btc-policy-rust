@@ -91,9 +91,9 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
-struct Backup {
-    vault_descriptor: String,
-    network: String,
+pub(crate) struct Backup {
+    pub(crate) vault_descriptor: String,
+    pub(crate) network: String,
 }
 
 #[derive(Deserialize)]
@@ -105,7 +105,7 @@ struct Index {
 
 object_only!(Spec, SpecPolicy, Guardian, Operator, Backup, Index);
 
-fn create_file(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn create_file(path: &Path, text: &str) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
