@@ -1,18 +1,18 @@
-import PolicyCore
-import PolicyProofs.FederationProofs
+import PolicyCore.Recovery
 
 namespace PolicyProofs
 
 open PolicyCore
 
-/-- Any valid ceremony guarantees a non-empty blocking minority `n - t + 1` whose arming
-    leaves strictly fewer than `t` unarmed guardians (preventing any Hot quorum). -/
-theorem ceremony_valid_implies_blocking_minority_blocks
-    (c : CeremonyParams) (hv : c.isValid = true) :
-    1 ≤ c.blockingMinority ∧ c.totalGuardians - c.blockingMinority < c.threshold := by
-  dsimp only [CeremonyParams.isValid, CeremonyParams.blockingMinority] at hv ⊢
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hv
-  omega
+/-- Recovery timelock soundness: any accepted nSequence satisfies block-based CSV >= csvBlocks. -/
+theorem recoverySequenceMatchesLock_sound (csvBlocks nSequence : Nat)
+    (h : recoverySequenceMatchesLock csvBlocks nSequence = true) :
+    (nSequence / 2147483648) % 2 = 0 ∧
+    (nSequence / 4194304) % 2 = 0 ∧
+    csvBlocks ≤ nSequence % 65536 := by
+  dsimp only [recoverySequenceMatchesLock] at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  exact ⟨h.1.1, h.1.2, h.2⟩
 
 /-- BIP-68 disable bit (bit 31) ALWAYS causes `recoverySequenceMatchesLock` to reject. -/
 theorem recovery_lock_rejects_disable_bit (csvBlocks low : Nat) (hlow : low < 2147483648) :

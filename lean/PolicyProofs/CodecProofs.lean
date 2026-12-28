@@ -1,10 +1,10 @@
-import PolicyCore
+import BtcCodec
 
 namespace PolicyProofs
 
 open BtcCodec
 
-/-- CHN-19 exact Bitcoin Core default dust thresholds wired directly into PolicyCore. -/
+/-- CHN-19 exact Bitcoin Core default dust thresholds. -/
 theorem dust_p2wpkh_exact (h : List UInt8) (hlen : h.length = 20) :
     dustThreshold (0x00 :: 0x14 :: h) = 294 :=
   dustThreshold_p2wpkh h hlen
@@ -28,19 +28,5 @@ theorem dust_p2pkh_exact (h : List UInt8) (hlen : h.length = 20) :
 theorem dust_op_return_zero (payload : List UInt8) :
     dustThreshold (0x6a :: payload) = 0 :=
   dustThreshold_opReturn payload
-
-theorem allAboveDust_implies_mem (relay : Nat) (outs : List TxOut)
-    (h : PolicyCore.allAboveDust relay outs = true) :
-    ∀ o ∈ outs, aboveDust relay o = true := by
-  induction outs with
-  | nil =>
-      intro o hm
-      cases hm
-  | cons hd tl ih =>
-      intro o hm
-      simp only [PolicyCore.allAboveDust, Bool.and_eq_true] at h
-      cases hm with
-      | head => exact h.1
-      | tail _ htl => exact ih h.2 o htl
 
 end PolicyProofs

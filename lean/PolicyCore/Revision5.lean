@@ -1,5 +1,4 @@
 import Lean.Data.Json.FromToJson
-import PolicyCore.Types
 
 namespace PolicyCore.Revision5
 

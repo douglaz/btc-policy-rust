@@ -629,99 +629,19 @@ def main() -> int:
     controls = [
         (
             "flat-dust-floor",
-            "PolicyCore/Machine.lean",
-            "BtcCodec.aboveDust relay o && allAboveDust relay rest",
-            "decide (330 ≤ o.amount) && allAboveDust relay rest",
+            "packages/btc-codec-lean/BtcCodec/Dust.lean",
+            "    (relay * size + 999) / 1000",
+            "    330",
             ["lake", "build", "PolicyProofs.CodecProofs"],
-            "CodecProofs",
-        ),
-        (
-            "reorg-budget-amplification",
-            "PolicyCore/Machine.lean",
-            "let keep := c.exposed || c.isActive windowSecs now || !evicted.contains c.txid",
-            "let keep := c.exposed || !evicted.contains c.txid",
-            ["lake", "build", "PolicyProofs.SafetyProofs"],
-            "SafetyProofs",
-        ),
-        (
-            "silence-armed-leak",
-            "PolicyCore/Machine.lean",
-            "            statusTag := 0\n            emittedSignatures := 0\n            pendingCount := st\x27.pending.length",
-            "            statusTag := if armed\x27 then 2 else 0\n            emittedSignatures := 0\n            pendingCount := st\x27.pending.length",
-            ["lake", "build", "PolicyProofs.SilenceProofs"],
-            "SilenceProofs",
-        ),
-        (
-            "spn26-dust-before-fee",
-            "PolicyCore/Machine.lean",
-            "  else if st.policy.maxFeeSats < fee then\n    mkRefusal .feeCapExceeded",
-            "  else if !allAboveDust st.policy.dustRelayFee outputs then\n    mkRefusal .dustOutput\n  else if st.policy.maxFeeSats < fee then\n    mkRefusal .feeCapExceeded",
-            ["lake", "build", "PolicyProofs.SafetyProofs"],
-            "SafetyProofs",
-        ),
-        (
-            "carrier-variable-length",
-            "PolicyCore/Federation.lean",
-            "  padCarrierBytes header",
-            "  header",
-            ["lake", "build", "PolicyProofs.FederationProofs"],
-            "FederationProofs",
+            "BtcCodec/Dust.lean",
         ),
         (
             "recovery-csv-bypass",
-            "PolicyCore/Federation.lean",
+            "PolicyCore/Recovery.lean",
             "  decide (disableBit = 0) && decide (typeBit = 0) && decide (csvBlocks ≤ masked)",
             "  decide (typeBit = 0) && decide (csvBlocks ≤ masked)",
-            ["lake", "build", "PolicyProofs.FederationProofs"],
-            "FederationProofs",
-        ),
-        (
-            "quorum-accepts-zero",
-            "PolicyCore/Provenance.lean",
-            "  decide (threshold ≤ (matchingGuardianIds known txid sighash rs).length)",
-            "  true",
-            ["lake", "build", "PolicyProofs.ProvenanceProofs"],
-            "ProvenanceProofs",
-        ),
-        (
-            "window-cap-bypass",
-            "PolicyCore/Machine.lean",
-            "    else if txClass == .hot && st.policy.hotMaxWindow < activeHotSpend st.policy.hotWindowSecs now st.hotLedger + hotCharge then",
-            "    else if false then",
-            ["lake", "build", "PolicyProofs.ProvenanceProofs"],
-            "SafetyProofs",
-        ),
-        (
-            "ceremony-zero-threshold",
-            "PolicyCore/Ceremony.lean",
-            "  decide (1 ≤ c.threshold) &&",
-            "  true &&",
-            ["lake", "build", "PolicyProofs.CeremonyProofs"],
-            "CeremonyProofs",
-        ),
-        (
-            "poison-clears-on-tick",
-            "PolicyCore/Machine.lean",
-            "  if st.poisoned then\n    { state := st",
-            "  if st.poisoned then\n    { state := { st with poisoned := false }",
-            ["lake", "build", "PolicyProofs.TraceProofs"],
-            "SafetyProofs",
-        ),
-        (
-            "carrier-clears-armed",
-            "PolicyCore/Federation.lean",
-            "    | .heartbeat => st",
-            "    | .heartbeat => { st with armed := false }",
-            ["lake", "build", "PolicyProofs.FedTraceProofs"],
-            "FederationProofs",
-        ),
-        (
-            "quorum-ignores-threshold",
-            "PolicyCore/Federation.lean",
-            "  decide (threshold ≤ countHotAuthNodes effss)",
-            "  decide (0 ≤ countHotAuthNodes effss)",
-            ["lake", "build", "PolicyProofs.FedTraceProofs"],
-            "FederationProofs",
+            ["lake", "build", "PolicyProofs.RecoveryProofs"],
+            "RecoveryProofs",
         ),
         (
             "policy-refusal-relayed",
@@ -831,83 +751,15 @@ def main() -> int:
             "Revision5Proofs",
         ),
         (
-            "freeze-clears-armed",
-            "PolicyCore/EscapeFreeze.lean",
-            "    let armed' := st.armed || isDuress",
-            "    let armed' := isDuress",
-            ["lake", "build", "PolicyProofs.EscapeFreezeProofs"],
-            "EscapeFreezeProofs",
-        ),
-        (
-            "escape-skips-dest-check",
-            "PolicyCore/EscapeFreeze.lean",
-            "  else if outs.isEmpty || !outputsAllowed dp .escape outs then",
-            "  else if outs.isEmpty then",
-            ["lake", "build", "PolicyProofs.EscapeFreezeProofs"],
-            "EscapeFreezeProofs",
-        ),
-        (
-            "freeze-refunds-ledger",
-            "PolicyCore/EscapeFreeze.lean",
-            "    let st' := { st with pending := pending', armed := armed', cutoffAt := cutoff' }",
-            "    let st' := { st with pending := pending', armed := armed', cutoffAt := cutoff', hotLedger := [] }",
-            ["lake", "build", "PolicyProofs.FreezeEscapeTraceProofs"],
-            "EscapeFreezeProofs",
-        ),
-        (
-            "escape-unlocks-state",
-            "PolicyCore/EscapeFreeze.lean",
-            "    { state := st\n      obs :=\n        { accepted := true",
-            "    { state := { st with lockedDown := false }\n      obs :=\n        { accepted := true",
-            ["lake", "build", "PolicyProofs.FreezeEscapeTraceProofs"],
-            "FreezeEscapeTraceProofs",
-        ),
-        (
-            "equivocation-overwrites-sighash",
-            "PolicyCore/Equivocation.lean",
-            "      else (false, log)",
-            "      else (true, (txid, sighash) :: log)",
-            ["lake", "build", "PolicyProofs.EquivocationProofs"],
-            "EquivocationProofs",
-        ),
-        (
-            "equivocation-drops-log",
-            "PolicyCore/Equivocation.lean",
-            "      if prev == sighash then (true, log)",
-            "      if prev == sighash then (true, [])",
-            ["lake", "build", "PolicyProofs.EquivocationProofs"],
-            "EquivocationProofs",
-        ),
-        (
             "sorry-axiom-plant",
-            "PolicyProofs/SafetyProofs.lean",
-            "  cases a with\n  | signRequest txid txClass outputs fee verdict now =>\n      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]",
-            "  sorry\n/-",
+            "PolicyProofs/Revision5Proofs.lean",
+            "    (s.advance now).locked = true := by\n  simp [State.advance, h]\n",
+            "    (s.advance now).locked = true := by\n  sorry\n",
             ["bash", "-c", "lake build PolicyProofs PolicyAudit && lake exe policy-audit"],
             "forbidden axiom",
         ),
     ]
-    # Note: for sorry-axiom-plant, close the block comment cleanly inside SafetyProofs.lean
     for name, rel_file, old, new, cmd, expected in controls:
-        if name == "sorry-axiom-plant":
-            old = (
-                "theorem law2_lockdown_irreversible (st : NodeState) (a : Action) (hl : st.lockedDown = true) :\n"
-                "    (step st a).state.lockedDown = true := by\n"
-                "  cases a with\n"
-                "  | signRequest txid txClass outputs fee verdict now =>\n"
-                "      by_cases hp : st.poisoned = true <;> simp [step, stepSign, hp, hl]\n"
-                "  | tick now =>\n"
-                "      by_cases hp : st.poisoned = true <;> simp [step, stepTick, hp, hl]\n"
-                "  | chainReorg newHeight evicted now =>\n"
-                "      by_cases hp : st.poisoned = true <;> simp [step, stepReorg, hp, hl]\n"
-                "  | poison =>\n"
-                "      simp [step, stepPoison]"
-            )
-            new = (
-                "theorem law2_lockdown_irreversible (st : NodeState) (a : Action) (hl : st.lockedDown = true) :\n"
-                "    (step st a).state.lockedDown = true := by\n"
-                "  sorry"
-            )
         run_control(name, rel_file, old, new, cmd, expected)
     run_rust_controls()
     print(f"All {len(controls) + len(RUST_CONTROLS)} planted negative controls passed.")

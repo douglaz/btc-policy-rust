@@ -128,11 +128,7 @@ impl Engine {
             serde_json::to_vec(config).map_err(|_| FfiError::WireDecode("revision-five config"))?;
         runtime()?
             .tx
-            .send(WorkerCmd::Create {
-                cfg,
-                rev5: true,
-                tx,
-            })
+            .send(WorkerCmd::Create { cfg, tx })
             .map_err(|_| FfiError::InitFailed(99))?;
         Ok(Self {
             id: rx.recv().map_err(|_| FfiError::InitFailed(99))??,
