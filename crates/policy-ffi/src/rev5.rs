@@ -531,6 +531,24 @@ mod tests {
     }
 
     #[test]
+    fn a_full_hot_ledger_is_named_and_empties_with_the_window() {
+        let engine = engine();
+        let free = |n: u64, now| Command {
+            hot_charge: 0,
+            ..at(now, spend(&n.to_string()))
+        };
+        // Each thousand has expired, and left the registry, before the next one comes.
+        let time = |n: u64| 1000 + n / 1000 * 301;
+        for n in 0..4096 {
+            assert_eq!(code(&engine, &free(n, time(n))), "accepted");
+        }
+        let full = engine.step(&free(4096, time(4096)), true).unwrap();
+        assert_eq!((full.code.as_str(), full.relay), ("hot_ledger", true));
+        // The first thousand charges end a window after their acceptance.
+        assert_eq!(code(&engine, &free(4097, 4601)), "accepted");
+    }
+
+    #[test]
     fn every_selected_escape_of_one_coin_is_released() {
         let engine = engine();
         for id in ["a", "b"] {

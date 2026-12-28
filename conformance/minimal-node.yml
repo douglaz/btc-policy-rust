@@ -203,8 +203,11 @@ requirements:
     implementation: lean/PolicyCore/Revision5.lean
     theorems:
       - PolicyProofs.revision5_escape_row_lives_to_its_close
+      - PolicyProofs.revision5_windows_held
+      - PolicyProofs.revision5_row_leaves_by_its_own_times
     tests:
       - crates/policy-ffi/src/rev5.rs
       - crates/policy-node/src/rev5/runtime/drills.rs
     controls:
       - escape-row-dies-with-its-commitment
+      - later-decisions-keep-an-opened-row

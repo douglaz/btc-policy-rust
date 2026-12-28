@@ -80,6 +80,8 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_hot_window
   , ``PolicyProofs.revision5_hot_window_bound
   , ``PolicyProofs.revision5_escape_row_lives_to_its_close
+  , ``PolicyProofs.revision5_windows_held
+  , ``PolicyProofs.revision5_row_leaves_by_its_own_times
   , ``PolicyProofs.revision5_armed_cutoff_never_extends
   , ``PolicyProofs.revision5_refresh_refusal_ignores_the_arm
   , ``PolicyProofs.revision5_spend_relay_gates
@@ -98,6 +100,7 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.exhibit_csv_144_accepts_and_rejects
   , ``PolicyProofs.exhibit_3of5_twin_pre_horizon_silence
   , ``PolicyProofs.exhibit_3of5_armed_minority_blocks_quorum
+  , ``PolicyProofs.exhibit_repeated_decisions_keep_no_old_row
   ]
 
 def main : IO UInt32 := do

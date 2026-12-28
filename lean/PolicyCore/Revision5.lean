@@ -85,7 +85,7 @@ structure Command where
 inductive Gate where
   | accepted | repeated
   | oversize | horizon | lateExpiry | lateHorizon | pinBudget | pin | malformed | preflight
-  | violation (reason : Violation) | velocity | escapeViolation (reason : Violation) | coverage
+  | violation (reason : Violation) | velocity | ledgerFull | escapeViolation (reason : Violation) | coverage
   | schedule | identity | capacity
   | subordinated | refreshAge | refreshRate
   deriving DecidableEq
@@ -115,6 +115,7 @@ def Gate.code : Gate → String
   | .preflight => "preflight"
   | .violation reason => reason.code
   | .velocity => "hot_window"
+  | .ledgerFull => "hot_ledger"
   | .escapeViolation reason => "escape:" ++ reason.code
   | .coverage => "escape:" ++ Violation.transactionClass.code
   | .schedule => "schedule"
@@ -127,7 +128,7 @@ def Gate.code : Gate → String
 /-- Whether a Spend that ends here counts this node as a holder of its Carrier (`SPN-5`). -/
 def Gate.stages : Gate → Bool
   | .accepted | .repeated | .lateExpiry | .lateHorizon | .pinBudget | .pin | .preflight
-  | .violation .hotBudget | .velocity | .schedule | .identity | .capacity => true
+  | .violation .hotBudget | .velocity | .ledgerFull | .schedule | .identity | .capacity => true
   | _ => false
 
 /-- Node-local outcomes are relayed. A policy refusal is not, except an over-cap Spend (`SPN-19`).
@@ -157,6 +158,8 @@ structure Candidate where
   duress : Bool
   holders : List Nat
   opened : Bool
+  /-- When the latest holder decision that opened or selected this row was made. -/
+  decidedAt : Nat := 0
   refresh : Bool
   admitted : Bool
   settled : Bool := false
@@ -232,10 +235,13 @@ def State.advance (s : State) (raw : Nat) : State :=
   { s with
     wall := now
     locked := s.locked || (s.armed && s.deadline ≤ now)
-    -- An opened pair stays until its Escape's window has closed, whatever its expiry (`DUR-20`).
+    -- An opened row stays until the last window that its own decision can have given an Escape
+    -- (`DUR-20`). Later decisions move `T` on an unarmed node, so it does not count here. The arm
+    -- ends the row at the real close (`SPN-41`), which is after `T`: before, both PINs keep the same.
     candidates := s.candidates.filter (fun c =>
       now ≤ c.expiry || (!c.refresh && c.opened &&
-        now ≤ max s.deadline (c.firstSeen + s.config.duressDelay) + s.config.slack))
+        now ≤ c.decidedAt + s.config.duressDelay + s.config.slack &&
+        !(s.deadline + s.config.slack < now && s.armed)))
     consumed := s.consumed.filter (fun row => now ≤ row.2)
     acceptances := s.acceptances.filter (fun row => now ≤ row.expiry)
     channelNonces := s.channelNonces.filter (fun row => now ≤ row.2.2 + 300)
@@ -268,12 +274,17 @@ def State.noteHolder (s : State) (c : Candidate) (peer : Nat) : State :=
       else if s.armed then max s.wall (min s.deadline computed) else computed
     let armed := s.armed || (opened && duress)
     let candidates := s.candidates.map fun row =>
-      if row.nonce == c.nonce then { row with holders, opened, duress := if opened then duress else row.duress }
+      if row.nonce == c.nonce then
+        { row with
+          holders, opened
+          duress := if opened then duress else row.duress
+          decidedAt := if opened then s.wall else row.decidedAt }
       else if opened && row.admitted && !row.refresh && !c.escape.isEmpty && row.escape == c.escape then
         -- Selection is by Escape id. Only an accepted Carrier of this pair opens it.
         { row with
-          opened := row.opened || (c.accepts && row.id == c.id)
-          duress := row.duress || duress }
+          opened := row.opened || (c.accepts && !c.id.isEmpty && row.id == c.id)
+          duress := row.duress || duress
+          decidedAt := s.wall }
       else row
     { s with
       deadline
@@ -429,8 +440,8 @@ def State.ruleSpend (s : State) (input : Command) : Gate :=
     | some reason => .violation reason
     | none =>
       let live := s.liveCharges input
-      if !s.resident input &&
-          (s.config.hotMaxWindow < hotTotal live + input.hotCharge || 4096 ≤ live.length) then .velocity
+      if !s.resident input && s.config.hotMaxWindow < hotTotal live + input.hotCharge then .velocity
+      else if !s.resident input && 4096 ≤ live.length then .ledgerFull
       else match input.escapeViolation with
         | some reason => .escapeViolation reason
         | none =>

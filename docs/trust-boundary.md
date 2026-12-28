@@ -24,8 +24,8 @@ lists them.
     unarmed, and the refusal of a Refresh does not read the arm. The answers to
     whole request sequences under both PINs are tested, not proved.
   - *Lockdown and Escape.* Lockdown is final, an armed guardian releases no Hot spend,
-    an Escape needs Lockdown and stays due until its window closes, its row
-    lives that long, and an armed cutoff never moves later at a holder decision.
+    an Escape needs Lockdown and stays due until its window closes, the row of a selected
+    Escape lives that long, every row leaves by its own times, and an armed cutoff never moves later at a holder decision.
     How the cutoff is computed is tested, not proved.
   - *Admission.* Which outcomes are relayed, stored and repeated.
 

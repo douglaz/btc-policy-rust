@@ -756,6 +756,14 @@ def main() -> int:
             "Revision5Proofs",
         ),
         (
+            "later-decisions-keep-an-opened-row",
+            "PolicyCore/Revision5.lean",
+            "        now ≤ c.decidedAt + s.config.duressDelay",
+            "        now ≤ max s.deadline c.decidedAt + s.config.duressDelay",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
             "freeze-clears-armed",
             "PolicyCore/EscapeFreeze.lean",
             "    let armed' := st.armed || isDuress",

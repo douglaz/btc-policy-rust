@@ -53,15 +53,135 @@ theorem revision5_only_the_window_ends_an_escape (s : State) (c : Candidate) (el
   simp only [State.eligible, State.closesAt, Bool.and_eq_true, decide_eq_true_eq] at due
   exact due.1.2
 
-/-- `DUR-20`: the row of an opened pair outlives its commitment until the Escape window closes. -/
+/-- The row of a selected Escape carries a bound that no later `T` passes. -/
+def WindowsHeld (s : State) : Prop :=
+  ∀ c ∈ s.candidates, c.refresh = false → c.opened = true → c.duress = true →
+    s.armed = true ∧ s.deadline ≤ c.decidedAt + s.config.duressDelay
+
+/-- `DUR-20`: the row of a selected Escape outlives its commitment until its window closes. Every
+state that the guardian reaches meets the premise (`revision5_windows_held`). -/
 theorem revision5_escape_row_lives_to_its_close (s : State) (c : Candidate) (now : Nat)
-    (known : c ∈ s.candidates) (spend : c.refresh = false) (opened : c.opened = true)
+    (held : WindowsHeld s) (known : c ∈ s.candidates) (spend : c.refresh = false)
+    (opened : c.opened = true) (selected : c.duress = true)
     (within : max s.wall now ≤ s.deadline + s.config.slack) :
     c ∈ (s.advance now).candidates := by
-  have kept : max s.wall now ≤ max s.deadline (c.firstSeen + s.config.duressDelay) + s.config.slack :=
-    Nat.le_trans within (Nat.add_le_add_right (Nat.le_max_left _ _) _)
+  have bound := (held c known spend opened selected).2
+  have kept : max s.wall now ≤ c.decidedAt + s.config.duressDelay + s.config.slack := by omega
+  have still : ¬ s.deadline + s.config.slack < max s.wall now := Nat.not_lt.mpr within
   simp only [State.advance, List.mem_filter]
-  exact ⟨known, by simp only [spend, opened, kept]; simp⟩
+  exact ⟨known, by simp only [spend, opened, kept, still]; simp⟩
+
+/-- A row leaves by its own times, however often other decisions move `T`. -/
+theorem revision5_row_leaves_by_its_own_times (s : State) (c : Candidate) (now : Nat)
+    (kept : c ∈ (s.advance now).candidates) :
+    max s.wall now ≤ max c.expiry (c.decidedAt + s.config.duressDelay + s.config.slack) := by
+  simp only [State.advance, List.mem_filter, Bool.or_eq_true, Bool.and_eq_true,
+    decide_eq_true_eq] at kept
+  omega
+
+theorem revision5_computed_deadline_bound (s : State) (c : Candidate) :
+    s.computeDeadline c ≤ s.wall + s.config.duressDelay := by
+  have lowered : ∀ (rows : List Candidate) (pick : Candidate → Bool) (value : Candidate → Nat)
+      (start : Nat), rows.foldl (fun least row =>
+        if pick row then min least (value row) else least) start ≤ start := by
+    intro rows pick value
+    induction rows with
+    | nil => intro start; exact Nat.le_refl _
+    | cons row rest ih =>
+      intro start
+      refine Nat.le_trans (ih _) ?_
+      dsimp only
+      split <;> omega
+  unfold State.computeDeadline
+  dsimp only
+  refine Nat.max_le.mpr ⟨Nat.le_add_right _ _, ?_⟩
+  exact Nat.le_trans (lowered _ _ _ _) (Nat.add_le_add_right (lowered _ _ _ _) _)
+
+theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
+    (held : WindowsHeld s) (early : s.armed = true → s.wall < s.deadline) :
+    WindowsHeld (s.noteHolder c peer) := by
+  have computed := revision5_computed_deadline_bound s c
+  unfold State.noteHolder
+  split
+  · exact held
+  · intro row known spend opened selected
+    simp only [List.mem_map] at known
+    obtain ⟨old, resident, same⟩ := known
+    have before := held old resident
+    dsimp only
+    -- A decision either leaves `T` alone or writes one that its own bound covers.
+    by_cases quorum : s.config.threshold ≤ (peer :: c.holders).length
+    · cases armed : s.armed with
+      | true =>
+        have ahead := early armed
+        simp only [quorum, decide_true, Bool.true_or, Bool.not_true, if_true,
+          Bool.false_eq_true, if_false, true_and]
+        simp only [quorum, decide_true, if_true, Bool.true_and] at same
+        split at same
+        · subst same; dsimp only; omega
+        · split at same
+          · subst same; dsimp only; omega
+          · subst same
+            have := (before spend opened selected).2
+            omega
+      | false =>
+        have unselected : old.refresh = false → old.opened = true → old.duress = false := by
+          intro a b
+          cases d : old.duress with
+          | false => rfl
+          | true => simp [armed] at before; exact absurd d (by simp [before a b])
+        simp only [quorum, decide_true, Bool.true_and, Bool.false_or, Bool.not_true,
+          Bool.false_eq_true, if_false]
+        simp only [quorum, decide_true, if_true, Bool.true_and] at same
+        split at same
+        · subst same; exact ⟨selected, computed⟩
+        · split at same
+          · rename_i pair
+            subst same
+            refine ⟨?_, computed⟩
+            dsimp only at spend opened selected
+            cases shared : s.pairDuress c with
+            | true => rfl
+            | false =>
+              simp only [shared, Bool.or_false] at selected
+              simp only [State.pairDuress, Bool.or_eq_false_iff, List.any_eq_false] at shared
+              cases already : old.opened with
+              | true => simp [unselected spend already] at selected
+              | false =>
+                have := shared.2 old resident
+                simp_all
+          · subst same
+            simp [unselected spend opened] at selected
+    · simp only [quorum, decide_false, Bool.not_false, if_true, Bool.false_and, Bool.or_false]
+      simp only [quorum, decide_false, Bool.false_and, Bool.false_eq_true, if_false] at same
+      split at same
+      · subst same; simp at opened
+      · subst same; exact before spend opened selected
+
+theorem revision5_pin_keeps_rows (s : State) (input : Command) :
+    ∃ failures until_, (s.chargePin input).1 =
+      { s with pinFailures := failures, pinLockedUntil := until_ } := by
+  unfold State.chargePin
+  repeat' split
+  all_goals exact ⟨_, _, rfl⟩
+
+theorem revision5_remember_holds_windows (s : State) (input : Command) (gate : Gate)
+    (duress : Bool) (delay : Nat) (held : WindowsHeld s)
+    (early : s.armed = true → s.wall < s.deadline) :
+    WindowsHeld (s.remember input gate duress delay).1 := by
+  unfold State.remember
+  dsimp only
+  split
+  · exact held
+  · intro row known spend opened selected
+    simp only [List.mem_cons] at known
+    rcases known with new | old
+    · subst new; simp_all
+    · have before := held row old spend opened selected
+      have ahead := early before.1
+      refine ⟨before.1, ?_⟩
+      dsimp only
+      split <;> omega
 
 /-- `DUR-13`: once armed, no holder decision moves `T` later. -/
 theorem revision5_armed_cutoff_never_extends (s : State) (c : Candidate) (peer : Nat)
@@ -121,6 +241,103 @@ theorem revision5_branches_exclusive (s : State) (hot escape : Candidate) (first
   | false => exact revision5_escape_requires_lockdown s escape second locked
   | true => simp [State.eligible, locked] at due
 
+/-- No step takes a selected Escape's bound away. -/
+theorem revision5_step_holds_windows (s : State) (input : Command) (held : WindowsHeld s) :
+    WindowsHeld (step s input).1 := by
+  have advanced : WindowsHeld (s.advance input.now) := fun row known =>
+    held row (List.mem_filter.mp known).1
+  have early : (s.advance input.now).locked = false → (s.advance input.now).armed = true →
+      (s.advance input.now).wall < (s.advance input.now).deadline := by
+    intro free armed
+    simp only [State.advance, Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      at free armed ⊢
+    rcases free.2 with other | other
+    · simp [armed] at other
+    · omega
+  unfold step
+  dsimp only
+  generalize s.advance input.now = t at advanced early ⊢
+  have marked : ∀ (change : Candidate → Candidate),
+      (∀ c, (change c).refresh = c.refresh ∧ (change c).opened = c.opened ∧
+        (change c).duress = c.duress ∧ (change c).decidedAt = c.decidedAt) →
+      WindowsHeld { t with candidates := t.candidates.map change } := by
+    intro change quiet row known spend opened selected
+    simp only [List.mem_map] at known
+    obtain ⟨old, resident, same⟩ := known
+    subst same
+    obtain ⟨a, b, d, e⟩ := quiet old
+    rw [e]
+    exact advanced old resident (a ▸ spend) (b ▸ opened) (d ▸ selected)
+  have admitted : WindowsHeld (t.admit input).1 := by
+    unfold State.admit
+    dsimp only
+    split
+    · exact advanced
+    · rename_i passed
+      have free : t.locked = false := by
+        cases locked : t.locked with
+        | false => rfl
+        | true => simp [State.ingressGate, locked] at passed
+      have charged : ∀ gate duress delay,
+          WindowsHeld ((t.chargePin input).1.remember input gate duress delay).1 := by
+        intro gate duress delay
+        obtain ⟨failures, locked, same⟩ := revision5_pin_keeps_rows t input
+        rw [same]
+        exact revision5_remember_holds_windows _ _ _ _ _ advanced (early free)
+      repeat' split
+      all_goals first
+        | exact revision5_remember_holds_windows _ _ _ _ _ advanced (early free)
+        | (rename_i found; have := charged; rw [found] at this; exact this _ _ _)
+  have received : WindowsHeld (t.receipt input).1 := by
+    simp only [State.receipt, Id.run]
+    split
+    · exact advanced
+    · rename_i passed
+      have free : t.locked = false := by
+        simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at passed
+        exact passed.2
+      split
+      · split
+        · rename_i c found
+          have claimed : ∀ claims, WindowsHeld { t with
+              candidates := t.candidates.map fun row =>
+                if row.nonce == c.nonce then { c with alternateClaims := claims } else row } := by
+            intro claims row known
+            simp only [List.mem_map] at known
+            obtain ⟨old, resident, same⟩ := known
+            split at same
+            · subst same; exact advanced c (List.mem_of_find?_eq_some found)
+            · subst same; exact advanced old resident
+          repeat' split
+          all_goals first
+            | exact advanced
+            | exact claimed _
+            | exact revision5_holder_holds_windows _ _ _ advanced (early free)
+            | exact revision5_holder_holds_windows _ _ _ (claimed _) (early free)
+        · split <;> exact advanced
+      · exact advanced
+  split
+  case h_2 => exact admitted
+  case h_3 => exact received
+  case h_4 => rw [revision5_release_leaves_no_trace]; exact advanced
+  case h_5 => simp only [State.exportParent]; split <;> exact advanced
+  case h_6 =>
+    simp only [State.channel, Id.run]
+    repeat' split
+    all_goals exact advanced
+  case h_7 => exact marked _ fun c => by split <;> exact ⟨rfl, rfl, rfl, rfl⟩
+  case h_8 => exact marked _ fun c => by split <;> exact ⟨rfl, rfl, rfl, rfl⟩
+  all_goals first | exact advanced | exact held
+
+/-- Over any run of steps from a state without rows, a selected Escape keeps its bound. -/
+theorem revision5_windows_held (s : State) (inputs : List Command) (fresh : s.candidates = []) :
+    WindowsHeld (inputs.foldl (fun state input => (step state input).1) s) := by
+  have start : WindowsHeld s := by intro row known; simp [fresh] at known
+  clear fresh
+  induction inputs generalizing s with
+  | nil => exact start
+  | cons input rest ih => exact ih _ (revision5_step_holds_windows s input start)
+
 /-! ## The Hot window (`POL-16`, `POL-19`) -/
 
 /-- Whatever ends an admission, its relay bit is the deciding gate's own flag. -/
@@ -162,7 +379,7 @@ theorem revision5_accepted_spend_fits (s : State) (input : Command)
   repeat' split at accepted
   all_goals first
     | contradiction
-    | (rename_i fits _ _ _ _ _ _ _ _
+    | (rename_i fits _ _ _ _ _ _ _ _ _
        simp_all
        done)
     | (simp_all; omega)

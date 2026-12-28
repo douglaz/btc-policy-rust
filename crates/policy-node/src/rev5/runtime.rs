@@ -1388,7 +1388,7 @@ fn refusal(reason: &str, faults: Option<Value>) -> Reply {
         "change" => ("CHANGE_NOT_DERIVABLE", "verified_change"),
         "fee" => ("FEE_EXCEEDS_CAP", "fee_cap"),
         "hot_tx" => ("HOT_BUDGET_EXCEEDED", "hot_budget"),
-        "hot_window" => ("HOT_VELOCITY_EXCEEDED", "hot_budget_velocity"),
+        "hot_window" | "hot_ledger" => ("HOT_VELOCITY_EXCEEDED", "hot_budget_velocity"),
         "class" => ("PSBT_INCONSISTENT", "transaction_class"),
         "identity" => ("PSBT_INCONSISTENT", "candidate_identity"),
         "capacity" => ("CANDIDATE_CAPACITY", "candidate_registry_capacity"),
@@ -1401,6 +1401,7 @@ fn refusal(reason: &str, faults: Option<Value>) -> Reply {
         "lockdown" => "funds quarantined by policy",
         "coordinator" => "coordinator signature did not verify",
         "pin_budget" => "PIN attempt budget exhausted",
+        "hot_ledger" => "Hot reservation capacity of 4096 entries reached",
         "identity" => "commitment belongs to a resident pair",
         _ => "validation failed",
     };
@@ -2484,6 +2485,16 @@ mod tests {
         assert_eq!(plain["code"], "FEE_EXCEEDS_CAP");
         assert_eq!(plain["check"], "escape:fee_cap");
         assert!(plain.get("faults").is_none());
+        // `POL-16`: a full ledger has the window's code, and a detail of its own.
+        let (window, ledger) = (refused("hot_window", None), refused("hot_ledger", None));
+        assert_eq!(
+            (&window["code"], &window["check"]),
+            (&ledger["code"], &ledger["check"])
+        );
+        assert_eq!(
+            ledger["detail"],
+            "Hot reservation capacity of 4096 entries reached"
+        );
         let refused = refused("destination", Some(json!({"tx": "spend"})));
         assert_eq!(refused["check"], "destination_allowlist");
         assert_eq!(refused["faults"], json!({"tx": "spend"}));
