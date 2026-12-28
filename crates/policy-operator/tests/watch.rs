@@ -1,7 +1,7 @@
 //! `watch` with a chain backend, as a real process (`OPR-50`).
 
-use policy_ffi::PolicyConfig;
-use policy_operator::{seal_ceremony, CeremonySpec};
+use policy_btc::rev5::vault_descriptor;
+use policy_crypto::rev5::Key;
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -56,27 +56,16 @@ fn backend(scan_answers: bool) -> String {
 
 #[test]
 fn watch_reads_the_coins_and_an_interrupted_scan_says_what_it_leaves() {
-    let key = |byte: u8| format!("02{}", hex::encode([byte; 32]));
-    let sealed = seal_ceremony(&CeremonySpec {
-        network: "regtest".into(),
-        threshold: 2,
-        user_pubkey_hex: key(1),
-        guardian_pubkeys_hex: vec![key(2), key(3), key(4)],
-        recovery_csv_blocks: 144,
-        policy: PolicyConfig {
-            hot_max_tx: 50_000,
-            hot_max_window: 100_000,
-            hot_window_secs: 3_600,
-            max_fee_sats: 5_000,
-            hold_secs: 600,
-            duress_delay_secs: 3_600,
-            dust_relay_fee: 3_000,
-        },
-    });
+    let mut keys: Vec<_> = (0..7)
+        .map(|_| hex::encode(Key::generate().unwrap().public_key()))
+        .collect();
+    keys[1..4].sort();
+    let descriptor =
+        vault_descriptor(&keys[0], 2, &keys[1..4], 0x0040_0004, &keys[4..]).unwrap();
     let folder = std::env::temp_dir().join(format!("operator-watch-{}", std::process::id()));
     std::fs::create_dir(&folder).unwrap();
     let (backup, cookie) = (folder.join("backup.json"), folder.join("cookie"));
-    let text = serde_json::to_string(&sealed.unwrap().descriptor_backup()).unwrap();
+    let text = json!({"vault_descriptor": descriptor, "network": "regtest"}).to_string();
     std::fs::write(&backup, text).unwrap();
     std::fs::write(&cookie, "user:pass").unwrap();
     let watch = |address: String| {
