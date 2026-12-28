@@ -43,7 +43,30 @@ impl VaultScript {
         sequence: u32,
         cold_pubkeys: Vec<[u8; 33]>,
     ) -> Result<Self, BtcError> {
-        if !(0x0040_0001..=0x0040_ffff).contains(&sequence) || cold_pubkeys.len() != 3 {
+        if sequence == 0x0040_0000 {
+            return Err(BtcError::Protocol(
+                "invalid time-based recovery branch".into(),
+            ));
+        }
+        Self::compile_cold_recovery(
+            user_pubkey,
+            threshold,
+            guardian_pubkeys,
+            sequence,
+            cold_pubkeys,
+        )
+    }
+
+    /// The same script for Recovery alone. Revision four also sealed a lock of zero units, and such
+    /// a vault stays recoverable (`OPR-78`, `ADR-0030`).
+    pub fn compile_cold_recovery(
+        user_pubkey: [u8; 33],
+        threshold: u8,
+        guardian_pubkeys: Vec<[u8; 33]>,
+        sequence: u32,
+        cold_pubkeys: Vec<[u8; 33]>,
+    ) -> Result<Self, BtcError> {
+        if !(0x0040_0000..=0x0040_ffff).contains(&sequence) || cold_pubkeys.len() != 3 {
             return Err(BtcError::Protocol(
                 "invalid time-based recovery branch".into(),
             ));

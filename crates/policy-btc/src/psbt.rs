@@ -4,18 +4,21 @@
 //!
 //! Supports:
 //! - Global unsigned transaction (`PSBT_GLOBAL_UNSIGNED_TX = 0x00`)
-//! - Per-input `PSBT_IN_WITNESS_UTXO = 0x01`, `PSBT_IN_PARTIAL_SIG = 0x02`,
+//! - Per-input `PSBT_IN_NON_WITNESS_UTXO = 0x00`, `PSBT_IN_WITNESS_UTXO = 0x01`,
+//!   `PSBT_IN_PARTIAL_SIG = 0x02`,
 //!   `PSBT_IN_SIGHASH_TYPE = 0x03`, `PSBT_IN_WITNESS_SCRIPT = 0x05`,
 //!   and `PSBT_IN_FINAL_SCRIPTWITNESS = 0x08`
 //! - Strict BIP-174 magic (`psbt\xff`) and duplicate-key rejection.
 
 use crate::tx::{push_compact_size, BitcoinTx};
 use crate::BtcError;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use policy_ffi::TxOut;
 use std::collections::{BTreeMap, BTreeSet};
 
 const PSBT_MAGIC: [u8; 5] = [0x70, 0x73, 0x62, 0x74, 0xff];
 const PSBT_GLOBAL_UNSIGNED_TX: u8 = 0x00;
+const PSBT_IN_NON_WITNESS_UTXO: u8 = 0x00;
 const PSBT_IN_WITNESS_UTXO: u8 = 0x01;
 const PSBT_IN_PARTIAL_SIG: u8 = 0x02;
 const PSBT_IN_SIGHASH_TYPE: u8 = 0x03;
@@ -24,12 +27,25 @@ const PSBT_IN_FINAL_SCRIPTWITNESS: u8 = 0x08;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PsbtInput {
+    /// The whole transaction that created the coin.
+    pub non_witness_utxo: Option<Vec<u8>>,
     pub witness_utxo: Option<TxOut>,
     pub witness_script: Option<Vec<u8>>,
     pub sighash_type: Option<u32>,
     /// Compressed 33-byte pubkey -> DER signature (including sighash byte).
     pub partial_sigs: BTreeMap<[u8; 33], Vec<u8>>,
     pub final_script_witness: Option<Vec<Vec<u8>>>,
+}
+
+/// Whose PSBT is read. The strict readers refuse repeated keys, malformed fields, a finalized input
+/// and trailing bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Any,
+    /// A request to a guardian, which carries no previous transaction (`SPN-8`).
+    Guardian,
+    /// The Recovery artifact, which carries the previous transaction of every input (`OPR-73`).
+    Recovery,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +81,9 @@ impl PsbtV0 {
 
         // Input maps
         for inp in &self.inputs {
+            if let Some(ref parent) = inp.non_witness_utxo {
+                write_kv(&mut out, &[PSBT_IN_NON_WITNESS_UTXO], parent);
+            }
             if let Some(ref utxo) = inp.witness_utxo {
                 let mut val = Vec::new();
                 val.extend_from_slice(&utxo.amount.to_le_bytes());
@@ -104,14 +123,32 @@ impl PsbtV0 {
     }
 
     pub fn deserialize(bytes: &[u8]) -> Result<Self, BtcError> {
-        Self::decode(bytes, false)
+        Self::decode(bytes, Profile::Any)
     }
 
     pub(crate) fn deserialize_rev5(bytes: &[u8]) -> Result<Self, BtcError> {
-        Self::decode(bytes, true)
+        Self::decode(bytes, Profile::Guardian)
     }
 
-    fn decode(bytes: &[u8], rev5: bool) -> Result<Self, BtcError> {
+    /// The text form of a PSBT file.
+    pub fn to_base64(&self) -> String {
+        STANDARD.encode(self.serialize())
+    }
+
+    /// Read a Recovery artifact from a PSBT file, in base64 or in the binary form that some signers
+    /// write.
+    pub(crate) fn read_recovery(file: &[u8]) -> Result<Self, BtcError> {
+        if file.starts_with(&PSBT_MAGIC) {
+            return Self::decode(file, Profile::Recovery);
+        }
+        let bytes = STANDARD
+            .decode(file.trim_ascii())
+            .map_err(|_| crate::rev5::error("the file is no PSBT"))?;
+        Self::decode(&bytes, Profile::Recovery)
+    }
+
+    fn decode(bytes: &[u8], profile: Profile) -> Result<Self, BtcError> {
+        let rev5 = profile != Profile::Any;
         if bytes.len() < 6 || bytes[0..5] != PSBT_MAGIC {
             return Err(BtcError::Protocol("invalid PSBT magic".into()));
         }
@@ -162,14 +199,15 @@ impl PsbtV0 {
                 let Some((k, v)) = read_kv(bytes, &mut cursor)? else {
                     break;
                 };
-                if rev5 && (!keys.insert(k.clone()) || matches!(k[0], 0 | 0x07 | 0x08)) {
+                let parent = k[0] == PSBT_IN_NON_WITNESS_UTXO && profile == Profile::Guardian;
+                if rev5 && (!keys.insert(k.clone()) || parent || matches!(k[0], 0x07 | 0x08)) {
                     return Err(crate::rev5::error(
                         "duplicate PSBT input key or unsupported input field",
                     ));
                 }
                 if rev5
                     && match k[0] {
-                        PSBT_IN_WITNESS_UTXO => k.len() != 1,
+                        PSBT_IN_NON_WITNESS_UTXO | PSBT_IN_WITNESS_UTXO => k.len() != 1,
                         PSBT_IN_PARTIAL_SIG => !matches!(k.len(), 34 | 66),
                         PSBT_IN_SIGHASH_TYPE => k.len() != 1 || v.len() != 4,
                         PSBT_IN_WITNESS_SCRIPT => k.len() != 1,
@@ -179,6 +217,9 @@ impl PsbtV0 {
                     return Err(crate::rev5::error("invalid PSBT input field"));
                 }
                 match k[0] {
+                    PSBT_IN_NON_WITNESS_UTXO if k.len() == 1 => {
+                        pin.non_witness_utxo = Some(v);
+                    }
                     PSBT_IN_WITNESS_UTXO if k.len() == 1 => {
                         if v.len() < 9 {
                             return Err(BtcError::Protocol("truncated PSBT witness_utxo".into()));

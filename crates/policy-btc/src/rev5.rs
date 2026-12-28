@@ -51,6 +51,24 @@ pub struct Vault {
 
 impl Vault {
     pub fn parse(descriptor: &str) -> Result<Self, String> {
+        Self::compile(descriptor, VaultScript::compile_time_recovery)
+    }
+
+    /// The vault of a cold artifact, whatever revision sealed it.
+    pub fn parse_cold(descriptor: &str) -> Result<Self, String> {
+        Self::compile(descriptor, VaultScript::compile_cold_recovery)
+    }
+
+    fn compile(
+        descriptor: &str,
+        script: fn(
+            [u8; 33],
+            u8,
+            Vec<[u8; 33]>,
+            u32,
+            Vec<[u8; 33]>,
+        ) -> Result<VaultScript, BtcError>,
+    ) -> Result<Self, String> {
         let fail = || "invalid vault descriptor".to_owned();
         let (body, _) = descriptor.split_once('#').ok_or_else(fail)?;
         let inner = body
@@ -94,7 +112,7 @@ impl Vault {
         {
             return Err(fail());
         }
-        let script = VaultScript::compile_time_recovery(
+        let script = script(
             user_key,
             threshold,
             guard_keys,

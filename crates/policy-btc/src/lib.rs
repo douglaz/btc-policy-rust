@@ -7,6 +7,7 @@ pub mod address;
 pub mod chain;
 pub mod inventory;
 pub mod psbt;
+pub mod recovery;
 pub mod scan;
 #[cfg(test)]
 mod scripted;
