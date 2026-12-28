@@ -343,10 +343,17 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         assert!(Instant::now() < until, "{} wallet warnings", warnings());
         sleep(Duration::from_millis(20));
     }
-    assert_eq!(
-        start("signet", Some(&public)),
-        (0, "serving point reached".into())
-    );
+    // The success text has nowhere to go. The generation is claimed by then, so the start counts.
+    let path = guardian.folder.join("node.toml");
+    fs::write(&path, &filled).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    let started = Command::new(BIN)
+        .args(["--v2", "--start"])
+        .args([&guardian.folder, &path])
+        .stdout(File::options().write(true).open("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!((started.status.code(), started.stderr), (Some(0), vec![]));
 
     let health = || {
         let mut stream = TcpStream::connect(("127.0.0.1", ports[0])).ok()?;

@@ -345,11 +345,17 @@ pub fn main(args: &[String]) -> u8 {
         }
         _ => Err(fail(2, USAGE)),
     };
-    match action {
-        Ok(message) => {
-            println!("{message}");
-            0
+    let told = action.and_then(|message| {
+        let told = writeln!(io::stdout(), "{message}").and_then(|()| io::stdout().flush());
+        match told {
+            // An endorsement is worth its text only. A start has claimed its generation by now,
+            // whatever became of the text.
+            Err(err) if words.first() == Some(&"--endorse") => Err(fail(128, err)),
+            _ => Ok(()),
         }
+    });
+    match told {
+        Ok(()) => 0,
         Err((code, message)) => {
             // The code must reach the caller even if the text cannot.
             let _ = writeln!(io::stderr(), "{message}");
