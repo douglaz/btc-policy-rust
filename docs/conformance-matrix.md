@@ -49,7 +49,7 @@ program meets the clause against its caller.
 No theorem covers these rules, except where one is named. Scripted tests run hours of scanning on a controlled
 clock. `drills` runs whole guardians on a backend that holds and drops calls. Its
 live tests use `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core. The large-network
-rows below refer to specification commit `74e9401eb9e15f7e09813ee3c0c1e9b455536a4e`.
+rows below refer to specification commit `800692bcf0600bdd55b9a4c27a60c3c0d94c830f`.
 
 | Requirement | Rust implementation | Test | Limits |
 | --- | --- | --- | --- |
@@ -81,7 +81,7 @@ These rows are for the revision-five guardian. `rev5::tests` are the engine test
 | `SPN-11`, `SPN-13`, `SPN-14` effective time, nonce pruning and high-water | `PolicyCore/Revision5.lean` | `revision5_a_corrected_clock_is_followed`, `revision5_pruned_nonce_stays_expired`; `rev5::tests` with a clock that runs ahead and is corrected; controls `clock-spike-lasts`, `pruned-nonce-leaves-no-high-water` | A tick while the clock is ahead removes the pairs that look expired. They do not come back (`SPN-32`), but their Duress bits still count |
 | `DUR-7`, `DUR-13`, `DUR-14`, `SPN-38` time ratchet, start and movement of `T` | `PolicyCore/Revision5.lean` | `revision5_armed_cutoff_never_extends`; `rev5::tests` | A repeated acceptance moves the ratchet but does not recompute `T`, which that spend's first acceptance has already capped. A decision while the clock is ahead leaves a late `T`. A Refresh waits for it under both PINs, or the wait would show the arm |
 | `DUR-6` no holder at or after `D` | `PolicyCore/Revision5.lean` | `rev5::tests` | |
-| `DUR-20` an Escape's window ends at `T` and the slack | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_escape_row_lives_to_its_close`, `revision5_windows_held`, `revision5_row_leaves_by_its_own_times`, `exhibit_repeated_decisions_keep_no_old_row`; `rev5::tests`; `drills`; controls `escape-row-dies-with-its-commitment`, `later-decisions-keep-an-opened-row` | An unarmed guardian keeps the row of an opened pair for the duress delay and the slack after its decision, under both PINs |
+| `DUR-20` an Escape's window ends at `T` and the slack | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_escape_row_lives_to_its_close`, `revision5_windows_held`, `revision5_row_leaves_by_its_own_times`, `exhibit_repeated_decisions_keep_no_old_row`; `rev5::tests`; `drills`; controls `escape-row-dies-with-its-commitment`, `later-decisions-keep-an-opened-row` | An unarmed guardian keeps the row of an opened pair for the duress delay and the slack after its decision, under both PINs. `SPN-41` removes a selected Escape and its pair once `T` and the slack have passed, whatever their expiry. Here a row whose own expiry is later stays until then: its window has closed, but it still answers for its commitment |
 | `SPN-45`, `DUR-1` same answers under both PINs | `PolicyCore/Revision5.lean` | `revision5_pre_horizon_silence`, `revision5_refresh_refusal_ignores_the_arm`; `rev5::tests` compares whole answers of one request sequence up to `T` | One sequence, not all. Time is not compared here |
 
 A refused release prints one line per commitment and reason on the guardian's standard error.

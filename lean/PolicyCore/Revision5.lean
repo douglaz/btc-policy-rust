@@ -254,7 +254,9 @@ def State.latest (s : State) : Nat := max s.ratchet s.wall
 def State.keeps (s : State) (now : Nat) (c : Candidate) : Bool :=
   -- An opened row stays until the last window that its own decision can have given an Escape
   -- (`DUR-20`). Later decisions move `T` on an unarmed node, so it does not count here. The arm
-  -- ends the row at the real close (`SPN-41`), which is after `T`: before, both PINs keep the same.
+  -- ends the row at the close of `T` and the slack, before which both PINs keep the same. `SPN-41`
+  -- removes every selected Escape with its pair there, whatever its expiry. Here `c.expiry` still
+  -- holds such a row, whose window has closed (`DUR-20`), and it can answer for its commitment.
   now ≤ c.expiry || (!c.refresh && c.opened &&
     now ≤ c.decidedAt + s.config.duressDelay + s.config.slack &&
     !(s.deadline + s.config.slack < now && s.armed))
