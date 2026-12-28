@@ -294,7 +294,7 @@ RUST_CONTROLS = [
         '        };\n'
         '        let mut failure = None;\n'
         '        for (id, spend) in work {\n'
-        '            // Lockdown ends the ordinary work at once: the Escapes of the next pass are due.\n'
+        '            // Lockdown ends the ordinary work at once, so that it holds up no Escape that is due.\n'
         '            if self.poisoned() || self.locked.load(Ordering::Acquire) != locked {\n'
         '                break;\n'
         '            }\n',
@@ -302,7 +302,7 @@ RUST_CONTROLS = [
         '        };\n'
         '        let mut failure = None;\n'
         '        for (id, spend) in work {\n'
-        '            // Lockdown ends the ordinary work at once: the Escapes of the next pass are due.\n'
+        '            // Lockdown ends the ordinary work at once, so that it holds up no Escape that is due.\n'
         '            if self.poisoned() || self.locked.load(Ordering::Acquire) != locked {\n'
         '                break;\n'
         '            }\n'

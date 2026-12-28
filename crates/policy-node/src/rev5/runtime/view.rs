@@ -191,7 +191,7 @@ pub(super) type History = BTreeMap<String, Authorized>;
 #[derive(Clone)]
 pub(super) struct EscapeMaterial {
     pub(super) spend: Arc<Spend>,
-    /// Set from the policy core once Lockdown makes this Escape due.
+    /// Set once the policy core finds this Escape due: under Lockdown, and inside its window.
     pub(super) selected: bool,
 }
 

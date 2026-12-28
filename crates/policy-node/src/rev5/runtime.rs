@@ -1764,7 +1764,7 @@ impl Runtime {
         };
         let mut failure = None;
         for (id, spend) in work {
-            // Lockdown ends the ordinary work at once: the Escapes of the next pass are due.
+            // Lockdown ends the ordinary work at once, so that it holds up no Escape that is due.
             if self.poisoned() || self.locked.load(Ordering::Acquire) != locked {
                 break;
             }
