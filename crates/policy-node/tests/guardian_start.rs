@@ -139,7 +139,8 @@ fn a_new_guardian_takes_the_folder_of_one_that_ended() {
         .args(["--allow-weak-kdf", "--allow-durable-config"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        // Its warnings have nowhere to go, which must not end it.
+        .stderr(File::options().write(true).open("/dev/full").unwrap())
         .spawn()
         .unwrap();
     let mut input = second.stdin.take().unwrap();

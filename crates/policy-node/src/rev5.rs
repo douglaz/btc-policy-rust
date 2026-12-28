@@ -241,10 +241,10 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     fs::set_permissions(&socket.0, fs::Permissions::from_mode(0o600))
         .map_err(|err| fail(140, err))?;
     if weak {
-        eprintln!("WARNING: weak PIN digest cost (--allow-weak-kdf or BTC_POLICY_ALLOW_WEAK_KDF=1): test guardians only");
+        log::ERR.say("WARNING: weak PIN digest cost (--allow-weak-kdf or BTC_POLICY_ALLOW_WEAK_KDF=1): test guardians only".into());
     }
     if allow_durable {
-        eprintln!("WARNING: storage that survives a reboot is allowed (--allow-durable-config): test guardians only");
+        log::ERR.say("WARNING: storage that survives a reboot is allowed (--allow-durable-config): test guardians only".into());
     }
     let signing = Key::generate().map_err(|err| fail(128, err))?;
     let channel = signing.channel_key().map_err(|err| fail(128, err))?;
@@ -261,8 +261,9 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
         hex::encode(held.channel.public_key())
     );
     publish(folder, &bundle).map_err(|err| fail(128, err))?;
-    println!("{bundle}");
-    io::stdout().flush().map_err(|err| fail(128, err))?;
+    writeln!(io::stdout(), "{bundle}")
+        .and_then(|()| io::stdout().flush())
+        .map_err(|err| fail(128, err))?;
     let mut trouble = transport::Trouble::default();
     loop {
         // The keys exist in this process only, so a failed `accept` must not end it.
@@ -350,7 +351,8 @@ pub fn main(args: &[String]) -> u8 {
             0
         }
         Err((code, message)) => {
-            eprintln!("{message}");
+            // The code must reach the caller even if the text cannot.
+            let _ = writeln!(io::stderr(), "{message}");
             code
         }
     }
