@@ -1,10 +1,12 @@
 //! What a guardian prints while it serves. One thread for each stream does the writing, so a reader
 //! that stalls stops that thread alone, whatever lock the caller holds (`STO-13`).
 
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 /// How many lines wait for a stalled reader. Later ones are dropped and counted.
 pub const WAITING: usize = 256;
@@ -13,6 +15,8 @@ struct Queue {
     lines: VecDeque<String>,
     dropped: u64,
     served: bool,
+    /// The thread has taken a line and has not written it yet.
+    writing: bool,
 }
 
 pub struct Stream {
@@ -35,6 +39,7 @@ impl Stream {
                 lines: VecDeque::new(),
                 dropped: 0,
                 served: false,
+                writing: false,
             }),
             more: Condvar::new(),
         }
@@ -55,7 +60,7 @@ impl Stream {
         let room = queue.lines.len() < WAITING;
         if room {
             queue.lines.push_back(line);
-            self.more.notify_one();
+            self.more.notify_all();
         } else {
             queue.dropped += 1;
         }
@@ -65,14 +70,21 @@ impl Stream {
     /// The next line, and once all have left, how many were dropped behind them.
     fn next(&self) -> String {
         let idle = |queue: &mut Queue| queue.lines.is_empty() && queue.dropped == 0;
-        let mut queue = self
-            .more
-            .wait_while(self.queue(), idle)
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self.queue();
+        queue.writing = false;
+        self.more.notify_all();
+        let mut queue = (self.more.wait_while(queue, idle)).unwrap_or_else(PoisonError::into_inner);
+        queue.writing = true;
         queue.lines.pop_front().unwrap_or_else(|| {
             let dropped = std::mem::take(&mut queue.dropped);
             format!("WARNING: {dropped} lines were dropped here, because nothing read this output")
         })
+    }
+
+    /// Wait until every line is written, or for so long.
+    fn drain(&self, time: Duration) {
+        let waits = |queue: &mut Queue| queue.served && (queue.writing || !queue.lines.is_empty());
+        drop(self.more.wait_timeout_while(self.queue(), time, waits));
     }
 
     fn start(&'static self) -> io::Result<()> {
@@ -96,12 +108,27 @@ pub fn start() -> io::Result<()> {
     ERR.start()
 }
 
+/// Dropped by the main thread as it ends, a panic included: the process ends with it, and the
+/// reason still waits in the queue. A stalled reader delays that end by one second.
+pub struct LastWords;
+
+impl Drop for LastWords {
+    fn drop(&mut self) {
+        ERR.drain(Duration::from_secs(1));
+    }
+}
+
 /// Print panics the same way. The standard hook writes to standard error before it unwinds, so a
-/// panic under the policy lock would keep that lock for as long as a reader stalls.
+/// panic under the policy lock would keep that lock for as long as a reader stalls. As in that
+/// hook, `RUST_BACKTRACE` adds the calls.
 pub fn take_panics() {
     std::panic::set_hook(Box::new(|panic| {
         let thread = thread::current();
         let name = thread.name().unwrap_or("unnamed");
-        ERR.say(format!("the {name} thread {panic}"));
+        let trace = Backtrace::capture();
+        ERR.say(match trace.status() {
+            BacktraceStatus::Captured => format!("the {name} thread {panic}\n{trace}"),
+            _ => format!("the {name} thread {panic}"),
+        });
     }));
 }

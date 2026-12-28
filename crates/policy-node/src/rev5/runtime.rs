@@ -2242,6 +2242,7 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
 
 pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
     log::take_panics();
+    let _last_words = log::LastWords;
     let (runtime, listener, workers) = assembled(held, ready);
     workers.release(&runtime);
     run(runtime, &listener)
