@@ -4,7 +4,7 @@ target: btc-policy-operator-rs
 requirements:
   - id: OPR-50
     status: partial
-    limits: backend exchanges only; the full UTXO-set scan in watch is the only long call
+    limits: backend exchanges only; the full UTXO-set scan of watch and recover is the only long call
     implementation: crates/policy-btc/src/lib.rs
     tests:
       - crates/policy-btc/src/lib.rs
@@ -15,10 +15,57 @@ requirements:
       - operator-accepts-a-framed-prefix
   - id: OPR-82
     status: partial
-    limits: scan, walk and tip bracket of watch; no evidence for single coins, so no command composes from this inventory
+    limits: watch has no evidence for single coins; recover has
     implementation: crates/policy-btc/src/inventory.rs
     tests:
       - crates/policy-btc/src/scripted.rs
     controls:
       - operator-skips-the-merkle-root
       - third-bracket-refuses-a-new-tip
+      - recovery-ignores-the-scanned-output
+      - recovery-lock-counted-from-the-coins-own-block
+  - id: OPR-72
+    status: verified
+    limits: the specification names no fee for a Recovery; the rate of OPR-36 is used
+    implementation: crates/policy-operator/src/recover.rs
+    tests:
+      - crates/policy-operator/src/recover/tests.rs
+      - crates/policy-operator/tests/recover.rs
+    controls:
+      - recovery-planned-while-immature
+      - recovery-finalized-while-immature
+      - recovery-with-another-lock
+      - recovery-with-a-second-payment
+      - recovery-of-a-coin-the-chain-does-not-hold
+      - recovery-trusts-the-stated-amount
+      - recovery-with-one-signature
+      - recovery-counts-an-invalid-signature
+      - recovery-pays-an-address-of-another-network
+  - id: OPR-73
+    status: verified
+    limits: the artifact only; the checks of a holder have no command
+    implementation: crates/policy-btc/src/recovery.rs
+    tests:
+      - crates/policy-operator/src/recover/tests.rs
+      - crates/policy-operator/tests/recover.rs
+    controls:
+      - recovery-trusts-the-previous-transaction
+  - id: OPR-74
+    status: partial
+    limits: recover only; there is no balance command
+    implementation: crates/policy-operator/src/recover.rs
+    tests:
+      - crates/policy-operator/src/recover/tests.rs
+      - crates/policy-operator/tests/recover.rs
+    controls:
+      - recovery-on-another-network
+  - id: OPR-75
+    status: verified
+    implementation: crates/policy-operator/src/recover.rs
+    tests:
+      - crates/policy-operator/src/recover/tests.rs
+      - crates/policy-operator/tests/recover.rs
+    controls:
+      - recovery-sent-without-the-flag
+      - recovery-sent-on-any-flag-value
+      - recovery-sent-without-a-mempool-test

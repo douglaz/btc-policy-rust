@@ -12,10 +12,27 @@ The clause numbers refer to specification commit
 
 | Requirement | Lean theorems | Rust implementation | Test and control |
 | --- | --- | --- | --- |
-| `CHN-19` Bitcoin Core's script-specific dust thresholds | `dust_p2wpkh_exact`, `dust_p2wsh_exact`, `dust_p2tr_exact`, `dust_p2sh_exact`, `dust_p2pkh_exact`, `dust_op_return_zero` | `policy-ffi::dust_threshold`, `policy-btc::{tx,escape}`, `policy-operator::plan_recovery` | `policy-ffi/tests/codec.rs`; `policy-operator` `tests` (293 and 294 sat to P2WPKH); control `flat-dust-floor` |
+| `CHN-19` Bitcoin Core's script-specific dust thresholds | `dust_p2wpkh_exact`, `dust_p2wsh_exact`, `dust_p2tr_exact`, `dust_p2sh_exact`, `dust_p2pkh_exact`, `dust_op_return_zero` | `policy-ffi::dust_threshold`, `policy-btc::{tx,escape,recovery}` | `policy-ffi/tests/codec.rs`; `recover::tests` (293 sat to P2WPKH); control `flat-dust-floor` |
 | BIP-143 digests | `BtcCodec.bip143_all_signed_fields`, `BtcCodec.parseTx_serializeSegwit`, `BtcCodec.parseCompactSize_encodeCompactSize` | `policy-ffi::bip143_digest`, `policy-btc::tx` | `policy-ffi/tests/codec.rs` over two published digests; live Core `drills` |
-| BIP-68 check of a lock in blocks | `recoverySequenceMatchesLock_sound`, `recovery_lock_rejects_disable_bit`, `recovery_lock_rejects_time_bit`, `exhibit_csv_144_accepts_and_rejects` | `policy-ffi::recovery_sequence_matches_lock`, `policy-operator::plan_recovery` | `policy-operator` `tests`; control `recovery-csv-bypass`. A vault's own lock counts time, which this check refuses. No command composes or finalizes a Recovery (`OPR-72`, `OPR-75`) |
-| `WIR-43` descriptor backup, and `V9` no mainnet in the commands that read it | none | `policy-operator::{verify_descriptor_backup_json,validate_non_mainnet}` | `policy-operator` `tests` |
+| `WIR-43` descriptor backup, and `V9` no mainnet in `backup-verify` and `watch` | none | `policy-operator::{verify_descriptor_backup_json,validate_non_mainnet}` | `policy-operator` `tests` |
+
+### `recover`
+
+No theorem covers these rows. `recover::tests` runs the commands on a scripted backend. The live
+drill, `policy-operator/tests/recover.rs`, runs the program on Bitcoin Core with no guardian, and Bitcoin
+Core signs for the holders. The clause numbers of these rows refer to specification commit
+`87d5d4d`.
+
+| Requirement | Rust implementation | Test and control | Limits |
+| --- | --- | --- | --- |
+| `OPR-72`, `OPR-62`, `CHN-10` maturity of each coin, no premature Recovery, version 2 and the sealed lock on every input | `policy-operator::recover`, `policy-btc::recovery` | `recover::tests`; live drill before and after maturity, with all coins and one chosen coin; controls `recovery-planned-while-immature`, `recovery-finalized-while-immature`, `recovery-lock-counted-from-the-coins-own-block`, `recovery-with-another-lock` | The fee has no argument and no ceiling: it is `OPR-36`'s rate for the largest size after signing |
+| `OPR-72`, `OPR-73`, `CHN-9` exactly this vault's Recovery, each input with its whole previous transaction, two valid signatures in descriptor order | `policy-btc::recovery` | `recover::tests` and live drill, with altered artifacts; controls `recovery-with-a-second-payment`, `recovery-of-a-coin-the-chain-does-not-hold`, `recovery-trusts-the-previous-transaction`, `recovery-trusts-the-stated-amount`, `recovery-with-one-signature`, `recovery-counts-an-invalid-signature` | The holders' own checks are theirs. This program has no command for them |
+| `OPR-75` a broadcast needs `--broadcast yes` and follows a mempool test | `policy-operator::recover` | `recover::tests`, live drill; controls `recovery-sent-without-the-flag`, `recovery-sent-on-any-flag-value`, `recovery-sent-without-a-mempool-test` | |
+| `OPR-74`, `OPR-12`, `OPR-78`, `OPS-23` Recovery from the backup file alone, or from a sealed set of revision 4 or 5 | `policy-operator::recover`, `policy-btc::rev5::Vault::parse_cold` | `recover::tests`, live drill from both sources | A set that lacks a later rule is read. No vault of revision 4 was available for a live test |
+| `OPR-37`, `WTC-3` address and backend on the sealed network | `policy-btc::address`, `policy-btc::inventory` | `address` tests over the published vectors of BIP-173 and BIP-350, `recover::tests`; controls `recovery-pays-an-address-of-another-network`, `recovery-on-another-network` | Test networks share legacy address versions, so a legacy address does not tell signet from regtest |
+| `OPR-82` evidence of each coin | `policy-btc::inventory` | `scripted`; control `recovery-ignores-the-scanned-output` | `recover` only |
+| `OPR-4`, `OPR-5`, `OPR-8`, `OPR-16`, `OPR-17` exit statuses, arguments, no backend text, private cookie read for each call | `policy-operator::recover`, `policy-btc::BitcoinRpcClient` | `recover::tests`, `policy-btc` `tests` | `watch` still reads its cookie once, and the other commands exit 1 for a wrong command line |
+| `OPR-76`, `OPR-77` coercion order in the help, and the exit of an older vault | `policy-operator::recover` | `recover::tests` | |
 
 ## Revision-five wire and ceremony rules
 
@@ -57,7 +74,7 @@ rows below refer to specification commit `800692bcf0600bdd55b9a4c27a60c3c0d94c83
 | `SPN-39`, `DUR-31` repeated Escape broadcast | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_only_the_window_ends_an_escape`, `revision5_settled_blocks_hot`; `drills`; controls `settlement-ends-an-escape`, `lost-escape-abandoned`, `non-due-escape-gets-backend-work` | A reorganization can require cache repair before another broadcast |
 | `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | `vault_wallet_serving` is true only while the wallet served the published cache |
 | `OPR-50` Operator backend framing and deadlines | `policy-btc::BitcoinRpcClient`, `policy-btc::scan` | `tests`; live Core `drills`; control `operator-accepts-a-framed-prefix` | Backend exchanges only |
-| `OPR-82` Operator inventory and tip bracket | `policy-btc::inventory`, `policy-operator::watch` | `scripted`; `policy-operator/tests/watch.rs`; controls `operator-skips-the-merkle-root`, `third-bracket-refuses-a-new-tip` | `watch` only, without evidence for single coins |
+| `OPR-82` Operator inventory and tip bracket | `policy-btc::inventory`, `policy-operator::watch` | `scripted`; `policy-operator/tests/watch.rs`; controls `operator-skips-the-merkle-root`, `third-bracket-refuses-a-new-tip` | Without evidence for single coins, which `recover` adds |
 
 ## Signing, the Hot window and the Escape window
 

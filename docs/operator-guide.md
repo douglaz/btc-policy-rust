@@ -4,7 +4,8 @@ How to check a backup, watch the guardians of a vault, and what to know about it
 its Recovery. The [ceremony files](revision-five-ceremony.md) describe how to create a vault,
 and the [transport guide](revision-five-transport.md) how to run its guardians.
 
-`backup-verify`, `watch` and `recover-plan` refuse a backup for mainnet.
+`backup-verify` and `watch` refuse a backup for mainnet. `recover` takes one: it is the way out of a
+vault and it runs no guardian. It is tested on regtest only.
 
 ## 1. Backup verification (`backup-verify`, `WIR-43`)
 
@@ -70,24 +71,101 @@ While the wallet cannot be used, the guardian goes on from full scans and new bl
 `"vault_wallet_serving": false`. Signing, Lockdown and Automatic Escape do not depend
 on the wallet.
 
-## 3. Cold Recovery
+## 3. Recovery without guardians
 
-When the guardians cannot sign, two of the three cold keys can spend each coin of the vault once
-its time lock has passed. **No command of this repository builds or signs that transaction for
-you.** Test yours with your own tools before you need it. The
-[mixed regtest](revision-five-transport.md) builds one from the sealed descriptor and confirms it
-on Bitcoin Core.
+Two of the three recovery keys can spend each coin of the vault once its time lock has passed.
+This needs no guardian, no coordinator and no PIN. It also is the way out of a vault that this
+program cannot operate, such as one that an older revision sealed: its coins leave this way as
+each one matures, and the vault cannot be rotated.
 
-The lock is the number in `older(…)` of the backup's descriptor. It counts time and not blocks,
-in units of 512 seconds. The transaction has version 2, and the `nSequence` of each input is that
-number.
+> **If you were coerced, stop here first.** Cut the power of the coordinator. Do nothing while you
+> may still be captive. Once you are safe, verify Lockdown with `/healthz` of every guardian and
+> with nothing else. The order is that of `OPS-11` to `OPS-16` in the specification.
 
-`recover-plan` checks a fee limit, the dust thresholds and an `nSequence` against a lock **in
-blocks** that you give it. It does not read the lock in the backup, and it refuses every
-`nSequence` that counts time. So it cannot approve the Recovery of a vault, and a plan that it
-prints says nothing about whether the vault's script accepts it:
+You need:
+
+- `descriptor-backup.json`. Give it with `--backup`. If you have the whole sealed folder, give
+  that with `--sealed` instead.
+- Your own synchronized Bitcoin Core on the vault's network. It needs no wallet and no transaction
+  index, but it must hold the blocks of the vault's coins, so it cannot be pruned past them.
+- A file with one `user:password` line that only you can read, such as Bitcoin Core's `.cookie`.
+- Two of the three recovery keys, each with its holder. **No key ever enters this program.**
+- An address that you control, for the coins.
+
+### Step 1: plan
 
 ```bash
-LEAN_ABORT_ON_PANIC=1 btc-policy-operator-rs recover-plan \
-  descriptor-backup.json <blocks> <nsequence> <dest_script_pubkey_hex> 40000 500 2000
+btc-policy-operator-rs recover plan --backup descriptor-backup.json \
+  --core 127.0.0.1:8332 --core-auth ~/.bitcoin/.cookie \
+  --to <ADDRESS> --out recovery.psbt
 ```
+
+The program checks that Bitcoin Core follows the vault's network, then scans for the vault's
+coins. On a public chain that can take hours. Progress goes to standard error, and there is no
+time limit. Ctrl-C is safe: nothing is written yet. Bitcoin Core may finish the lost scan, and a
+later run waits for it.
+
+The report has one line for each coin. The lock of each coin runs by itself, from the median time
+past of the block before the coin's own. "Median time past" is the clock of the chain, which is
+about an hour behind yours. A coin line says `mature`, or how much chain time is left.
+
+- If a coin that would be spent is immature, the program refuses and writes nothing. Wait, or
+  spend only the mature ones: name each with `--coin <TXID:VOUT>`, as the report writes it.
+- The payment takes everything that the spent coins hold, less the fee. The fee rate comes from
+  your Bitcoin Core: its six-block estimate or its mempool's floor, whichever is higher. The
+  report prints the fee in satoshis. Check it. No option changes it.
+- `--out` is always a new file. No file is replaced, so give a new name for each run.
+
+### Step 2: two holders sign
+
+Send `recovery.psbt` to the first holder, and what comes back to the second. Tell each of them the
+address **by another way** than the file, such as by voice. Each holder uses their own machine,
+their own copy of `descriptor-backup.json` and their own Bitcoin Core, and checks before signing:
+
+1. Each input is a coin of the vault. `decodepsbt` lists the inputs. `gettxout <TXID> <VOUT>` must
+   show each one with the address that `deriveaddresses` gives for the backup's descriptor.
+2. The one output pays the address that you told them.
+3. There is no other output, and the amount is that of the coins less a fee that you both accept.
+
+A holder who sees anything else does not sign.
+
+The holder signs with a tool that knows the vault's script and signs `SIGHASH_ALL`. The tests of
+this repository use Bitcoin Core's `descriptorprocesspsbt`, which needs no wallet: its descriptor
+is that of the backup without the `#` and what follows, with the holder's own public key replaced
+by their private key in WIF, its signature type is `ALL`, and `finalize` is `false`. Whoever sees
+that descriptor holds the key, so use an offline machine and keep it out of the shell history.
+
+### Step 3: finalize
+
+```bash
+btc-policy-operator-rs recover finalize --backup descriptor-backup.json \
+  --core 127.0.0.1:8332 --core-auth ~/.bitcoin/.cookie \
+  --psbt signed.psbt --out recovery.hex
+```
+
+This checks the file again, reads the chain again and refuses anything that is not exactly a
+Recovery of this vault: another sequence, a second payment, a coin that is not an unspent coin of
+the vault, an amount that is not the coin's, a missing previous transaction, or fewer than two
+valid recovery signatures on an input. Then it writes the final transaction and asks Bitcoin Core
+whether its mempool would take it.
+
+**Nothing is sent yet.** Compare the address, the amount and the fee in the report with what you
+planned. Then run the same command with a new `--out` and `--broadcast yes`. It sends the
+transaction through your own Bitcoin Core, and no guardian is asked. You can also send the file
+`recovery.hex` from any other node with `sendrawtransaction`.
+
+If the program is interrupted or loses its connection while it sends, the transaction may be out.
+The file holds its exact bytes, and sending the same bytes again is safe. Look for its id first.
+
+### Practise it
+
+Do this once with a small vault that has a short lock and on the machines that you would really
+use. The `nSequence` and the lock come from the descriptor, in units of 512 seconds, and you never
+type them.
+
+The exit status is 0 for success, 1 for a refusal and 2 for a wrong command line. `recover --help`
+repeats the short version of this section.
+
+A PSBT that the reference Operator plans can lack the previous transactions of its inputs.
+`finalize` refuses it and says so. Plan with this program instead: the reference Operator can
+finalize that file.

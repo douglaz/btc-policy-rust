@@ -9,18 +9,7 @@ requirements:
       - crates/policy-operator/src/lib.rs
   - id: V9-MAINNET-REFUSAL
     status: verified
-    limits: the commands that read a descriptor backup; the guardian has its pilot flag
+    limits: backup-verify and watch; recover reads a mainnet backup, and the guardian has its pilot flag
     implementation: crates/policy-operator/src/lib.rs
     tests:
       - crates/policy-operator/src/lib.rs
-  - id: CSV-RECOVERY-LOCK
-    status: partial
-    limits: a lock in blocks only, which no vault has; no command composes a Recovery
-    theorems:
-      - PolicyProofs.recoverySequenceMatchesLock_sound
-      - PolicyProofs.recovery_lock_rejects_disable_bit
-      - PolicyProofs.recovery_lock_rejects_time_bit
-    tests:
-      - crates/policy-operator/src/lib.rs
-    controls:
-      - recovery-csv-bypass
