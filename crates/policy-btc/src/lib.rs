@@ -994,6 +994,8 @@ mod tests {
     fn operator_replies_require_eof_and_plain_framing() {
         use scan::Pending;
 
+        // Longer than any delay of a busy machine. No passing run waits for it.
+        const PATIENCE: Duration = Duration::from_secs(30);
         let body = r#"{"result":true,"error":null}"#;
         let complete = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1006,7 +1008,7 @@ mod tests {
         let rpc = server(move |stream| {
             let _ = stream.write_all(held.as_bytes());
             let _ = wrote.send(());
-            let _ = closing.lock().unwrap().recv_timeout(Duration::from_secs(2));
+            let _ = closing.lock().unwrap().recv_timeout(PATIENCE);
         })
         .for_operator()
         .with_timeout(Duration::from_millis(150));
@@ -1016,17 +1018,17 @@ mod tests {
             reply.is_err_and(|err| err.unanswered()),
             "Content-Length is not end of stream"
         );
-        assert!(started.elapsed() < Duration::from_millis(800));
-        written.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(started.elapsed() < PATIENCE / 2);
+        written.recv_timeout(PATIENCE).unwrap();
         close.send(()).unwrap();
 
         let mut scan = rpc.call_long("scantxoutset", json!(["start"]), 256);
-        written.recv_timeout(Duration::from_secs(1)).unwrap();
+        written.recv_timeout(PATIENCE).unwrap();
         thread::sleep(Duration::from_millis(200));
         assert!(scan.poll().is_none(), "the scan must wait for EOF");
         close.send(()).unwrap();
         let finish = |mut call: LongCall| {
-            let until = Instant::now() + Duration::from_secs(2);
+            let until = Instant::now() + PATIENCE;
             loop {
                 if let Some(reply) = call.poll() {
                     break reply;

@@ -42,6 +42,12 @@ impl Drop for Guardian {
 
 impl Guardian {
     fn enroll(folder: PathBuf) -> Self {
+        let socket = folder.join("ceremony.sock");
+        assert!(
+            socket.as_os_str().len() < 108,
+            "a Unix socket path must be under 108 bytes, so TMPDIR must be shorter: {}",
+            socket.display()
+        );
         fs::create_dir(&folder).unwrap();
         fs::set_permissions(&folder, Permissions::from_mode(0o700)).unwrap();
         let mut process = Command::new(BIN)
@@ -324,13 +330,6 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
             "{chain} {challenge:?}"
         );
     }
-    assert_eq!(
-        start("signet", Some(&public)),
-        (0, "serving point reached".into())
-    );
-
-    let health = || {
-        let mut stream = TcpStream::connect(("127.0.0.1", ports[0])).ok()?;
     // The missing wallet support is told once, and before the bind.
     let taken = TcpListener::bind(("127.0.0.1", ports[0])).unwrap();
     assert_eq!(start("signet", Some(&public)).0, 121);
@@ -344,6 +343,13 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         assert!(Instant::now() < until, "{} wallet warnings", warnings());
         sleep(Duration::from_millis(20));
     }
+    assert_eq!(
+        start("signet", Some(&public)),
+        (0, "serving point reached".into())
+    );
+
+    let health = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", ports[0])).ok()?;
         stream
             .set_read_timeout(Some(Duration::from_millis(300)))
             .ok()?;
