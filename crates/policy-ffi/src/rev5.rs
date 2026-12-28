@@ -703,6 +703,39 @@ mod tests {
     }
 
     #[test]
+    fn an_escape_waits_for_its_window_after_an_early_lockdown_and_then_leaves() {
+        let duress = |now| Command {
+            pin: 2,
+            hot_charge: 0,
+            ..at(now, spend("b"))
+        };
+        // The ratchet is past `T` when a holder decision writes it.
+        let ratchet = engine();
+        open(&ratchet, &at(2000, spend("ahead")));
+        open(&ratchet, &duress(1021));
+        // The clock reads a time inside the window once, and is corrected.
+        let spike = engine();
+        open(&spike, &duress(1021));
+        code(&spike, &plain("tick", "", 1040));
+        // Alone, the spend of the second one fires at 1036, which caps its `T`.
+        for (engine, opens) in [(ratchet, 1081), (spike, 1035)] {
+            let ask = |now| engine.step(&release("escape-b", now), true).unwrap();
+            for early in [1022, opens - 1] {
+                let reply = ask(early);
+                assert_eq!((reply.code.as_str(), reply.locked_down), ("waiting", true));
+            }
+            for due in [opens, opens + 10] {
+                let reply = ask(due);
+                assert_eq!(
+                    (reply.code.as_str(), reply.release_until),
+                    ("release", opens + 10)
+                );
+            }
+            assert_eq!(ask(opens + 11).code, "waiting");
+        }
+    }
+
+    #[test]
     fn a_nonce_is_pruned_by_an_accept_after_both_its_clocks_and_never_returns() {
         let run = |elapsed| {
             let engine = engine();

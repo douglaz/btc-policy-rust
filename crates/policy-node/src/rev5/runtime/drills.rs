@@ -989,6 +989,54 @@ fn a_lockdown_whose_attribute_cannot_be_stored_still_sends_the_escape() {
     }
 }
 
+/// `DUR-20` and `DUR-31`: a clock that ran ahead can latch Lockdown before `T`. Until `T` nothing of
+/// the Escape is signed or counted, and then the Escape leaves.
+#[test]
+fn an_early_lockdown_sends_no_escape_before_its_window() {
+    LONGER.set(5);
+    let script = Arc::new(Script::default());
+    let federation = script.federation(SLACK);
+    for (runtime, ..) in &federation.members {
+        let ahead = wall() + 600;
+        let accepted = Command {
+            nonce: "ahead".into(),
+            id: "ahead".into(),
+            escape: "ahead-escape".into(),
+            key: "ahead".into(),
+            now: ahead,
+            seen: ahead,
+            expiry: ahead + 300,
+            pin: 1,
+            present: true,
+            ..runtime.command("admit")
+        };
+        assert_eq!(runtime.state().apply(&accepted, true).unwrap().code, "accepted");
+    }
+    let (_, escape) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
+    *script.next.lock().unwrap() = escape;
+    let opens = wall() + DURESS + LONGER.get();
+    federation.submit(COIN, DURESS_PIN);
+    until(2, "Lockdown", || {
+        let mut members = 0..federation.live;
+        members
+            .all(|member| federation.health(member).locked_down)
+            .then_some(())
+    });
+    assert!(wall() < opens, "Lockdown came with the quorum");
+    let begun = |runtime: &Runtime| {
+        let state = runtime.state();
+        let mut candidates = state.candidates.values();
+        candidates.any(|candidate| candidate.is_escape && candidate.released)
+            || state.escape_history.values().any(|slot| slot.selected)
+    };
+    until(DURESS + LONGER.get() + 5, "a signed Escape", || {
+        let begun = federation.members.iter().any(|(runtime, ..)| begun(runtime));
+        assert!(!begun || wall() >= opens, "the Escape left before its window");
+        begun.then_some(())
+    });
+    script.until_sent_after(0);
+}
+
 /// Fill a new pipe and put it behind standard output and standard error, as a terminal does that
 /// was stopped or a log reader that hangs.
 fn stall_output() -> std::io::PipeReader {

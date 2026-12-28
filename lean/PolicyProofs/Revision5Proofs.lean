@@ -291,6 +291,25 @@ theorem revision5_release_binds_one_commitment (s : State) (input : Command)
             simpa [resident, Candidate.replaces, and_assoc] using replaced
   · simp [pure, State.observe] at released
 
+/-- `DUR-8`, `DUR-20`, `DUR-31`: before `T` no partial, no handoff and no export of an Escape is
+released, whatever has latched Lockdown. The premise `escape` says that no accepted spend has this
+id, so the id can only name an Escape. -/
+theorem revision5_no_escape_before_its_window (s : State) (input : Command)
+    (early : s.wall < s.deadline)
+    (escape : ∀ c ∈ s.candidates, c.admitted = true → c.id ≠ input.id) :
+    (s.release input).2.code ≠ "release" ∧ (s.exportParent input).2.code ≠ "export" := by
+  have waits : (s.release input).2.code ≠ "release" := by
+    intro released
+    obtain ⟨c, known, admitted, named, due, _⟩ :=
+      revision5_release_binds_one_commitment s input released
+    have own : (c.escape == input.id) = true :=
+      beq_iff_eq.mpr (named.resolve_left (escape c known admitted))
+    rw [own] at due
+    simp only [State.eligible, Bool.and_eq_true, decide_eq_true_eq, if_true] at due
+    omega
+  refine ⟨waits, ?_⟩
+  simp [State.exportParent, waits, State.observe]
+
 /-- Signing one commitment leaves nothing behind that could refuse another. -/
 theorem revision5_release_leaves_no_trace (s : State) (input : Command) :
     (s.release input).1 = s := by

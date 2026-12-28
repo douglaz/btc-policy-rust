@@ -38,8 +38,9 @@ The revision-five theorems cover:
 - that an armed `T` never moves later at a holder decision, that the row of a
   selected Escape lives until its window closes in every state that a run of steps
   reaches, and that later decisions of other pairs keep no row;
-- that settlement ends a Hot spend and a Refresh, and that only the close of its
-  window ends an Escape.
+- that settlement ends a Hot spend and a Refresh, that nothing of an Escape is
+  released or exported before its window opens at `T`, whatever has latched
+  Lockdown, and that only the close of its window ends an Escape.
 
 Their premises concern the state and inputs passed into Lean. They do not show
 how `T` is computed, that the resident transaction Rust reports is the one in

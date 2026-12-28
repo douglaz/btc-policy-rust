@@ -788,6 +788,14 @@ def main() -> int:
             "Revision5Proofs",
         ),
         (
+            "escape-leaves-before-its-window",
+            "PolicyCore/Revision5.lean",
+            "c.duress && s.armed && s.deadline ≤ s.wall\n",
+            "c.duress && s.armed\n",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
             "freeze-clears-armed",
             "PolicyCore/EscapeFreeze.lean",
             "    let armed' := st.armed || isDuress",

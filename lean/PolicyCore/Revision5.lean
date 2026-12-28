@@ -539,7 +539,8 @@ def State.admit (s : State) (input : Command) : State × Reply :=
           | (charged, some gate, delay) => charged.remember input gate duress delay
           | (charged, none, _) => charged.remember input (charged.ruleSpend input) duress
 
-/-- `SPN-38`: the close of a Hot window is read at the ratchet too, every other close is not. -/
+/-- `SPN-38`: the close of a Hot window is read at the ratchet too. Every other close and every
+opening is read at effective time. -/
 def State.closeRead (s : State) (c : Candidate) (escape : Bool) : Nat :=
   if escape || c.refresh then s.wall else s.latest
 
@@ -547,10 +548,12 @@ def State.closesAt (s : State) (c : Candidate) (escape : Bool) : Nat :=
   if escape then s.deadline + s.config.slack else c.close s.config
 
 /-- A settled pair releases no Hot spend and no Refresh again. Its Escape stays due until the window
-closes, so an eviction or a reorganization is answered with another send (`SPN-39`, `DUR-31`). -/
+closes, so an eviction or a reorganization is answered with another send (`SPN-39`, `DUR-31`).
+Lockdown does not show that this window is open: it latches at the ratchet, and it stays when the
+clock is corrected to before `T` (`DUR-7`, `DUR-20`). -/
 def State.eligible (s : State) (c : Candidate) (escape : Bool) (elapsed : Nat) : Bool :=
   c.admitted && c.opened && !s.poisoned && s.closeRead c escape ≤ s.closesAt c escape &&
-    if escape then s.locked && c.duress && s.armed
+    if escape then s.locked && c.duress && s.armed && s.deadline ≤ s.wall
     else !c.settled && !s.locked && !s.armed && c.fireAt ≤ s.wall &&
       (if c.refresh then !s.refreshBlocked else c.holdAt ≤ elapsed)
 
