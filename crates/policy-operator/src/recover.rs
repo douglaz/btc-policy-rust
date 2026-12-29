@@ -417,8 +417,8 @@ impl Chain {
             );
         }
         let coins = self.inventory.coins.keys().map(|point| self.maturity(point));
-        // Nobody knows when blocks come, so a coin that waits for some is never the first by time.
-        if let Some(first) = coins.min_by_key(|coin| (coin.blocks, coin.due)) {
+        // By time alone (`OPR-62`). What a coinbase output waits for besides stands beside it.
+        if let Some(first) = coins.min_by_key(|coin| (coin.due, coin.blocks)) {
             let mut when = match first.wait {
                 0 => "reached".into(),
                 wait => format!("in {}", duration(wait)),

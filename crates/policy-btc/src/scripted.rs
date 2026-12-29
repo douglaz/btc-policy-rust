@@ -1343,6 +1343,15 @@ fn evidence_that_does_not_fit_refuses_the_whole_inventory() {
 
 #[test]
 fn a_pruned_backend_is_named_before_the_scan_and_when_a_block_is_missing() {
+    // Bitcoin Core gives many refusals the same code.
+    for (text, missing) in [("Block not available (pruned data)", true), ("Something else", false)] {
+        let error = BtcError::Rpc { code: -1, message: text.into() }.in_own_words();
+        assert_eq!(error.missing_block(), missing);
+        let (world, _, paid) = funded();
+        world.fail(move |called, _| (called == "getrawtransaction").then(|| Err(error.clone())));
+        let shown = prove(&world, &paid).0.unwrap_err().to_string();
+        assert_eq!(shown.contains("is missing there"), missing, "{shown}");
+    }
     let (world, _, paid) = funded();
     let shared = Rc::downgrade(&world);
     world.fail(move |called, params| match called {

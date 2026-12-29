@@ -37,6 +37,8 @@ const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
 const COOKIE_LIMIT: usize = 4_096;
 /// The id of every request that is not in a batch.
 const REQUEST_ID: &str = "btc-policy-rust";
+/// How Bitcoin Core's text begins when it lacks a block.
+const MISSING_BLOCK: &str = "Block not available";
 /// What `call_trimmed` keeps of a string: more than a vault script or a hash needs in hex.
 const TRIMMED: usize = 128;
 
@@ -68,6 +70,12 @@ impl BtcError {
         )
     }
 
+    /// Core's answer when it knows a block and does not have its transactions. It shares its code
+    /// with many other refusals.
+    pub(crate) fn missing_block(&self) -> bool {
+        matches!(self, Self::Rpc { code: -1, message } if message.starts_with(MISSING_BLOCK))
+    }
+
     /// The same failure in this program's words. The backend chose the text of a refusal, so none
     /// of it may reach a diagnostic (`OPR-8`). The status and a code of Core's range stay.
     fn in_own_words(self) -> Self {
@@ -80,6 +88,10 @@ impl BtcError {
                 };
                 Self::HttpStatus(status, reason.into())
             }
+            error if error.missing_block() => Self::Rpc {
+                code: -1,
+                message: MISSING_BLOCK.into(),
+            },
             Self::Rpc { code, .. } => {
                 let code = if (-999..0).contains(&code) { code } else { -1 };
                 let message = match code {

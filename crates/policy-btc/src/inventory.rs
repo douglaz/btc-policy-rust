@@ -181,6 +181,9 @@ impl<B: Backend> Reader<'_, B> {
             if coins.iter().any(|(_, _, coin)| coin.height != height) {
                 return Err(bad("the scan gives one transaction two heights"));
             }
+            if height > inventory.anchor.height {
+                return Err(bad("the scan gives a coin above the tip"));
+            }
             let own = self.header(&mut headers, height)?;
             let since = if height == 0 {
                 own.time
@@ -193,8 +196,7 @@ impl<B: Backend> Reader<'_, B> {
             };
             let raw = self.ask("getrawtransaction", json!([txid, false, own.hash]));
             let raw = text(&raw.map_err(|error| match error {
-                // Core's answer when it knows the block and has deleted its transactions.
-                BtcError::Rpc { code: -1, .. } => BtcError::Rpc {
+                error if error.missing_block() => BtcError::Rpc {
                     code: -1,
                     message: format!(
                         "the block at height {height} made a coin of the vault and is missing there. \
@@ -264,7 +266,11 @@ impl<B: Backend> Reader<'_, B> {
         let estimate = match self.ask("estimatesmartfee", json!([6, "CONSERVATIVE"])) {
             // A backend that estimates no fees refuses the call, such as one with -blocksonly.
             Err(BtcError::Rpc { .. }) => Value::Null,
-            reply => reply?["feerate"].take(),
+            reply => {
+                let reply = reply?;
+                let row = reply.as_object().ok_or_else(|| bad("a fee quote is malformed"))?;
+                row.get("feerate").cloned().unwrap_or_default()
+            }
         };
         let estimate = (!estimate.is_null()).then(|| quote(&estimate)).transpose()?;
         let pool = self.ask("getmempoolinfo", json!([]))?;

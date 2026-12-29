@@ -529,8 +529,9 @@ fn refused(desk: &Desk, psbt: &PsbtV0, reason: &str) {
 }
 
 #[test]
-fn the_earliest_maturity_counts_the_blocks_of_a_coinbase_output() {
-    // The height of each coin, and whether a coinbase made it. The locks end at 10,512 s.
+fn the_earliest_maturity_is_by_time_and_shows_the_blocks_of_a_coinbase_output() {
+    // The height of each coin, and whether a coinbase made it. The locks end at 10,512 s, and one
+    // second later for a coin below height 9.
     let summary = |coins: &[(u64, bool)], time: u64| {
         let point = |index: usize| format!("{index:064}:0");
         let coins = || coins.iter().enumerate();
@@ -544,7 +545,7 @@ fn the_earliest_maturity_counts_the_blocks_of_a_coinbase_output() {
             evidence: Evidence {
                 time,
                 proofs: coins()
-                    .map(|(index, coin)| (point(index), Proof { since: 10_000, coinbase: coin.1, size: 100 }))
+                    .map(|(index, coin)| (point(index), Proof { since: 10_000 + u64::from(coin.0 < 9), coinbase: coin.1, size: 100 }))
                     .collect(),
                 parents: BTreeMap::new(),
             },
@@ -554,6 +555,7 @@ fn the_earliest_maturity_counts_the_blocks_of_a_coinbase_output() {
     };
     assert!(summary(&[(TIP - 98, true)], 10_512).ends_with("reached, but a coinbase output also needs 1 more blocks"));
     assert!(summary(&[(TIP - 99, true)], 10_512).ends_with(" 10512, reached"));
+    assert!(summary(&[(8, false), (TIP - 98, true)], 10_513).ends_with(" 10512, reached, but a coinbase output also needs 1 more blocks"));
     assert!(summary(&[(TIP, true), (TIP, false)], 10_512).ends_with(" 10512, reached"));
 }
 
