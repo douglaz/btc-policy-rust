@@ -226,7 +226,7 @@ RUST_CONTROLS = [
         "policy-btc/src/rev5.rs",
         "const LONGEST_SIGNATURE: usize = 72;",
         "const LONGEST_SIGNATURE: usize = 73;",
-        "rev5::tests::the_size_bounds_are_the_ones_a_composer_computes",
+        "rev5::tests::the_size_bound_is_the_one_a_composer_computes",
     ),
     (
         "watchtower-ignores-parent-links",
