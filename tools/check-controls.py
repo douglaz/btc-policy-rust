@@ -672,6 +672,22 @@ RUST_CONTROLS = [
         "recover::tests::finalize_refuses_every_altered_artifact",
     ),
     (
+        "recovery-signatures-in-another-order",
+        "policy-operator",
+        "policy-btc/src/recovery.rs",
+        "                .recovery_keys\n                .iter()\n",
+        "                .recovery_keys\n                .iter()\n                .rev()\n",
+        "recover::tests::finalize_sends_only_when_it_is_told_to",
+    ),
+    (
+        "recovery-fee-is-not-the-rate-times-the-size",
+        "policy-operator",
+        "policy-btc/src/recovery.rs",
+        "Self::Rate(rate) => rate.saturating_mul(size),",
+        "Self::Rate(rate) => rate.saturating_mul(size) + 1,",
+        "recover::tests::the_fee_is_shown_with_its_rate_and_its_share_of_the_coins",
+    ),
+    (
         "recovery-sent-without-the-flag",
         "policy-operator",
         "policy-operator/src/recover.rs",
@@ -691,8 +707,8 @@ RUST_CONTROLS = [
         "recovery-sent-without-a-mempool-test",
         "policy-operator",
         "policy-operator/src/recover.rs",
-        "        sender.test(&txid, &raw)?;\n",
-        "",
+        "if !sender.test(&txid, &raw)? {",
+        "if false {",
         "recover::tests::finalize_sends_only_when_it_is_told_to",
     ),
     (
