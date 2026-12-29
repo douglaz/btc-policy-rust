@@ -94,20 +94,35 @@ impl<B: Backend> Reader<'_, B> {
     /// The confirmed coins of the vault script at the tip, with every tip read of one bracket
     /// agreeing. This makes no other per-coin check.
     pub fn read(&mut self) -> Result<Inventory> {
+        self.identify()?;
         Ok(self.accept(|_, _| Ok(()))?.0)
     }
 
     /// The same coins, each proved from its own block inside that bracket (`OPR-82`). `keep` names
     /// the coins whose creating transactions are returned. Their size refuses no proof.
     pub fn prove(&mut self, keep: &dyn Fn(&str) -> bool) -> Result<(Inventory, Evidence)> {
+        if self.identify()? {
+            (self.say)(
+                "warning: this Bitcoin Core is pruned. If the block of any coin of the vault is gone \
+                 there, the command is refused after the scan"
+                    .into(),
+            );
+        }
         self.accept(|reader, inventory| reader.evidence(inventory, keep))
+    }
+
+    /// Check the chain before any other read. True if the backend deletes old blocks.
+    fn identify(&mut self) -> Result<bool> {
+        let info = self.backend.quick("getblockchaininfo", json!([]))?;
+        let pruned = info["pruned"] == true;
+        self.chain_info(info)?;
+        Ok(pruned)
     }
 
     fn accept<T>(
         &mut self,
         evidence: impl Fn(&mut Self, &Inventory) -> Result<T>,
     ) -> Result<(Inventory, T)> {
-        self.chain_info(self.backend.quick("getblockchaininfo", json!([]))?)?;
         let mut opened: BTreeMap<String, u32> = BTreeMap::new();
         loop {
             let mut inventory = self.scan()?;
@@ -176,7 +191,18 @@ impl<B: Backend> Reader<'_, B> {
                 }
                 previous.time
             };
-            let raw = text(&self.ask("getrawtransaction", json!([txid, false, own.hash]))?)?;
+            let raw = self.ask("getrawtransaction", json!([txid, false, own.hash]));
+            let raw = text(&raw.map_err(|error| match error {
+                // Core's answer when it knows the block and has deleted its transactions.
+                BtcError::Rpc { code: -1, .. } => BtcError::Rpc {
+                    code: -1,
+                    message: format!(
+                        "the block at height {height} made a coin of the vault and is missing there. \
+                         Use a Bitcoin Core that is not pruned past it"
+                    ),
+                },
+                error => error,
+            })?)?;
             let raw = hex::decode(raw)
                 .map_err(|_| bad("a creating transaction is not hexadecimal"))?;
             let differs = || bad("a creating transaction does not make the scanned coin");
