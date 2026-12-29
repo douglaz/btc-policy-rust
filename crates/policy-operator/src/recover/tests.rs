@@ -617,6 +617,24 @@ fn a_refused_plan_names_a_set_that_passes_or_says_that_there_is_none() {
         assert_eq!(errors.contains("would not relay it now"), fee == "1", "{errors}");
         assert_eq!(plan(fee, &["--coin", &old]).0, u8::from(!sets));
     }
+
+    // No coin is measured alone against a whole fee: the smaller coin holds less than its share of this
+    // one, and the larger cannot pay it alone (`OPR-72`).
+    let desk = Desk::new(&[200, 298]);
+    let out = desk.path("plan");
+    let own = ["--to", TO, "--out", &out, "--fee", "120000"];
+    let (large, small) = (desk.deposits[1].point(), desk.deposits[0].point());
+    let paste = ["--coin", &large, "--coin", &small];
+    let (_, _, errors) = desk.run("plan", &own);
+    assert!(errors.ends_with(&format!("arguments:\n{}\n", paste.join(" "))), "{errors}");
+    assert_eq!(desk.run("plan", &[&own[..], &paste].concat()).0, 0);
+    let desk = Desk::new(&[200]);
+    let own = ["--to", TO, "--out", &desk.path("both"), "--fee", "120000"];
+    assert_eq!(desk.run("plan", &own).0, 0, "the whole vault pays it too");
+    let own = ["--to", TO, "--out", &desk.path("none"), "--fee", "140000"];
+    let (_, _, errors) = desk.run("plan", &own);
+    assert!(errors.contains("too little") && errors.contains("There is no set"), "{errors}");
+
     let (_, _, errors) = Desk::new(&[298]).run("plan", &["--to", TO, "--out", &desk.path("young")]);
     assert!(errors.ends_with("No coin can move now. Wait\n"), "{errors}");
 }

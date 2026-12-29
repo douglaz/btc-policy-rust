@@ -39,7 +39,7 @@ With a Bitcoin Core address and cookie file, `watch` also counts the vault's con
 - It runs one full scan inside the command, which can take hours on a public chain. Progress goes to stderr. If another program's scan is running, it waits for that scan first.
 - Blocks that arrive during the scan are read afterwards and checked against their hash, parent and merkle root. The command starts a new scan if the inventory’s anchor leaves the active chain.
 - Each tip allows up to three evidence brackets. If the tip advances, the command walks the inventory forward and can open a bracket at the new tip.
-- Backend replies must end at EOF and fit within 16 MiB, including headers. Transfer encoding is refused. Quick calls, including progress reads, have a 60-second deadline. The scan keeps waiting for EOF while Bitcoin Core reports it running. If the backend reports no scan for a full stall window and the connection still holds the reply open, the command drops that connection and retries.
+- A backend reply ends at its one Content-Length, or at EOF if it has none, and must fit within 16 MiB, including headers. Transfer encoding is refused. Quick calls, including progress reads, have a 60-second deadline. The scan keeps waiting for its reply while Bitcoin Core reports it running. If the backend reports no scan for a full stall window and the connection still holds the reply open, the command drops that connection and retries.
 - An unanswered call during the walk or bracket is repeated. A malformed scan reply or another terminal refusal ends the read with a warning in the report, no coin count and exit code 1.
 - Ctrl-C ends the command with exit code 1. Bitcoin Core may then still be finishing the scan. Its result is lost, and a later run waits for it to end.
 - The guardians are asked after the scan, so their reports are fresh. Run `watch` without the last two arguments for an immediate answer.
@@ -111,8 +111,8 @@ past of the block before the coin's own. "Median time past" is the clock of the 
 about an hour behind yours. A coin line says `mature`, or how much chain time is left.
 
 - Without `--coin`, the plan is for every coin of the vault. The program refuses and writes nothing
-  if one of them is immature or not worth what spending it costs, or if they are too many for one
-  transaction: 100,000 vB, and 64 MiB of previous transactions in the file.
+  if one of them is immature, if they are too many for one transaction (100,000 vB, and 64 MiB of
+  previous transactions in the file) or, without `--fee`, if one is not worth what spending it costs.
 - Such a refusal ends with the `--coin` arguments of coins that one Recovery can move now, the
   largest first, or says that there are none. Paste them behind the same command, with the same
   `--to` and `--fee`, to spend only those. They are one choice: you can name others. Anybody can

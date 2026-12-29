@@ -453,16 +453,16 @@ impl Chain {
     }
 
     /// Why these coins cannot leave in one Recovery, if they cannot. `whole` says that nobody named
-    /// them, and then a coin that is not worth its own input is a reason too.
+    /// them, and then a coin that is not worth its own input at the fee rate is a reason too.
     fn obstacle(
         &self,
         spent: &BTreeSet<String>,
         whole: bool,
         terms: &Terms<'_>,
     ) -> Option<String> {
-        let cost = terms.cost(spent.len());
+        let cost = terms.cost(spent.len()).unwrap_or(0);
         let coins = &self.inventory.coins;
-        let losing = spent.iter().filter(|point| coins[*point].amount <= cost).count();
+        let losing = spent.iter().filter(|point| !terms.worth(coins[*point].amount, spent.len())).count();
         let size = terms.vault.recovery_size(spent.len(), terms.to);
         let bytes: usize = spent.iter().map(|point| self.evidence.proofs[point].size).sum();
         let count = spent.len();
@@ -486,11 +486,11 @@ impl Chain {
         })
     }
 
-    /// The coins that one Recovery can move now, the largest first: mature, worth more than their own
-    /// inputs cost, and within the limits of `obstacle`. Each set is judged as a whole, because a whole
-    /// fee is shared: one coin can be worth too little for it where twenty are not. More coins thin its
-    /// rate, so this is the largest set that the mempool is known to take, or else the smallest one.
-    /// Also whether a coin was left out for the bytes of its creating transaction.
+    /// The coins that one Recovery can move now, the largest first: mature, within the limits of
+    /// `obstacle` and, at a fee rate, worth more than their own inputs cost. Each set is judged as a
+    /// whole, because a whole fee does not grow with the inputs. More coins thin its rate, so this is
+    /// the largest set that the mempool is known to take, or else the smallest one. Also whether a coin
+    /// was left out for the bytes of its creating transaction.
     fn movable(&self, terms: &Terms<'_>) -> (Vec<&str>, bool) {
         let coins = self.inventory.coins.iter();
         let mut coins: Vec<_> = coins.filter(|(point, _)| self.maturity(point).ready()).collect();
@@ -510,7 +510,7 @@ impl Chain {
                 break;
             }
             let payment = terms.vault.recovery_payment(count, funds, terms.to, terms.price);
-            if let Some(payment) = payment.ok().filter(|_| coin.amount > terms.cost(count)) {
+            if let Some(payment) = payment.ok().filter(|_| terms.worth(coin.amount, count)) {
                 smallest = smallest.or(Some(count));
                 if terms.relays(&payment) == Some(true) {
                     relayed = Some(count);
@@ -530,8 +530,8 @@ impl Chain {
             }
             let none = if left { "This program found" } else { "There is" };
             return format!(
-                "{none} no set of mature coins that are each worth their input, pay this fee together and \
-                 leave a payment above dust. --fee takes another whole fee"
+                "{none} no set of mature coins that pays this fee and leaves a payment above dust. --fee \
+                 takes another whole fee"
             );
         }
         let sum: u64 = movable.iter().map(|point| self.inventory.coins[*point].amount).sum();
@@ -561,9 +561,15 @@ struct Terms<'a> {
 }
 
 impl Terms<'_> {
-    /// What each of so many inputs costs.
-    fn cost(&self, coins: usize) -> u64 {
-        self.vault.recovery_input_cost(coins, self.to, self.price)
+    /// What each of so many inputs costs at a fee rate. A whole fee does not grow with the inputs, so
+    /// no coin is measured alone against it (`OPR-72`).
+    fn cost(&self, coins: usize) -> Option<u64> {
+        matches!(self.price, Price::Rate(_))
+            .then(|| self.vault.recovery_input_cost(coins, self.to, self.price))
+    }
+
+    fn worth(&self, amount: u64, coins: usize) -> bool {
+        self.cost(coins).is_none_or(|cost| amount > cost)
     }
 
     /// Whether the backend's mempool takes this payment now, if its floors are known.
@@ -718,7 +724,7 @@ impl Shared {
             price,
             fees: fees.ok(),
         };
-        say(out, &chain.report(&spent, Some(terms.cost(spent.len()))))?;
+        say(out, &chain.report(&spent, terms.cost(spent.len())))?;
         say(err, &unknown.unwrap_or_default())?;
         if spent.is_empty() {
             return Err("the vault holds no confirmed coin".into());
@@ -753,7 +759,11 @@ impl Shared {
             .collect();
         // Canonical order: by transaction, then by the number of the output.
         coins.sort_by(|a, b| split_outpoint(&a.point).cmp(&split_outpoint(&b.point)));
-        let (psbt, tx, payment) = cold.vault.compose_recovery(&coins, &script, terms.price)?;
+        let composed = cold.vault.compose_recovery(&coins, &script, terms.price);
+        let (psbt, tx, payment) = composed.map_err(|reason| {
+            let next = if whole { format!(". {}", chain.way_out(&terms)) } else { String::new() };
+            Stop::Refused(reason + &next)
+        })?;
         at(At::Writing);
         self.write(&(psbt.to_base64() + "\n"))?;
         say(

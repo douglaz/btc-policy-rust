@@ -388,28 +388,23 @@ fn live_bitcoind_a_vault_that_a_stranger_filled_with_dust_is_recovered() {
     passes(&desk.rust("--backup", "finalize", &own), "sent:");
     desk.confirm(1);
 
-    // Mature dust passes the limits of one Recovery, and dust that is not worth its input is named. A
-    // whole fee is shared, so dust can be worth its part of it only when there is much of it.
+    // Mature dust passes the limits of one Recovery. No coin is measured alone against a whole fee, so a
+    // set of any fee takes dust along until the limits or the mempool's floor.
     let next = desk.deposit();
     desk.pass(4 * 512, 11);
     let many = desk.path("many");
     let own = ["--to", &to, "--out", &many];
-    for (fee, reason) in [
-        ("2000", "a Recovery of 1251 coins can take"),
-        ("1000000", "1250 of the 1251 coins are not worth the"),
-    ] {
+    for fee in ["2000", "1000000"] {
         let output = desk.rust("--backup", "plan", &[&own[..], &["--fee", fee]].concat());
-        refuses(&output, reason);
+        refuses(&output, "a Recovery of 1251 coins can take");
         let paste = pasted(&output);
-        assert_eq!((&paste[1], paste.len() > 40), (&next, fee == "2000"));
+        assert!(paste[1] == next && paste.len() > 40);
         let again = desk.path(&format!("many-{fee}"));
         let paste: Vec<_> = paste.iter().map(String::as_str).collect();
         let own = [&["--to", &to, "--out", &again, "--fee", fee][..], &paste].concat();
         let planned = desk.rust("--backup", "plan", &own);
         passes(&planned, &format!("{} input(s)", paste.len() / 2));
         assert!(!String::from_utf8_lossy(&planned.stderr).contains("below the floor"));
-        let losses = String::from_utf8_lossy(&output.stdout).matches(": mature, not worth the").count();
-        assert_eq!(losses, if fee == "2000" { 0 } else { 1_250 });
     }
     // What the refusal names at one sat/vB is much dust, and within the limits.
     let output = desk.rust("--backup", "plan", &own);

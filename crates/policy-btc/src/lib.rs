@@ -689,6 +689,9 @@ fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError>
             let blank = raw[from..end].windows(4).position(|part| part == b"\r\n\r\n");
             head = blank.map(|at| from + at);
             total = head.and_then(|head| {
+                // Only a final response ends at its length.
+                let first = raw[..head].split(|byte| *byte == b'\n').next()?;
+                operator_status(first).filter(|status| *status >= 200)?;
                 let length = content_length(&raw[..head]).ok()??;
                 length.checked_add(head + 4).filter(|total| *total <= cap)
             });
@@ -717,6 +720,9 @@ fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError>
     let lost = || BtcError::Network("the backend closed before the complete reply".into());
     let head = head.ok_or_else(lost)?;
     let status = status.ok_or_else(|| framing("invalid HTTP status"))?;
+    if status < 200 {
+        return Err(framing("not a final HTTP response"));
+    }
     let body = &raw[head + 4..];
     match content_length(&raw[..head]).map_err(framing)? {
         Some(length) if length > body.len() => Err(lost()),
@@ -1053,14 +1059,15 @@ mod tests {
         let chunked = format!("{chunked}{size:x}\r\n{body}\r\n0\r\n\r\n");
         let both = head(format!("Content-Length: {size}\r\nTransfer-Encoding: chunked")) + body;
         let none = head("Server: x".into()) + body;
-        for reply in [&short, &twice, &signed, &chunked, &both, &none] {
+        let interim = complete.replace("200 OK", "100 Continue");
+        for reply in [&short, &twice, &signed, &chunked, &both, &none, &interim] {
             let held = backend(&[reply], true).with_timeout(Duration::from_millis(150));
             assert!(ask(&held).is_err_and(|error| error.unanswered()), "{reply}");
             let ended = ask(&backend(&[reply], false));
             let right = match ended {
                 Ok(_) => reply == &none,
                 Err(BtcError::Network(_)) => reply == &short,
-                Err(BtcError::Framing { status, .. }) => status == Some(200),
+                Err(BtcError::Framing { status, .. }) => status == Some(if reply == &interim { 100 } else { 200 }),
                 Err(_) => false,
             };
             assert!(right, "{reply}");

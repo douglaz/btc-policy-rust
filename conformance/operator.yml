@@ -13,7 +13,7 @@ requirements:
       - crates/policy-operator/tests/watch.rs
     controls:
       - operator-uses-the-guardians-framing
-      - operator-takes-a-reply-one-byte-short
+      - operator-takes-bytes-past-the-declared-length
   - id: OPR-82
     status: partial
     limits: watch has no evidence for single coins; recover has
@@ -44,6 +44,7 @@ requirements:
       - recovery-takes-a-high-s-signature
       - recovery-signatures-in-another-order
       - recovery-names-a-set-that-does-not-compose
+      - recovery-measures-a-coin-alone-against-a-whole-fee
       - recovery-fee-is-not-the-rate-times-the-size
       - recovery-pays-an-address-of-another-network
   - id: OPR-73

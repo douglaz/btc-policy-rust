@@ -202,11 +202,11 @@ RUST_CONTROLS = [
         "tests::an_operator_reply_ends_at_its_one_content_length_or_with_the_stream",
     ),
     (
-        "operator-takes-a-reply-one-byte-short",
+        "operator-takes-bytes-past-the-declared-length",
         "policy-btc",
         "policy-btc/src/lib.rs",
         "total.filter(|total| *total <= end)",
-        "total.filter(|total| *total <= end + 1).map(|_| end)",
+        "total.filter(|total| *total <= end).map(|_| end)",
         "tests::an_operator_reply_ends_at_its_one_content_length_or_with_the_stream",
     ),
     (
@@ -707,8 +707,16 @@ RUST_CONTROLS = [
         "recovery-names-a-set-that-does-not-compose",
         "policy-operator",
         "policy-operator/src/recover.rs",
-        "payment.ok().filter(|_| coin.amount > terms.cost(count))",
+        "payment.ok().filter(|_| terms.worth(coin.amount, count))",
         "payment.ok().or(Some(Payment { output: TxOut { amount: 0, script_pubkey: vec![] }, funds, fee: 0, size: 1 }))",
+        "recover::tests::a_refused_plan_names_a_set_that_passes_or_says_that_there_is_none",
+    ),
+    (
+        "recovery-measures-a-coin-alone-against-a-whole-fee",
+        "policy-operator",
+        "policy-operator/src/recover.rs",
+        "matches!(self.price, Price::Rate(_))",
+        "matches!(self.price, Price::Rate(_) | Price::Whole(_))",
         "recover::tests::a_refused_plan_names_a_set_that_passes_or_says_that_there_is_none",
     ),
     (
