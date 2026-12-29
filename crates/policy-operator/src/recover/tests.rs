@@ -210,7 +210,7 @@ fn serve(
             let (method, params) = (ask["method"].as_str().unwrap(), &ask["params"]);
             calls.lock().unwrap().push((method.into(), params.clone()));
             let result = answer(&deposits, &script, method, params);
-            let reply = json!({"result": result, "error": null}).to_string();
+            let reply = json!({"result": result, "error": null, "id": ask["id"]}).to_string();
             let size = reply.len();
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{reply}");
         }

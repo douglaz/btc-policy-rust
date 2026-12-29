@@ -42,7 +42,7 @@ fn backend(scan_answers: bool) -> String {
                     },
                     other => panic!("unexpected call {other}"),
                 };
-                let reply = json!({"result": result, "error": null}).to_string();
+                let reply = json!({"result": result, "error": null, "id": ask["id"]}).to_string();
                 let size = reply.len();
                 let _ = write!(
                     stream,

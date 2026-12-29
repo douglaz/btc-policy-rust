@@ -12,7 +12,8 @@ requirements:
       - crates/policy-btc/src/scripted.rs
       - crates/policy-operator/tests/watch.rs
     controls:
-      - operator-accepts-a-framed-prefix
+      - operator-uses-the-guardians-framing
+      - operator-takes-a-reply-one-byte-short
   - id: OPR-82
     status: partial
     limits: watch has no evidence for single coins; recover has

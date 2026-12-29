@@ -2022,7 +2022,7 @@ fn live_bitcoind_a_long_scan_ends_in_a_current_cache_and_a_confirmed_escape() {
     );
     federation.until_ready(20);
 
-    // The Operator's EOF framing also completes a full scan and bracket on real Core.
+    // The Operator's framing also completes a full scan and bracket on real Core.
     let rpc = core.rpc("").for_operator();
     let inventory = policy_btc::inventory::Reader {
         backend: &rpc,

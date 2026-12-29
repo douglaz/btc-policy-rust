@@ -194,12 +194,20 @@ RUST_CONTROLS = [
         "scripted::the_watchtower_goes_back_to_the_fork",
     ),
     (
-        "operator-accepts-a-framed-prefix",
+        "operator-uses-the-guardians-framing",
         "policy-btc",
         "policy-btc/src/lib.rs",
         "        if self.operator_framing {\n            return read_operator_reply",
         "        if false && self.operator_framing {\n            return read_operator_reply",
-        "tests::operator_replies_require_eof_and_plain_framing",
+        "tests::an_operator_reply_ends_at_its_one_content_length_or_with_the_stream",
+    ),
+    (
+        "operator-takes-a-reply-one-byte-short",
+        "policy-btc",
+        "policy-btc/src/lib.rs",
+        "total.filter(|total| *total <= end)",
+        "total.filter(|total| *total <= end + 1).map(|_| end)",
+        "tests::an_operator_reply_ends_at_its_one_content_length_or_with_the_stream",
     ),
     (
         "returned-tip-accepts-the-abandoned-fork",

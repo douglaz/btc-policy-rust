@@ -35,6 +35,8 @@ pub const QUICK_CALL: Duration = Duration::from_secs(60);
 const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
 /// The largest backend cookie (`OPR-17`).
 const COOKIE_LIMIT: usize = 4_096;
+/// The id of every request that is not in a batch.
+const REQUEST_ID: &str = "btc-policy-rust";
 /// What `call_trimmed` keeps of a string: more than a vault script or a hash needs in hex.
 const TRIMMED: usize = 128;
 
@@ -315,7 +317,7 @@ impl BitcoinRpcClient {
         self
     }
 
-    /// Require the Operator backend's raw-wire cap and end-of-stream framing (OPR-50).
+    /// Require the Operator backend's raw-wire cap and framing (OPR-50).
     pub fn for_operator(mut self) -> Self {
         self.operator_framing = true;
         self
@@ -466,7 +468,7 @@ impl BitcoinRpcClient {
     ) -> Result<Value, BtcError> {
         let request = json!({
             "jsonrpc": "1.0",
-            "id": "btc-policy-rust",
+            "id": REQUEST_ID,
             "method": method,
             "params": params
         });
@@ -584,7 +586,7 @@ impl BitcoinRpcClient {
             return serde_json::from_slice(&body_bytes)
                 .map_err(|e| BtcError::Protocol(format!("invalid JSON-RPC batch: {e}")));
         }
-        rpc_result(status, &body_bytes)
+        rpc_result(status, &body_bytes, None)
     }
 
     pub fn get_blockchain_info(&self) -> Result<BlockchainInfo, BtcError> {
@@ -656,11 +658,12 @@ fn cookie_login(path: &Path) -> Result<Zeroizing<Vec<u8>>, BtcError> {
     Ok(login)
 }
 
-/// Read the raw response through EOF or one byte past the cap, including the headers. This keeps
-/// the caller's deadline in force even if a server holds open a complete-looking reply.
+/// Read one raw reply, its headers included, into a buffer of one byte more than the cap (`OPR-50`).
+/// It ends with the bytes that its one content-length declares, or else at the end of the stream. The
+/// backend can hold a finished connection open, so this side closes it.
 fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError> {
     let mut raw = Zeroizing::new(vec![0u8; cap + 1]);
-    let mut end = 0;
+    let (mut end, mut head, mut total) = (0, None, None);
     while end < raw.len() {
         let read = stream
             .read(&mut raw[end..])
@@ -668,8 +671,23 @@ fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError>
         if read == 0 {
             break;
         }
+        let from = end.saturating_sub(3);
         end += read;
+        if head.is_none() {
+            let blank = raw[from..end].windows(4).position(|part| part == b"\r\n\r\n");
+            head = blank.map(|at| from + at);
+            total = head.and_then(|head| {
+                let length = content_length(&raw[..head]).ok()??;
+                length.checked_add(head + 4).filter(|total| *total <= cap)
+            });
+        }
+        if let Some(total) = total.filter(|total| *total <= end) {
+            // What follows is not part of the reply, whether it came in this read or not.
+            end = total;
+            break;
+        }
     }
+    let _ = stream.stream.shutdown(Shutdown::Both);
     let raw = &raw[..end];
     if raw.is_empty() {
         return Err(BtcError::Network(
@@ -685,37 +703,33 @@ fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError>
         return Err(framing("RPC response exceeds bound"));
     }
     let lost = || BtcError::Network("the backend closed before the complete reply".into());
-    let headers_end = raw.windows(4).position(|part| part == b"\r\n\r\n");
-    let headers_end = headers_end.ok_or_else(lost)?;
+    let head = head.ok_or_else(lost)?;
     let status = status.ok_or_else(|| framing("invalid HTTP status"))?;
-    let body = &raw[headers_end + 4..];
-    let headers =
-        std::str::from_utf8(&raw[..headers_end]).map_err(|_| framing("invalid HTTP headers"))?;
+    let body = &raw[head + 4..];
+    match content_length(&raw[..head]).map_err(framing)? {
+        Some(length) if length > body.len() => Err(lost()),
+        _ => rpc_result(status, body, Some(REQUEST_ID)),
+    }
+}
+
+/// The one content-length of a header block, if it has any.
+fn content_length(headers: &[u8]) -> Result<Option<usize>, &'static str> {
+    let headers = std::str::from_utf8(headers).map_err(|_| "invalid HTTP headers")?;
     let mut length = None;
     for line in headers.split("\r\n").skip(1) {
-        let (name, value) = line
-            .split_once(':')
-            .ok_or_else(|| framing("invalid HTTP header"))?;
+        let (name, value) = line.split_once(':').ok_or("invalid HTTP header")?;
         let value = value.trim_ascii();
         if name.trim_ascii().eq_ignore_ascii_case("transfer-encoding") {
-            return Err(framing("unsupported RPC transfer encoding"));
+            return Err("unsupported RPC transfer encoding");
         }
         if name.trim_ascii().eq_ignore_ascii_case("content-length") {
             if length.is_some() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(framing("invalid or duplicate RPC content length"));
+                return Err("invalid or duplicate RPC content length");
             }
-            length = Some(
-                value
-                    .parse::<usize>()
-                    .map_err(|_| framing("invalid RPC content length"))?,
-            );
+            length = Some(value.parse().map_err(|_| "invalid RPC content length")?);
         }
     }
-    match length {
-        Some(len) if len < body.len() => Err(framing("content length differs from the reply")),
-        Some(len) if len > body.len() => Err(lost()),
-        _ => rpc_result(status, body),
-    }
+    Ok(length)
 }
 
 fn operator_status(line: &[u8]) -> Option<u16> {
@@ -731,13 +745,20 @@ fn operator_status(line: &[u8]) -> Option<u16> {
     code.parse().ok().filter(|code| (100..=599).contains(code))
 }
 
-fn rpc_result(status: u16, body_bytes: &[u8]) -> Result<Value, BtcError> {
+/// The result in a reply of one JSON value. With an id, the reply must be to that request.
+fn rpc_result(status: u16, body_bytes: &[u8], id: Option<&str>) -> Result<Value, BtcError> {
     let refused = || BtcError::HttpStatus(status, String::from_utf8_lossy(body_bytes).into_owned());
     // Core answers some refusals, such as a full work queue, in plain text.
     let parsed: Value = serde_json::from_slice(body_bytes).map_err(|e| match status {
         400.. => refused(),
         _ => BtcError::Protocol(format!("invalid JSON-RPC response: {e}")),
     })?;
+    if id.is_some_and(|id| parsed["id"] != id) {
+        return Err(match status {
+            400.. => refused(),
+            _ => BtcError::Protocol("the reply is not to this request".into()),
+        });
+    }
 
     rpc_entry(status, parsed, refused)
 }
@@ -969,91 +990,76 @@ mod tests {
     }
 
     #[test]
-    fn operator_replies_require_eof_and_plain_framing() {
-        use scan::Pending;
-
+    fn an_operator_reply_ends_at_its_one_content_length_or_with_the_stream() {
         // Longer than any delay of a busy machine. No passing run waits for it.
-        const PATIENCE: Duration = Duration::from_secs(30);
-        let body = r#"{"result":true,"error":null}"#;
-        let complete = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let (wrote, written) = mpsc::channel();
-        let (close, closing) = mpsc::channel();
-        let closing = Mutex::new(closing);
-        let held = complete.clone();
-        let rpc = server(move |stream| {
-            let _ = stream.write_all(held.as_bytes());
-            let _ = wrote.send(());
-            let _ = closing.lock().unwrap().recv_timeout(PATIENCE);
-        })
-        .for_operator()
-        .with_timeout(Duration::from_millis(150));
-        let started = Instant::now();
-        let reply = rpc.call("getblockcount", json!([]));
-        assert!(
-            reply.is_err_and(|err| err.unanswered()),
-            "Content-Length is not end of stream"
-        );
-        assert!(started.elapsed() < PATIENCE / 2);
-        written.recv_timeout(PATIENCE).unwrap();
-        close.send(()).unwrap();
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let (gone, closed) = mpsc::channel();
+        // Send these parts one after the other. Then hold the connection until the program closes it.
+        let backend = |parts: &[&str], hold: bool| {
+            let parts: Vec<_> = parts.iter().map(|part| part.to_string()).collect();
+            let gone = gone.clone();
+            let rpc = server(move |stream| {
+                for part in &parts {
+                    let _ = stream.write_all(part.as_bytes());
+                    thread::sleep(Duration::from_millis(30));
+                }
+                if hold {
+                    let _ = stream.read(&mut [0]);
+                    let _ = gone.send(());
+                }
+            });
+            rpc.for_operator().with_timeout(PATIENCE)
+        };
+        let ask = |rpc: &BitcoinRpcClient| rpc.call("getblockcount", json!([]));
+        let body = r#"{"result":true,"error":null,"id":"btc-policy-rust"}"#;
+        let size = body.len();
+        let head = |fields: String| format!("HTTP/1.1 200 OK\r\n{fields}\r\n\r\n");
+        let one = head(format!("Content-Length: {size}"));
+        let complete = format!("{one}{body}");
 
-        let mut scan = rpc.call_long("scantxoutset", json!(["start"]), 256);
-        written.recv_timeout(PATIENCE).unwrap();
-        thread::sleep(Duration::from_millis(200));
-        assert!(scan.poll().is_none(), "the scan must wait for EOF");
-        close.send(()).unwrap();
-        let finish = |mut call: LongCall| {
-            let until = Instant::now() + PATIENCE;
-            loop {
-                if let Some(reply) = call.poll() {
+        let started = Instant::now();
+        let more = format!("{complete}extra");
+        for parts in [&[&complete[..]][..], &[&more], &[&complete, "extra"], &[&one[..9], &one[9..], body]] {
+            let mut long = backend(parts, true).call_long("scantxoutset", json!(["start"]), 256);
+            closed.recv_timeout(PATIENCE).expect("the program closes the connection");
+            let reply = loop {
+                if let Some(reply) = scan::Pending::poll(&mut long) {
                     break reply;
                 }
-                assert!(Instant::now() < until);
-                thread::sleep(Duration::from_millis(10));
-            }
-        };
-        assert_eq!(finish(scan), Ok(json!(true)));
-
-        let chunked = format!(
-            "HTTP/1.1 200 OK\r\nTrAnSfEr-EnCoDiNg: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
-            body.len()
-        );
-        let duplicate = format!(
-            "HTTP/1.0 200 OK\r\nContent-Length: {}\r\ncontent-length: {}\r\n\r\n{body}",
-            body.len(),
-            body.len()
-        );
-        let signed = format!(
-            "HTTP/1.0 200 OK\r\nContent-Length: +{}\r\n\r\n{body}",
-            body.len()
-        );
-        for reply in [chunked, format!("{complete}extra"), duplicate, signed] {
-            let rpc =
-                server(move |stream| stream.write_all(reply.as_bytes()).unwrap()).for_operator();
-            let invalid = |result| {
-                matches!(
-                    result,
-                    Err(BtcError::Framing {
-                        status: Some(200),
-                        ..
-                    })
-                )
+                thread::sleep(Duration::from_millis(1));
             };
-            assert!(invalid(rpc.call("getblockcount", json!([]))));
-            assert!(invalid(finish(rpc.call_long(
-                "scantxoutset",
-                json!(["start"]),
-                256
-            ))));
+            assert_eq!((reply, ask(&backend(parts, true))), (Ok(json!(true)), Ok(json!(true))));
+            closed.recv_timeout(PATIENCE).unwrap();
         }
-        let cap = complete.len() - 1;
-        let rpc =
-            server(move |stream| stream.write_all(complete.as_bytes()).unwrap()).for_operator();
+        assert!(started.elapsed() < PATIENCE, "no reply waits for its deadline");
+
+        // Without one good content-length only the end of the stream completes a reply.
+        let short = head(format!("Content-Length: {}", size + 1)) + body;
+        let twice = head(format!("Content-Length: {size}\r\ncontent-length: {size}")) + body;
+        let signed = head(format!("Content-Length: +{size}")) + body;
+        let chunked = head("TrAnSfEr-EnCoDiNg: chunked".into());
+        let chunked = format!("{chunked}{size:x}\r\n{body}\r\n0\r\n\r\n");
+        let both = head(format!("Content-Length: {size}\r\nTransfer-Encoding: chunked")) + body;
+        let none = head("Server: x".into()) + body;
+        for reply in [&short, &twice, &signed, &chunked, &both, &none] {
+            let held = backend(&[reply], true).with_timeout(Duration::from_millis(150));
+            assert!(ask(&held).is_err_and(|error| error.unanswered()), "{reply}");
+            let ended = ask(&backend(&[reply], false));
+            let right = match ended {
+                Ok(_) => reply == &none,
+                Err(BtcError::Network(_)) => reply == &short,
+                Err(BtcError::Framing { status, .. }) => status == Some(200),
+                Err(_) => false,
+            };
+            assert!(right, "{reply}");
+        }
+        let other = body.replace("rust", "node");
+        for body in [&other, &format!("{body}{{}}")] {
+            let reply = head(format!("Content-Length: {}", body.len())) + body;
+            assert!(matches!(ask(&backend(&[&reply], false)), Err(BtcError::Protocol(_))), "{body}");
+        }
         assert_eq!(
-            rpc.call_bounded("getblockcount", json!([]), cap),
+            backend(&[&complete], false).call_bounded("getblockcount", json!([]), complete.len() - 1),
             Err(BtcError::Framing {
                 status: Some(200),
                 reason: "RPC response exceeds bound"
@@ -1083,7 +1089,7 @@ mod tests {
                 let request = String::from_utf8_lossy(&request[..size]).into_owned();
                 let line = format!("\r\nAuthorization: Basic {}\r\n", shared.lock().unwrap());
                 let body = if request.contains(&line) {
-                    r#"{"result":null,"error":{"code":-5,"message":"CHOSEN-BY-THE-BACKEND"}}"#
+                    r#"{"id":"btc-policy-rust","error":{"code":-5,"message":"CHOSEN-BY-THE-BACKEND"}}"#
                 } else {
                     "CHOSEN-BY-THE-BACKEND"
                 };
@@ -1158,7 +1164,9 @@ mod tests {
 
     #[test]
     fn a_lost_or_overloaded_backend_gives_no_answer() {
-        let error = |code| format!("{{\"error\":{{\"code\":{code},\"message\":\"\"}}}}");
+        let error = |code| {
+            json!({"id": REQUEST_ID, "error": {"code": code, "message": ""}}).to_string()
+        };
         for (status, body, cut, unanswered) in [
             (503, "Work queue depth exceeded".into(), 0, true),
             (200, error(-28), 0, true),
