@@ -155,9 +155,13 @@ impl Vault {
     /// the sealed lock, its whole creating transaction and two valid recovery signatures. The caller
     /// still compares the coins with the chain.
     pub fn finalize_recovery(&self, file: &[u8]) -> Result<SignedRecovery, String> {
-        let psbt = PsbtV0::read_recovery(file).map_err(|err| err.to_string())?;
-        let mut tx = BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes)
-            .map_err(|err| err.to_string())?;
+        // The file is at fault here, and no protocol.
+        let reason = |err: BtcError| match err {
+            BtcError::Protocol(reason) => reason,
+            other => other.to_string(),
+        };
+        let psbt = PsbtV0::read_recovery(file).map_err(reason)?;
+        let mut tx = BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).map_err(reason)?;
         if tx.version != 2 || tx.locktime != 0 {
             return Err("a Recovery has version 2 and no lock time of its own".into());
         }

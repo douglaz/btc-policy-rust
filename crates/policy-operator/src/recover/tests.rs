@@ -2,7 +2,8 @@
 //! of 4 units lasts exactly four blocks. The live drill is in `tests/recover.rs`.
 
 use super::*;
-use policy_btc::inventory::created_output;
+use policy_btc::chain::Anchor;
+use policy_btc::inventory::{created_output, Coin, Proof};
 use policy_btc::psbt::PsbtV0;
 use policy_btc::rev5::vault_descriptor;
 use policy_btc::tx::{BitcoinTx, TxInput};
@@ -245,6 +246,7 @@ fn answer(deposits: &[Deposit], script: &str, method: &str, params: &Value) -> V
         "estimatesmartfee" => json!({"feerate": 0.00002001, "blocks": 6}),
         "getmempoolinfo" => json!({"incrementalrelayfee": 0.000001, "mempoolminfee": 0.00001}),
         "testmempoolaccept" => json!([{"txid": txid(&params[0][0]), "allowed": true}]),
+        "gettxout" => Value::Null,
         "sendrawtransaction" => json!(txid(&params[0])),
         other => panic!("unexpected call {other}"),
     }
@@ -399,6 +401,14 @@ fn finalize_sends_only_when_it_is_told_to() {
     let desk = Desk::new(&[200, 297]);
     let mut psbt = desk.planned();
     desk.sign(&mut psbt, &[2, 0]);
+    // The witness has the signatures in the descriptor's order, whoever signed first.
+    let signed = desk.vault.finalize_recovery(psbt.to_base64().as_bytes()).unwrap();
+    let keys = &desk.vault.recovery_keys;
+    for (input, given) in signed.tx.inputs.iter().zip(&psbt.inputs) {
+        let [first, second] = [0, 2].map(|holder| given.partial_sigs[&keys[holder]].clone());
+        let script = desk.vault.script.witness_script.clone();
+        assert_eq!(input.witness, [vec![], first, second, vec![], script]);
+    }
     let (status, report, errors) = desk.finalize(&psbt, &[]);
     assert_eq!(status, 0, "{errors}");
     assert!(report.contains(&format!("sat to {TO}")), "{report}");
@@ -423,7 +433,7 @@ fn finalize_refuses_every_altered_artifact() {
     let desk = Desk::new(&[200, 297, 298]);
     let planned = desk.planned();
     // The change, whether the holders then sign what it made, and the reason of the refusal.
-    let changes: [(Change, bool, &str); 15] = [
+    let changes: [(Change, bool, &str); 16] = [
         (|tx, _| tx.outputs[0].script_pubkey[5] ^= 1, false, "0 valid recovery signatures of 2"),
         (|tx, _| tx.outputs[0].amount -= 1, false, "0 valid recovery signatures of 2"),
         (|tx, _| tx.inputs[0].sequence = 0x0040_0003, true, "sequence is not the lock"),
@@ -457,6 +467,7 @@ fn finalize_refuses_every_altered_artifact() {
             let last = parent.len() - 1;
             parent[last] ^= 1;
         }, true, "does not make this coin"),
+        (|_, psbt| psbt.inputs[0].final_script_witness = Some(vec![]), true, "`finalize` set to false"),
     ];
     for (change, signed_after, reason) in changes {
         let mut psbt = planned.clone();
@@ -512,8 +523,38 @@ fn finalize_refuses_every_altered_artifact() {
 fn refused(desk: &Desk, psbt: &PsbtV0, reason: &str) {
     let (status, _, errors) = desk.finalize(psbt, &["--broadcast", "yes"]);
     assert!(status == 1 && errors.contains(reason), "{reason}: {errors}");
+    assert!(!errors.contains("protocol"), "{errors}");
     assert!(!Path::new(&desk.path("final")).exists(), "{reason}");
     assert!(desk.called("sendrawtransaction").is_empty(), "{reason}");
+}
+
+#[test]
+fn the_earliest_maturity_counts_the_blocks_of_a_coinbase_output() {
+    // The height of each coin, and whether a coinbase made it. The locks end at 10,512 s.
+    let summary = |coins: &[(u64, bool)], time: u64| {
+        let point = |index: usize| format!("{index:064}:0");
+        let coins = || coins.iter().enumerate();
+        let chain = Chain {
+            inventory: Inventory {
+                anchor: Anchor { height: TIP, hash: block(TIP) },
+                coins: coins()
+                    .map(|(index, coin)| (point(index), Coin { height: coin.0, amount: 1_000 }))
+                    .collect(),
+            },
+            evidence: Evidence {
+                time,
+                proofs: coins()
+                    .map(|(index, coin)| (point(index), Proof { since: 10_000, coinbase: coin.1, size: 100 }))
+                    .collect(),
+                parents: BTreeMap::new(),
+            },
+            lasts: 512,
+        };
+        chain.report(&BTreeSet::new(), None).lines().last().unwrap().to_owned()
+    };
+    assert!(summary(&[(TIP - 98, true)], 10_512).ends_with("reached, but a coinbase output also needs 1 more blocks"));
+    assert!(summary(&[(TIP - 99, true)], 10_512).ends_with(" 10512, reached"));
+    assert!(summary(&[(TIP, true), (TIP, false)], 10_512).ends_with(" 10512, reached"));
 }
 
 #[test]
@@ -584,14 +625,26 @@ fn a_cold_set_is_read_whatever_later_rule_it_breaks() {
     assert_eq!(read(&older, &open).unwrap().vault.recovery_wait(), 0);
     assert!(Vault::parse(&open).is_err(), "no live vault has it");
 
-    let changes: [fn(&mut Value, &mut Value); 7] = [
+    // A damaged backup file beside a manifest that says the same as descriptor.txt.
+    let damaged = |_: &mut Value, backup: &mut Value| backup["more"] = json!(1);
+    assert!(read(&damaged, own).unwrap().warning.contains("damaged"));
+    assert!(read(&|_, _| (), own).unwrap().warning.is_empty());
+
+    let changes: [fn(&mut Value, &mut Value); 8] = [
         |manifest, _| manifest["protocol_version"] = json!(3),
         |manifest, _| manifest["protocol_version"] = json!(6),
         |manifest, _| manifest["vault_descriptor"] = json!("wsh()"),
         |manifest, _| manifest["recovery_timelock"] = json!(0x0040_0005),
         |manifest, _| manifest["network"] = json!("signet"),
         |_, backup| backup["vault_descriptor"] = json!("wsh()"),
-        |_, backup| backup["more"] = json!(1),
+        |manifest, backup| {
+            *manifest = json!({"protocol_version": 4});
+            backup["more"] = json!(1);
+        },
+        |manifest, backup| {
+            manifest["vault_descriptor"] = json!("wsh()");
+            backup["more"] = json!(1);
+        },
     ];
     for (index, change) in changes.iter().enumerate() {
         assert!(read(change, own).is_err(), "change {index}");

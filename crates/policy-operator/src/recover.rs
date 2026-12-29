@@ -258,14 +258,16 @@ enum Source {
 struct Cold {
     vault: Vault,
     network: String,
+    /// What is wrong with the artifacts and does not stand in the way.
+    warning: String,
 }
 
 impl Source {
     fn read(&self) -> Result<Cold, String> {
-        let (descriptor, network) = match self {
+        let (descriptor, network, warning) = match self {
             Self::Backup(file) => {
                 let backup = read_backup(file)?;
-                (backup.vault_descriptor, backup.network)
+                (backup.vault_descriptor, backup.network, String::new())
             }
             Self::Sealed(folder) => sealed(folder)?,
         };
@@ -273,7 +275,11 @@ impl Source {
             return Err("the network is not bitcoin, signet or regtest".into());
         }
         let vault = Vault::parse_cold(&descriptor)?;
-        Ok(Cold { vault, network })
+        Ok(Cold {
+            vault,
+            network,
+            warning,
+        })
     }
 }
 
@@ -283,10 +289,10 @@ fn read_backup(file: &Path) -> Result<Backup, String> {
     artifact_json(&text).map_err(|err| format!("{name}: {err}"))
 }
 
-/// The descriptor and the network of a sealed set of revision 4 or 5 (`OPR-12`). Every copy of either
-/// that the set holds must agree. A rule that Recovery does not need is not applied, so that no such
-/// rule can close the last way out.
-fn sealed(folder: &Path) -> Result<(String, String), String> {
+/// The descriptor and the network of a sealed set of revision 4 or 5 (`OPR-12`), and a warning. Every
+/// copy of either that the set holds must agree. A rule that Recovery does not need is not applied, so
+/// that no such rule can close the last way out.
+fn sealed(folder: &Path) -> Result<(String, String, String), String> {
     let read = |name: &str| {
         let text = read_public_file(&folder.join(name), MAX_BODY);
         text.map_err(|err| format!("{name}: {err}"))
@@ -311,14 +317,24 @@ fn sealed(folder: &Path) -> Result<(String, String), String> {
     if let Some(network) = manifest.get("network") {
         networks.insert(network.as_str().unwrap_or_default().to_owned());
     }
+    let mut warning = String::new();
     let backup = folder.join("descriptor-backup.json");
     match backup.symlink_metadata() {
         Err(err) if err.kind() == ErrorKind::NotFound => {}
-        _ => {
-            let backup = read_backup(&backup)?;
-            agrees &= backup.vault_descriptor == descriptor;
-            networks.insert(backup.network);
-        }
+        _ => match read_backup(&backup) {
+            Ok(backup) => {
+                agrees &= backup.vault_descriptor == descriptor;
+                networks.insert(backup.network);
+            }
+            // The manifest states both facts too, and it is compared above and below.
+            Err(reason) if manifest.contains_key("vault_descriptor") && !networks.is_empty() => {
+                warning = format!(
+                    "warning: {reason}. This file is damaged. The manifest and descriptor.txt agree and \
+                     are used. Replace it from another copy\n"
+                );
+            }
+            Err(reason) => return Err(reason),
+        },
     }
     let lock = manifest.get("recovery_timelock");
     let vault = Vault::parse_cold(&descriptor)?;
@@ -327,7 +343,7 @@ fn sealed(folder: &Path) -> Result<(String, String), String> {
     if !agrees || !networks.is_empty() {
         return Err("the files of the sealed set name different vaults or networks".into());
     }
-    Ok((descriptor, network))
+    Ok((descriptor, network, warning))
 }
 
 /// When a coin can be spent by a Recovery, from the evidence of one accepted tip.
@@ -400,16 +416,17 @@ impl Chain {
                 coin.amount, coin.height, maturity.due
             );
         }
-        let points = self.inventory.coins.keys();
-        if let Some(first) = points.map(|point| self.maturity(point)).min_by_key(|m| m.due) {
-            text += &format!(
-                "earliest maturity: median time past {}, {}\n",
-                first.due,
-                match first.wait {
-                    0 => "reached".into(),
-                    wait => format!("in {}", duration(wait)),
-                }
-            );
+        let coins = self.inventory.coins.keys().map(|point| self.maturity(point));
+        // Nobody knows when blocks come, so a coin that waits for some is never the first by time.
+        if let Some(first) = coins.min_by_key(|coin| (coin.blocks, coin.due)) {
+            let mut when = match first.wait {
+                0 => "reached".into(),
+                wait => format!("in {}", duration(wait)),
+            };
+            if first.blocks > 0 {
+                when += &format!(", but a coinbase output also needs {} more blocks", first.blocks);
+            }
+            text += &format!("earliest maturity: median time past {}, {when}\n", first.due);
         }
         text
     }
@@ -647,6 +664,7 @@ impl Shared {
         at: &dyn Fn(At),
     ) -> Result<(), Stop> {
         let cold = self.source.read()?;
+        say(err, &cold.warning)?;
         let script = script_of(to, &cold.network)?;
         self.refuse_used_path()?;
         let (chain, fees) = read_chain(&self.client(), &cold, err, at, |reader| {
@@ -731,6 +749,7 @@ impl Shared {
         at: &dyn Fn(At),
     ) -> Result<(), Stop> {
         let cold = self.source.read()?;
+        say(err, &cold.warning)?;
         self.refuse_used_path()?;
         // The artifact alone is judged first, so that a bad one costs no scan.
         let bytes = read_public_bytes(psbt, PSBT_LIMIT).map_err(|err| format!("--psbt: {err}"))?;
@@ -742,6 +761,18 @@ impl Shared {
             reader.prove(&|_| false).map(|found| (found, ()))
         })?
         .0;
+        let sender = Sender(self.client());
+        let txid = signed.tx.txid_display_hex();
+        let raw = hex::encode(signed.tx.serialize_wire());
+        let report = describe(&signed.tx, &signed.payment, &cold);
+        // Once this transaction is confirmed, its coins are gone from the vault.
+        if let Some(blocks) = sender.known(&txid)? {
+            say(out, &chain.report(&BTreeSet::new(), None))?;
+            at(At::Writing);
+            self.write(&format!("{raw}\n"))?;
+            say(out, &format!("{report}wrote the final transaction.\n"))?;
+            return say(out, &already(blocks));
+        }
         let coins: BTreeMap<_, _> = signed.coins.iter().cloned().collect();
         for (index, (point, amount)) in signed.coins.iter().enumerate() {
             match chain.inventory.coins.get(point) {
@@ -759,15 +790,13 @@ impl Shared {
             return Err(Stop::Refused(format!("{reason}. Nothing was written")));
         }
         at(At::Writing);
-        let raw = hex::encode(signed.tx.serialize_wire());
         // On disk first, so that the exact bytes outlive a broadcast whose answer is lost.
         self.write(&format!("{raw}\n"))?;
-        let txid = signed.tx.txid_display_hex();
-        let report = describe(&signed.tx, &signed.payment, &cold);
         say(out, &format!("{report}wrote the final transaction.\n"))?;
         say(err, large_fee(&signed.payment))?;
-        let sender = Sender(self.client());
-        sender.test(&txid, &raw)?;
+        if !sender.test(&txid, &raw)? {
+            return say(out, &already(0));
+        }
         if !send {
             return say(
                 out,
@@ -776,6 +805,14 @@ impl Shared {
         }
         sender.send(&txid, &raw)?;
         say(out, "sent: Bitcoin Core took the transaction into its mempool.\n")
+    }
+}
+
+/// The end of a run whose transaction Bitcoin Core has already.
+fn already(blocks: u64) -> String {
+    match blocks {
+        0 => "sent already: Bitcoin Core has this transaction in its mempool. This run sent nothing.\n".into(),
+        _ => format!("confirmed already, {blocks} confirmation(s). This run sent nothing.\n"),
     }
 }
 
@@ -811,11 +848,22 @@ fn read_chain<T>(
 }
 
 /// The one client that can change anything (`OPR-75`). The chain reader has another, and never
-/// calls these two methods.
+/// tests or sends a transaction.
 struct Sender(BitcoinRpcClient);
 
 impl Sender {
-    fn test(&self, txid: &str, raw: &str) -> Result<(), Stop> {
+    /// The confirmations of a transaction whose payment nobody has spent, and 0 for one in the mempool.
+    /// Nothing if Bitcoin Core does not know it, or knows that its payment is spent.
+    fn known(&self, txid: &str) -> Result<Option<u64>, Stop> {
+        let coin = self.0.call("gettxout", json!([txid, 0, true]));
+        let coin = coin.map_err(|error| {
+            format!("the search for this transaction failed: {error}. Nothing was written or sent")
+        })?;
+        Ok(coin["confirmations"].as_u64())
+    }
+
+    /// Whether the mempool would take the transaction. False if it holds it already.
+    fn test(&self, txid: &str, raw: &str) -> Result<bool, Stop> {
         let kept = "The final transaction is in --out and nothing was sent";
         let reply = self.0.call("testmempoolaccept", json!([[raw]]));
         let reply = reply.map_err(|error| format!("the mempool test failed: {error}. {kept}"))?;
@@ -824,13 +872,11 @@ impl Sender {
             return Err(format!("the mempool test answered for another transaction. {kept}").into());
         }
         if row["allowed"] == true {
-            return Ok(());
+            return Ok(true);
         }
         // Bitcoin Core's reason is never printed, only compared (`OPR-8`).
         let reason = match row["reject-reason"].as_str().unwrap_or_default() {
-            "txn-already-in-mempool" | "txn-same-nonwitness-data-in-mempool" => {
-                "it has this transaction already"
-            }
+            "txn-already-in-mempool" | "txn-same-nonwitness-data-in-mempool" => return Ok(false),
             "min relay fee not met" | "mempool min fee not met" => {
                 "the fee is below what it relays now"
             }

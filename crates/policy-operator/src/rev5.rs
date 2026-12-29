@@ -105,6 +105,7 @@ struct Index {
 
 object_only!(Spec, SpecPolicy, Guardian, Operator, Backup, Index);
 
+/// Make a new file with this text. If it cannot be written whole, it does not stay.
 pub(crate) fn create_file(path: &Path, text: &str) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -113,10 +114,14 @@ pub(crate) fn create_file(path: &Path, text: &str) -> Result<(), String> {
         .open(path)
         .map_err(|err| err.to_string())?;
     // The umask may have taken bits from the mode above.
-    file.set_permissions(Permissions::from_mode(0o600))
+    let written = file
+        .set_permissions(Permissions::from_mode(0o600))
         .and_then(|()| file.write_all(text.as_bytes()))
-        .and_then(|()| file.sync_all())
-        .map_err(|err| err.to_string())
+        .and_then(|()| file.sync_all());
+    written.map_err(|err| match std::fs::remove_file(path) {
+        Ok(()) => format!("{err}. The unfinished file was removed"),
+        Err(_) => format!("{err}. An unfinished file is left"),
+    })
 }
 
 pub fn key_new(path: &Path) -> Result<(), String> {

@@ -1341,6 +1341,28 @@ fn evidence_that_does_not_fit_refuses_the_whole_inventory() {
     assert!(result.is_err());
 }
 
+#[test]
+fn a_pruned_backend_is_named_before_the_scan_and_when_a_block_is_missing() {
+    let (world, _, paid) = funded();
+    let shared = Rc::downgrade(&world);
+    world.fail(move |called, params| match called {
+        "getblockchaininfo" => {
+            let mut info = shared.upgrade().unwrap().reply(called, params.clone()).unwrap();
+            info["pruned"] = json!(true);
+            Some(Ok(info))
+        }
+        "getrawtransaction" => {
+            let message = "Block not available".into();
+            Some(Err(BtcError::Rpc { code: -1, message }))
+        }
+        _ => None,
+    });
+    let (result, said) = prove(&world, &paid);
+    assert!(said.starts_with("warning: this Bitcoin Core is pruned"), "{said}");
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("the block at height 4 made a coin of the vault and is missing"), "{error}");
+}
+
 fn assert_whole(world: &World, inventory: &Inventory) {
     let coins = inventory.coins.iter();
     let coins = coins.map(|(point, coin)| (point.clone(), (coin.height, coin.amount)));

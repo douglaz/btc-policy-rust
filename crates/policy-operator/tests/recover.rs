@@ -177,17 +177,31 @@ impl Desk {
 
     /// Run a Recovery command of either program with the arguments that both of them take.
     fn recover(&self, program: &str, source: &str, command: &str, own: &[&str]) -> Output {
+        self.command(program, source, command, own).output().unwrap()
+    }
+
+    fn command(&self, program: &str, source: &str, command: &str, own: &[&str]) -> Command {
         let set = match source {
             "--backup" => self.path("vault/sealed/descriptor-backup.json"),
             _ => self.path("vault/sealed"),
         };
-        let run = Command::new(program)
-            .args(["recover", command, source, &set, "--core", &self.address])
+        let mut run = Command::new(program);
+        run.args(["recover", command, source, &set, "--core", &self.address])
             .args(["--core-auth", self.cookie().to_str().unwrap()])
             .args(own)
-            .env_remove("LEAN_ABORT_ON_PANIC")
+            .env_remove("LEAN_ABORT_ON_PANIC");
+        run
+    }
+
+    /// The same where no file can grow, as on a full disk.
+    fn rust_without_space(&self, source: &str, command: &str, own: &[&str]) -> Output {
+        let run = self.command(env!("CARGO_BIN_EXE_btc-policy-operator-rs"), source, command, own);
+        let limited = Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\""])
+            .arg(run.get_program())
+            .args(run.get_args())
             .output();
-        run.unwrap()
+        limited.unwrap()
     }
 
     fn rust(&self, source: &str, command: &str, own: &[&str]) -> Output {
@@ -278,6 +292,7 @@ fn live_bitcoind_a_vault_is_recovered_with_every_guardian_gone() {
     let output = desk.rust("--backup", "plan", &["--to", &to, "--out", early]);
     refuses(&output, "1 of the 3 coins to spend are immature");
     let own = ["--to", &to, "--out", one, "--coin", &first];
+    refuses(&desk.rust_without_space("--backup", "plan", &own), "The unfinished file was removed");
     passes(&desk.rust("--backup", "plan", &own), "wrote the unsigned PSBT");
     desk.sign("one", "one-signed", &[2, 0]);
     let own = ["--psbt", one_signed, "--out", one_final];
@@ -289,7 +304,13 @@ fn live_bitcoind_a_vault_is_recovered_with_every_guardian_gone() {
     let own = ["--psbt", one_signed, "--out", one_sent, "--broadcast", "yes"];
     passes(&desk.rust("--backup", "finalize", &own), "sent:");
     assert_eq!(fs::read(one_final).unwrap(), fs::read(one_sent).unwrap());
+    // The answer was lost, and the owner asks again: before the transaction is confirmed, and after.
+    let again = ["pooled", "mined"].map(|name| desk.path(name));
+    let own = ["--psbt", one_signed, "--broadcast", "yes", "--out"];
+    passes(&desk.rust("--backup", "finalize", &[&own[..], &[&again[0]]].concat()), "sent already");
     desk.confirm(1);
+    passes(&desk.rust("--backup", "finalize", &[&own[..], &[&again[1]]].concat()), "confirmed already, 1 ");
+    assert_eq!(fs::read(one_final).unwrap(), fs::read(&again[1]).unwrap());
 
     // The rest leaves from the sealed set, and then the vault is empty.
     desk.pass(4 * 512, 11);

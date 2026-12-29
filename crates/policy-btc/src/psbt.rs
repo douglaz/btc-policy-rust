@@ -199,6 +199,11 @@ impl PsbtV0 {
                 let Some((k, v)) = read_kv(bytes, &mut cursor)? else {
                     break;
                 };
+                if profile == Profile::Recovery && matches!(k[0], 0x07 | 0x08) {
+                    return Err(crate::rev5::error(
+                        "a signer finalized it already. Sign the plan again with `finalize` set to false",
+                    ));
+                }
                 let parent = k[0] == PSBT_IN_NON_WITNESS_UTXO && profile == Profile::Guardian;
                 if rev5 && (!keys.insert(k.clone()) || parent || matches!(k[0], 0x07 | 0x08)) {
                     return Err(crate::rev5::error(
