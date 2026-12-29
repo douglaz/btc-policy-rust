@@ -200,8 +200,8 @@ tip reads, and repeats the bracket after slow work before handoff. Unrelated
 mempool arrivals and residents add no fire-time queries. Equal collections can
 miss a fact that changes and returns, and replies across keys can reflect
 different instants. Coverage uses the sampled observations and the guardian's
-retained Escape inputs. The standalone relay requirement is read independently
-for each fee check.
+retained Escape inputs. The standalone relay requirement is read only when Bitcoin Core
+refuses a finalized Escape for its fee, and again before the handoff.
 
 After a reorganization, an Escape that Core has returned to the mempool is
 already visible to the guardian. An absent Escape can be sent again once the
@@ -231,7 +231,14 @@ its window.
 
 A guardian can hand an Escape that pays less than the current relay fee to an
 escape operator, who can attach a fee-paying child. The table is optional and
-stays on the guardian.
+stays on the guardian. Every guardian signs an Escape that pays the sealed
+`escape_feerate_floor`, with the table or without it, so one guardian that holds
+the table can export with the signatures of others that do not.
+
+Bitcoin Core's answer for the finalized Escape comes first. If Core accepts it,
+the guardian broadcasts it. If Core refuses it for its fee, and the fee is below
+Core's current requirement, a guardian with the table exports it. In every other
+case nothing leaves, and the guardian asks again on its next pass.
 
 ```toml
 [escape_operator]

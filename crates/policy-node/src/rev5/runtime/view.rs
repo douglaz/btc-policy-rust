@@ -394,13 +394,12 @@ impl View {
         }
     }
 
-    pub(super) fn prepare<T>(
+    pub(super) fn prepare(
         rpc: &BitcoinRpcClient,
         pinned: Pinned,
         vault: &[u8],
         allowed: impl Fn() -> bool,
-        mut evidence: impl FnMut(Presence) -> Result<T>,
-    ) -> Result<(Self, T)> {
+    ) -> Result<Self> {
         let plan = ReadPlan {
             rpc,
             history: &pinned.history,
@@ -446,10 +445,8 @@ impl View {
                     }
                 }
                 watched.extend(discover.0.into_keys());
-                let (mut observations, evidence) =
-                    collect(rpc, &before, watched.iter().cloned(), &mut || {
-                        evidence(found)
-                    })?;
+                let (mut observations, ()) =
+                    collect(rpc, &before, watched.iter().cloned(), &mut || Ok(()))?;
                 let presence = observations.status(&txid)?;
                 if presence != found {
                     return Err("target classification moved after key discovery".into());
@@ -461,20 +458,17 @@ impl View {
                     .filter(|_| presence == Presence::Absent)
                     .map(|cache| protected_value(&pinned, cache, &observations, vault))
                     .transpose()?;
-                Ok((before, observations, presence, amount, evidence))
+                Ok((before, observations, presence, amount))
             })();
             match checked {
-                Ok((tip, observations, presence, amount, evidence)) => {
-                    return Ok((
-                        Self {
-                            pinned,
-                            tip,
-                            observations,
-                            presence,
-                            amount,
-                        },
-                        evidence,
-                    ));
+                Ok((tip, observations, presence, amount)) => {
+                    return Ok(Self {
+                        pinned,
+                        tip,
+                        observations,
+                        presence,
+                        amount,
+                    });
                 }
                 Err(error) => failed = error,
             }

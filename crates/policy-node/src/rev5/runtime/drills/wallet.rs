@@ -276,7 +276,7 @@ fn live_bitcoind_an_interrupted_import_resumes_after_bitcoin_core_restarts() {
     bench.core.process.wait().unwrap();
     let binary = std::env::var("BITCOIND_BIN").unwrap_or_else(|_| "bitcoind".into());
     let (folder, address) = (&bench.core.folder.0, &bench.core.address);
-    bench.core.process = Core::spawn(&binary, folder, address, later());
+    bench.core.process = Core::spawn(&binary, folder, address, later(), RELAY_FEE);
     bench.core.until_up();
     stage.store(100, Ordering::SeqCst);
     bench.at_tip(true);

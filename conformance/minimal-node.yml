@@ -106,6 +106,37 @@ requirements:
     controls:
       - settlement-ends-an-escape
       - lost-escape-abandoned
+  - id: DUR-37
+    spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
+    status: verified
+    limits: no theorem covers the choice of the delivery
+    implementation: crates/policy-node/src/rev5/runtime.rs
+    tests:
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - escape-partial-waits-for-the-requirement
+      - requirement-overrules-an-acceptance
+      - escape-export-on-the-verdict-alone
+  - id: DUR-38
+    spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
+    status: verified
+    implementation: crates/policy-node/src/rev5/runtime.rs
+    theorems:
+      - PolicyProofs.revision5_export_window
+    tests:
+      - crates/policy-node/src/rev5/runtime.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - escape-export-on-the-verdict-alone
+      - escape-export-keeps-the-pre-session-fee-class
+  - id: WTC-15
+    spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
+    status: verified
+    implementation: crates/policy-node/src/rev5/runtime.rs
+    tests:
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - requirement-rounded-to-whole-satoshis
   - id: STO-14
     status: verified
     implementation: crates/policy-node/src/rev5/runtime/duties.rs

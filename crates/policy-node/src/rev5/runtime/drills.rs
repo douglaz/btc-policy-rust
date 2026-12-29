@@ -27,6 +27,8 @@ const SLACK: u64 = 60;
 thread_local! {
     /// Added to the delays of the federations that this test prepares, and to its requests' expiry.
     static LONGER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The guardians of the federations that this test prepares.
+    static GUARDIANS: std::cell::Cell<u16> = const { std::cell::Cell::new(3) };
 }
 const HOT_FEE: u64 = 3000;
 const ESCAPE_FEE: u64 = 2000;
@@ -191,7 +193,7 @@ impl Federation {
         }
     }
 
-    /// Run a 2-of-3 regtest ceremony and prepare the first `live` guardians.
+    /// Run a regtest ceremony, 2-of-3 by default, and prepare the first `live` guardians.
     fn prepared(rpc: SocketAddr, live: usize, slack: u64) -> Self {
         Self::prepared_with(rpc, live, slack, |held, _, config| {
             prepare(held, config, false).unwrap()
@@ -206,7 +208,7 @@ impl Federation {
     ) -> Self {
         let folder = Folder::new("federation");
         let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
-        let mut held: Vec<_> = (0..3)
+        let mut held: Vec<_> = (0..GUARDIANS.get())
             .map(|_| {
                 let signing = Key::generate().unwrap();
                 Held {
@@ -218,7 +220,7 @@ impl Federation {
             })
             .collect();
         held.sort_by_key(|held| held.signing.public_key());
-        let free: Vec<_> = (0..3)
+        let free: Vec<_> = (0..GUARDIANS.get())
             .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let ports: Vec<_> = free
@@ -310,6 +312,20 @@ impl Federation {
             escape,
             _folder: folder,
         }
+    }
+
+    /// Give the first guardian the table of an escape operator that listens here.
+    fn provision_operator(&mut self, endpoint: SocketAddr) {
+        let runtime = Arc::get_mut(&mut self.members[0].0).unwrap();
+        runtime.operator = Some(Operator {
+            link: OperatorLink {
+                recipient: 7,
+                endpoint: endpoint.to_string(),
+                credential: Zeroizing::new([0x5a; 32]),
+                tls_key: None,
+            },
+            tls: None,
+        });
     }
 
     /// Pay a whole coin less the fee to one script. Returns the signed PSBT and its txid.
@@ -1284,14 +1300,47 @@ fn check(runtime: &Runtime, spend: &mut Spend, role: Role) {
 /// single, reproducible boundary.
 fn due_escape(federation: &Federation, script: &Script) -> Arc<Spend> {
     let runtime = &federation.members[0].0;
+    let spend = due_escape_at(runtime, federation, script, ESCAPE_FEE);
+    let share = federation.members[1].0.held.signing.sign(&spend.digests[0]);
+    let mut state = runtime.state();
+    let row = state.candidates.get_mut("escape").unwrap();
+    row.partials[0].insert(1, share.unwrap());
+    spend
+}
+
+/// The same without a peer's share, at any guardian, for an Escape that pays this fee.
+fn due_escape_at(
+    runtime: &Runtime,
+    federation: &Federation,
+    script: &Script,
+    fee: u64,
+) -> Arc<Spend> {
     *script.vault.lock().unwrap() = hex::encode(&federation.vault.script_pubkey);
-    let (psbt, txid) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
+    let (psbt, txid) = federation.psbt(COIN, &federation.escape, fee);
     *script.next.lock().unwrap() = txid;
-    let mut spend = Spend::decode(&psbt, &federation.vault).unwrap();
+    let cache = Cache {
+        anchor: Anchor {
+            height: 5,
+            hash: script.hash(5),
+        },
+        coins: BTreeMap::from([
+            (format!("{}:0", COIN.0), COIN.2),
+            (format!("{}:1", COIN.0), 1000),
+        ]),
+    };
+    select_escape(runtime, federation, &psbt, cache)
+}
+
+/// Accept, open and select this Escape under the Duress PIN, then latch Lockdown.
+fn select_escape(
+    runtime: &Runtime,
+    federation: &Federation,
+    psbt: &str,
+    cache: Cache,
+) -> Arc<Spend> {
+    let mut spend = Spend::decode(psbt, &federation.vault).unwrap();
     check(runtime, &mut spend, Role::Escape);
-    let mut candidate = Candidate::new(spend, wall() + 300, true, 0);
-    let peer = &federation.members[1].0.held.signing;
-    candidate.partials[0].insert(1, peer.sign(&candidate.spend.digests[0]).unwrap());
+    let candidate = Candidate::new(spend, wall() + 300, true, 0);
     let spend = candidate.spend.clone();
     let now = wall() - DURESS - 3;
     let admit = Command {
@@ -1309,20 +1358,15 @@ fn due_escape(federation: &Federation, script: &Script) -> Arc<Spend> {
     };
     let mut state = runtime.state();
     assert_eq!(state.apply(&admit, true).unwrap().code, "accepted");
-    assert_eq!(
-        state
-            .apply(
-                &Command {
-                    kind: "receipt".into(),
-                    peer: Some(1),
-                    ..admit
-                },
-                true
-            )
-            .unwrap()
-            .code,
-        "known"
-    );
+    let peers = (0..runtime.manifest.nodes.len() as u16).filter(|peer| *peer != runtime.local);
+    for peer in peers.take(usize::from(runtime.manifest.t) - 1) {
+        let receipt = Command {
+            kind: "receipt".into(),
+            peer: Some(peer),
+            ..admit.clone()
+        };
+        assert_eq!(state.apply(&receipt, true).unwrap().code, "known");
+    }
     assert!(
         state
             .apply(&runtime.command("tick"), true)
@@ -1331,16 +1375,7 @@ fn due_escape(federation: &Federation, script: &Script) -> Arc<Spend> {
     );
     state.authorize(&candidate, Role::Escape);
     state.candidates.insert("escape".into(), candidate);
-    *runtime.vault.lock().unwrap() = Some(Arc::new(Cache {
-        anchor: Anchor {
-            height: 5,
-            hash: script.hash(5),
-        },
-        coins: BTreeMap::from([
-            (format!("{}:0", COIN.0), COIN.2),
-            (format!("{}:1", COIN.0), 1000),
-        ]),
-    }));
+    *runtime.vault.lock().unwrap() = Some(Arc::new(cache));
     spend
 }
 
@@ -1364,7 +1399,6 @@ enum Drift {
     None,
     ClosingCoin(ObservedCoin, CoinChange),
     HandoffCoin(ObservedCoin, CoinChange),
-    HandoffFee,
     HandoffEpoch,
     ReservationEpoch,
     RecoverCoin,
@@ -1383,7 +1417,7 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
     let authorized = Arc::new(Mutex::new(String::new()));
     let known = Arc::clone(&authorized);
     let changed = AtomicBool::new(false);
-    let fee_reads = AtomicU64::new(0);
+    let reads = AtomicU64::new(0);
     let sequence = AtomicU64::new(0);
     let rpc = backend(Arc::new(move |method, params| {
         let answer = backend_state.answer(method, params);
@@ -1400,26 +1434,23 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
                 "txids": (0..unrelated).map(|n| format!("{n:064x}")).collect::<Vec<_>>(),
                 "mempool_sequence": sequence.fetch_add(1, Ordering::SeqCst) * (unrelated > 0) as u64,
             }))),
-            "getmempoolinfo" => {
-                let read = fee_reads.fetch_add(1, Ordering::SeqCst);
-                if drift == Drift::ReservationEpoch && read == 0 {
+            // The first answer of each collection, since this backend answers a batch backwards. A
+            // view discovers its keys, then collects twice.
+            "getrawtransaction" => {
+                let read = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if drift == Drift::ReservationEpoch && read == 3 {
                     epoch();
                 }
                 if matches!(drift, Drift::ClosingCoin(..)) {
-                    changed.fetch_xor(true, Ordering::SeqCst);
+                    changed.store(read % 3 == 0, Ordering::SeqCst);
                 }
-                if drift == Drift::RecoverCoin && read == 0 {
+                if drift == Drift::RecoverCoin && read == 3 {
                     changed.store(true, Ordering::SeqCst);
                 }
-                if drift == Drift::Tip {
+                if drift == Drift::Tip && read == 3 {
                     backend_state.tip.store(6, Ordering::SeqCst);
                 }
-                let fee = if drift == Drift::HandoffFee && changed.load(Ordering::SeqCst) {
-                    0.001
-                } else {
-                    0.00001 + read as f64 * 0.000001
-                };
-                Some(Ok(json!({"mempoolminfee": fee, "minrelaytxfee": 0.00001})))
+                answer
             }
             "gettxout" => {
                 let (source, amount, depth) =
@@ -1561,7 +1592,7 @@ fn changed_observations_or_authority_prevent_egress() {
         let (_, released, sent) = scripted_view(0, drift);
         assert!(!released && !sent, "{drift:?}");
     }
-    for drift in [Drift::HandoffEpoch, Drift::HandoffFee, Drift::HandoffTip] {
+    for drift in [Drift::HandoffEpoch, Drift::HandoffTip] {
         let (_, released, sent) = scripted_view(0, drift);
         assert!(released && !sent, "{drift:?}");
     }
@@ -1598,16 +1629,7 @@ fn escape_export_checks_the_exact_fee_after_operator_authentication() {
             _ => backend_state.answer(method, params),
         }));
         let mut federation = Federation::prepared(rpc, 2, SLACK);
-        let runtime = Arc::get_mut(&mut federation.members[0].0).unwrap();
-        runtime.operator = Some(Operator {
-            link: OperatorLink {
-                recipient: 7,
-                endpoint: endpoint.to_string(),
-                credential: Zeroizing::new([0x5a; 32]),
-                tls_key: None,
-            },
-            tls: None,
-        });
+        federation.provision_operator(endpoint);
         let spend = due_escape(&federation, &script);
         let runtime = &federation.members[0].0;
         let released = runtime.release_one("escape", &spend, true);
@@ -1617,6 +1639,174 @@ fn escape_export_checks_the_exact_fee_after_operator_authentication() {
         assert_eq!(requests.len(), if moved { 1 } else { 2 });
         assert_eq!(script.count("sendrawtransaction"), 0);
     }
+}
+
+/// What a scripted backend says of an Escape: its reason to refuse it, and its standalone
+/// requirement in sat/kvB. Nothing stands for an acceptance, and for a failed reading.
+type Opinion = (Option<&'static str>, Option<u64>);
+
+fn opinionated(script: &Arc<Script>, opinion: &Arc<Mutex<Opinion>>) -> SocketAddr {
+    let (script, opinion) = (Arc::clone(script), Arc::clone(opinion));
+    backend(Arc::new(move |method, params| {
+        let (reason, rate) = *opinion.lock().unwrap();
+        match (method, rate) {
+            ("getmempoolinfo", None) => Some(Err(-1)),
+            ("getmempoolinfo", Some(rate)) => Some(Ok(
+                json!({"mempoolminfee": rate as f64 / 1e8, "minrelaytxfee": 0.000001}),
+            )),
+            ("testmempoolaccept", _) => Some(Ok(json!([{
+                "txid": *script.next.lock().unwrap(), "allowed": reason.is_none(),
+                "reject-reason": reason,
+            }]))),
+            ("gettxout", _) if params[1] == 1 => Some(Ok(Value::Null)),
+            _ => script.answer(method, params),
+        }
+    }))
+}
+
+/// `DUR-37`: every guardian grants its partial at the sealed floor, whatever the backend asks for.
+#[test]
+fn the_sealed_floor_alone_decides_an_escape_partial() {
+    for (guardians, short) in [(3, 0), (3, 1), (15, 0), (15, 1)] {
+        GUARDIANS.set(guardians);
+        let script = Arc::new(Script::default());
+        script.tip.store(5, Ordering::SeqCst);
+        let opinion = Arc::new(Mutex::new((Some("min relay fee not met"), None)));
+        let mut federation = Federation::prepared(opinionated(&script, &opinion), 2, SLACK);
+        // The first guardian holds the table of an escape operator and the second does not.
+        federation.provision_operator("127.0.0.1:1".parse().unwrap());
+        let sample = federation.psbt(COIN, &federation.escape, 0).0;
+        let sample = Spend::decode(&sample, &federation.vault).unwrap();
+        // The floor is 1 sat/vB, and so the first four rates are below, at, above and at twice it.
+        let fee = sample.upper_vsize(&federation.vault) - short;
+        let paid = short == 0;
+        for (runtime, ..) in &federation.members {
+            let spend = due_escape_at(runtime, &federation, &script, fee);
+            for rate in [Some(500), Some(1000), Some(1001), Some(2000), None] {
+                opinion.lock().unwrap().1 = rate;
+                runtime.release_one("escape", &spend, true).unwrap();
+                let mut state = runtime.state();
+                let queued = std::mem::take(&mut state.sends).len();
+                let row = state.candidates.get_mut("escape").unwrap();
+                let released = std::mem::take(&mut row.released);
+                let signed = !std::mem::take(&mut row.partials[0]).is_empty();
+                let case = format!("{} of {guardians}, {rate:?}, {fee}", runtime.local);
+                assert_eq!((released, signed), (paid, paid), "{case}");
+                assert_eq!(queued, usize::from(paid) * usize::from(guardians - 1));
+            }
+        }
+    }
+}
+
+/// `DUR-37` after the witness, on a federation where one guardian alone holds the table: the
+/// backend's verdict comes first, and the requirement at the exact size decides on an export.
+#[test]
+fn the_verdict_and_the_exact_size_choose_the_delivery_of_an_escape() {
+    let script = Arc::new(Script::default());
+    script.tip.store(5, Ordering::SeqCst);
+    let opinion = Arc::new(Mutex::new((Some("min relay fee not met"), None)));
+    let mut federation = Federation::prepared(opinionated(&script, &opinion), 3, SLACK);
+    let (endpoint, server) = super::tests::operator_stub("listener", || ());
+    federation.provision_operator(endpoint);
+    let vault = &federation.vault;
+
+    // Find an Escape that the shares of two peers finalize at two sizes, and a requirement that
+    // only the smaller one meets. A rate in whole sat/vB would misjudge one of them.
+    let sizes = |fee: u64| {
+        let psbt = federation.psbt(COIN, &federation.escape, fee).0;
+        let mut spend = Spend::decode(&psbt, vault).unwrap();
+        check(&federation.members[0].0, &mut spend, Role::Escape);
+        let share = |member: usize| {
+            let key = &federation.members[member].0.held.signing;
+            (key.public_key(), key.sign(&spend.digests[0]).unwrap())
+        };
+        let (_, user) = spend.user_signatures[0].split_last().unwrap();
+        [1, 2].map(|peer| {
+            let mut tx = spend.tx.clone();
+            tx.inputs[0].witness = vault
+                .assemble_cooperative_witness(user, &[share(0), share(peer)], 1)
+                .unwrap();
+            let bytes = 3 * tx.serialize_legacy().len() + tx.serialize_wire().len();
+            (bytes.div_ceil(4) as u64, peer as u16)
+        })
+    };
+    let (fee, rate, peers) = (ESCAPE_FEE..)
+        .find_map(|fee| {
+            let mut found = sizes(fee);
+            found.sort_unstable();
+            let [(small, _), (large, _)] = found;
+            let rate = 1000 * fee / large + 1;
+            (rate * small <= 1000 * fee
+                && rate / 1000 * large <= fee
+                && fee < rate.div_ceil(1000) * small)
+                .then_some((fee, rate, found.map(|(_, peer)| peer)))
+        })
+        .unwrap();
+
+    // Each guardian grants its partial without a reading, and its peers get it as it was queued.
+    let partials: Vec<_> = federation
+        .members
+        .iter()
+        .map(|(runtime, ..)| {
+            let spend = due_escape_at(runtime, &federation, &script, fee);
+            runtime.release_one("escape", &spend, true).unwrap();
+            let body = runtime.state().sends[0].body.clone();
+            // The wire's own parser takes no commitment with the short name used here.
+            (spend, serde_json::from_slice::<Partial>(&body).unwrap())
+        })
+        .collect();
+    let deliver = |member: usize, peer: u16| {
+        let (runtime, sent) = (
+            &federation.members[member].0,
+            script.count("sendrawtransaction"),
+        );
+        {
+            let mut state = runtime.state();
+            let row = state.candidates.get_mut("escape").unwrap();
+            row.partials[0].retain(|signer, _| usize::from(*signer) == member);
+            row.export_after = 0;
+        }
+        let message = partials[usize::from(peer)].1.clone();
+        assert_eq!(runtime.partial(peer, message).unwrap().status, 200);
+        runtime
+            .release_one("escape", &partials[member].0, true)
+            .unwrap();
+        let exported = runtime.state().candidates["escape"].export_after != 0;
+        let broadcast = script.count("sendrawtransaction") > sent;
+        if broadcast {
+            script.evict();
+        }
+        (broadcast, exported)
+    };
+    const UNPAID: Option<&str> = Some("mempool min fee not met");
+    for (reason, rate, large_exports) in [
+        (None, Some(rate), false),
+        (None, Some(2 * rate), false),
+        (None, None, false),
+        (UNPAID, None, false),
+        (
+            Some("bad-txns-inputs-missingorspent"),
+            Some(2 * rate),
+            false,
+        ),
+        (UNPAID, Some(rate), true),
+    ] {
+        *opinion.lock().unwrap() = (reason, rate);
+        let accepted = reason.is_none();
+        let case = format!("{reason:?} {rate:?}");
+        assert_eq!(deliver(0, peers[0]), (accepted, false), "{case}, small");
+        assert_eq!(
+            deliver(0, peers[1]),
+            (accepted, large_exports),
+            "{case}, large"
+        );
+        for peer in [0, 2] {
+            assert_eq!(deliver(1, peer), (accepted, false), "{case}, no table");
+        }
+    }
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].1["fee"], fee);
 }
 
 #[test]
@@ -1747,7 +1937,7 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
         ),
     ]));
     let rpc = &federation.members[0].0.rpc;
-    let sample = |between: &dyn Fn()| {
+    let try_view = || {
         let pinned = Pinned {
             epoch: 0,
             target: Arc::clone(&target),
@@ -1756,18 +1946,8 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
             cache: None,
             role: Role::Refresh,
         };
-        View::prepare(
-            rpc,
-            pinned,
-            &federation.vault.script_pubkey,
-            || true,
-            |_| {
-                between();
-                Ok(())
-            },
-        )
+        View::prepare(rpc, pinned, &federation.vault.script_pubkey, || true)
     };
-    let try_view = || sample(&|| {});
     assert!(try_view().is_ok());
     {
         let counts = first.lock().unwrap();
@@ -1784,13 +1964,14 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
             "a deposit has no size bound"
         );
     }
-    let (view, ()) = try_view().ok().unwrap();
+    let view = try_view().ok().unwrap();
     let move_ancestor = || {
         let mut records = records.lock().unwrap();
         let row = records.get_mut(&common).unwrap();
         *row = (row.1, row.0);
+        Ok(())
     };
-    assert!(sample(&move_ancestor).is_err());
+    assert!(view.refresh(rpc, move_ancestor).is_err());
     records
         .lock()
         .unwrap()
@@ -1870,13 +2051,13 @@ impl Drop for Core {
 }
 
 impl Core {
-    fn start(bitcoind: &str) -> Self {
+    fn start(bitcoind: &str, relay_fee: f64) -> Self {
         let folder = Folder::new("core");
         let port = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = port.local_addr().unwrap().to_string();
         drop(port);
         let core = Self {
-            process: Self::spawn(bitcoind, &folder.0, &address, 0),
+            process: Self::spawn(bitcoind, &folder.0, &address, 0, relay_fee),
             folder,
             address,
         };
@@ -1891,7 +2072,13 @@ impl Core {
         });
     }
 
-    fn spawn(bitcoind: &str, folder: &Path, address: &str, mocktime: u64) -> std::process::Child {
+    fn spawn(
+        bitcoind: &str,
+        folder: &Path,
+        address: &str,
+        mocktime: u64,
+        relay_fee: f64,
+    ) -> std::process::Child {
         std::process::Command::new(bitcoind)
             .args([
                 "-regtest",
@@ -1906,6 +2093,7 @@ impl Core {
             .arg(format!("-rpcport={}", address.rsplit(':').next().unwrap()))
             .arg(format!("-datadir={}", folder.display()))
             .arg(format!("-mocktime={mocktime}"))
+            .arg(format!("-minrelaytxfee={relay_fee:.8}"))
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap()
@@ -2085,10 +2273,69 @@ fn live_bitcoind_a_stuck_refresh_and_a_stuck_spend_give_way() {
     confirm(&federation.psbt(coins[1], &federation.hot, HOT_FEE).1);
 }
 
+/// `DUR-37` where Core and the signed fee disagree, since Core judges a fee with the delta that its
+/// operator set. An accepted Escape is broadcast below the requirement. One that Core refuses for
+/// its fee alone stays here while its signed fee meets the requirement.
+#[test]
+fn live_bitcoind_a_fee_delta_moves_the_verdict_and_not_the_signed_fee() {
+    let Some(core) = live_core_at(0.0002) else {
+        return;
+    };
+    core.mine(101);
+    let mut federation = Federation::prepared(core.address.parse().unwrap(), 2, SLACK);
+    let operator = TcpListener::bind("127.0.0.1:0").unwrap();
+    operator.set_nonblocking(true).unwrap();
+    federation.provision_operator(operator.local_addr().unwrap());
+    let coins = [(); 2].map(|()| core.fund(&federation.vault.script_pubkey, 0.1));
+    core.mine(1);
+    let anchor = policy_btc::chain::tip(&core.rpc("")).unwrap();
+    // The requirement is 20 sat/vB, and an Escape has about 215 vB. The first guardian holds the
+    // table of an escape operator.
+    for (member, fee, deltas) in [(0, 6000, [-5000, 5000]), (1, 2000, [0, 5000])] {
+        let (txid, vout) = &coins[member];
+        let runtime = &federation.members[member].0;
+        let (psbt, escape) = federation.psbt((txid, *vout, COIN.2), &federation.escape, fee);
+        let cache = Cache {
+            anchor: anchor.clone(),
+            coins: BTreeMap::from([(format!("{txid}:{vout}"), COIN.2)]),
+        };
+        let spend = select_escape(runtime, &federation, &psbt, cache);
+        let share = federation.members[1 - member]
+            .0
+            .held
+            .signing
+            .sign(&spend.digests[0]);
+        runtime
+            .state()
+            .candidates
+            .get_mut("escape")
+            .unwrap()
+            .partials[0]
+            .insert(1 - member as u16, share.unwrap());
+        let sent = deltas.map(|delta| {
+            core.call("", "prioritisetransaction", json!([escape, 0, delta]));
+            runtime.release_one("escape", &spend, true).unwrap();
+            core.rpc("")
+                .call("getmempoolentry", json!([escape]))
+                .is_ok()
+        });
+        assert_eq!(sent, [false, true], "{fee}");
+    }
+    let reached = operator.accept().map(drop).map_err(|error| error.kind());
+    assert_eq!(reached, Err(std::io::ErrorKind::WouldBlock), "no export");
+}
+
+/// Bitcoin Core's default relay fee, in coins for each 1,000 vbytes.
+const RELAY_FEE: f64 = 0.000001;
+
 fn live_core() -> Option<Core> {
+    live_core_at(RELAY_FEE)
+}
+
+fn live_core_at(relay_fee: f64) -> Option<Core> {
     (std::env::var("BTC_POLICY_REGTEST_BITCOIND").as_deref() == Ok("1")).then(|| {
         let binary = std::env::var("BITCOIND_BIN").unwrap_or_else(|_| "bitcoind".into());
-        Core::start(&binary)
+        Core::start(&binary, relay_fee)
     })
 }
 

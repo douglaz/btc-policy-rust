@@ -1847,17 +1847,9 @@ impl Runtime {
             }
         };
         let vault = &self.checked.vault.script;
-        let (mut view, rate) = View::prepare(
-            &self.rpc,
-            pinned,
-            &vault.script_pubkey,
-            || !self.poisoned() && self.locked.load(Ordering::Acquire) == locked,
-            |found| {
-                (locked && found == Presence::Absent)
-                    .then(|| standalone_rate(&self.rpc))
-                    .transpose()
-            },
-        )?;
+        let mut view = View::prepare(&self.rpc, pinned, &vault.script_pubkey, || {
+            !self.poisoned() && self.locked.load(Ordering::Acquire) == locked
+        })?;
         let mut command = self.command("release");
         command.id = id.into();
         command.present = true;
@@ -1880,63 +1872,59 @@ impl Runtime {
             coins: outpoints(&old.spend),
             fee: old.spend.fee,
         });
-        let below = if let Some(rate) = rate {
-            let fee = u128::from(spend.fee) * 1000;
-            let rate = u128::from(rate);
-            let (lower, upper) = (spend.lower_vsize(vault), spend.upper_vsize(vault));
-            if (rate * u128::from(lower)..rate * u128::from(upper)).contains(&fee) {
-                return Ok(());
-            }
+        if locked {
             let Some(amount) = view.amount else {
                 return Ok(());
             };
             command.vault_amount = amount;
             command.escape_amount = self.escape_amount(spend);
-            command.size = upper;
-            fee < rate * u128::from(lower)
-        } else {
-            false
-        };
+            // The sealed floor at the largest size is the only fee test before the witness, on every
+            // guardian alike: a peer can finalize and export with this partial (`DUR-37`).
+            command.size = spend.upper_vsize(vault);
+        }
         let Some(tx) = self.assemble(id, spend, &command, &mut view)? else {
             return Ok(());
         };
         let raw = hex::encode(tx.serialize_wire());
         let vsize = (3 * tx.serialize_legacy().len() + raw.len() / 2).div_ceil(4) as u64;
-        let (fresh, accepted) = view.refresh(&self.rpc, || {
+        if locked {
+            // The core tests the floor again at the handoff, now at the exact size.
+            command.size = vsize;
+        }
+        let (fresh, delivery) = view.refresh(&self.rpc, || {
             let verdict = acceptance(&self.rpc, &txid, &raw)?;
-            if locked {
-                let rate = standalone_rate(&self.rpc)?;
-                if below != below_rate(command.fee, vsize, rate)
-                    || u128::from(command.fee)
-                        < u128::from(vsize) * u128::from(self.manifest.escape_feerate_floor)
-                {
-                    return Ok(None);
-                }
-            }
-            Ok(Some(verdict))
+            let export = locked && self.operator.is_some() && verdict == Acceptance::BelowFee;
+            Ok((verdict, export && self.below_floor(command.fee, vsize)))
         })?;
-        match accepted {
-            Some(Acceptance::Accepted) if !below => {
+        match delivery {
+            // The backend's own verdict comes first, whatever the signed fee is.
+            (Acceptance::Accepted, _) => {
                 let fenced = self.fence(&command, &view, &fresh, false)?;
                 if fenced.map(drop).is_some() && self.rpc.send_raw_transaction(&raw).is_ok() {
                     self.settle(&mut self.state(), id, "sent", false)?;
                 }
             }
-            Some(Acceptance::BelowFee) if below => {
+            (_, true) => {
                 command.kind = "export".into();
                 self.export(id, &tx, raw, vsize, &command, (&view, &fresh))?;
             }
             // Another guardian can have sent it since the view. Only a view that still holds
             // makes this the backend's own refusal.
-            Some(Acceptance::Refused | Acceptance::BelowFee) if view.matches(&fresh) => {
+            _ if view.matches(&fresh) => {
                 if let Some(candidate) = self.state().candidates.get_mut(id) {
                     candidate.refuse(id, "backend");
                 }
             }
-            // The fee class of the Escape has moved. The next pass classes it again.
             _ => {}
         }
         Ok(())
+    }
+
+    /// Whether this fee is below the standalone requirement, read now, at this exact size
+    /// (`WTC-15`). A failed reading is no evidence for an export.
+    fn below_floor(&self, fee: u64, vsize: u64) -> bool {
+        standalone_rate(&self.rpc)
+            .is_ok_and(|rate| u128::from(fee) * 1000 < u128::from(vsize) * u128::from(rate))
     }
 
     fn view_matches(
@@ -2037,9 +2025,8 @@ impl Runtime {
             let (fresh, eligible) = view
                 .refresh(&self.rpc, || {
                     let verdict = acceptance(&self.rpc, &txid, &parent.hex)?;
-                    let rate = standalone_rate(&self.rpc)?;
                     Ok(verdict == Acceptance::BelowFee
-                        && below_rate(parent.fee, parent.vsize, rate))
+                        && self.below_floor(parent.fee, parent.vsize))
                 })
                 .ok()?;
             if !eligible {
@@ -2183,10 +2170,6 @@ impl Runtime {
 }
 
 /// Prove both ends on one connection, then attempt the parent write on that connection.
-fn below_rate(fee: u64, vsize: u64, rate: u64) -> bool {
-    u128::from(fee) * 1000 < u128::from(vsize) * u128::from(rate)
-}
-
 fn converse<S: Read + Write>(
     stream: &mut S,
     mut session: Session<'_>,

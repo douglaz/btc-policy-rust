@@ -141,8 +141,8 @@ RUST_CONTROLS = [
         "escape-export-keeps-the-pre-session-fee-class",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
-        "&& below_rate(parent.fee, parent.vsize, rate)",
-        "&& (true || below_rate(parent.fee, parent.vsize, rate))",
+        "&& self.below_floor(parent.fee, parent.vsize)",
+        "&& (true || self.below_floor(parent.fee, parent.vsize))",
         "rev5::runtime::drills::escape_export_checks_the_exact_fee_after_operator_authentication",
     ),
     (
@@ -154,12 +154,39 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::changed_observations_or_authority_prevent_egress",
     ),
     (
-        "escape-handoff-keeps-the-old-fee-class",
+        "escape-partial-waits-for-the-requirement",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
-        "below != below_rate(command.fee, vsize, rate)",
-        "false && below != below_rate(command.fee, vsize, rate)",
-        "rev5::runtime::drills::changed_observations_or_authority_prevent_egress",
+        "            command.size = spend.upper_vsize(vault);\n",
+        "            command.size = spend.upper_vsize(vault);\n"
+        "            if self.operator.is_none() && self.below_floor(spend.fee, command.size) {\n"
+        "                return Ok(());\n"
+        "            }\n",
+        "rev5::runtime::drills::the_sealed_floor_alone_decides_an_escape_partial",
+    ),
+    (
+        "requirement-overrules-an-acceptance",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "(Acceptance::Accepted, _) => {",
+        "(Acceptance::Accepted, _) if !self.below_floor(command.fee, vsize) => {",
+        "rev5::runtime::drills::the_verdict_and_the_exact_size_choose_the_delivery_of_an_escape",
+    ),
+    (
+        "escape-export-on-the-verdict-alone",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "export && self.below_floor(command.fee, vsize)",
+        "export",
+        "rev5::runtime::drills::the_verdict_and_the_exact_size_choose_the_delivery_of_an_escape",
+    ),
+    (
+        "requirement-rounded-to-whole-satoshis",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "u128::from(vsize) * u128::from(rate)",
+        "u128::from(vsize) * u128::from(rate.div_ceil(1000) * 1000)",
+        "rev5::runtime::drills::the_verdict_and_the_exact_size_choose_the_delivery_of_an_escape",
     ),
     (
         "size-bound-above-the-composer",
