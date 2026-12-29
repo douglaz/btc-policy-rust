@@ -312,12 +312,13 @@ impl Spend {
         } else {
             0
         };
+        let kept = self.tx.outputs.len() - outside.len();
         let early = self.early(role, rules, coins);
         let late = if early.is_some() {
             None
         } else if self.misshapen(vault) {
             Some(Violation::Consistency.into())
-        } else if class != Some(role) {
+        } else if class != Some(role) || kept > self.tx.inputs.len() {
             Some(Violation::TransactionClass.into())
         } else if role != Role::Spend
             && self
@@ -424,16 +425,9 @@ impl Spend {
             .iter()
             .map(|input| (input.prev_txid_le, input.prev_vout))
             .collect();
-        let kept = self
-            .tx
-            .outputs
-            .iter()
-            .filter(|out| out.script_pubkey == vault.script_pubkey)
-            .count();
         self.tx.version != 2
             || self.tx.locktime != 0
             || points.len() != self.tx.inputs.len()
-            || kept > points.len()
             || total(&self.prevouts) > u128::from(u64::MAX)
             || self.upper_vsize(vault) > 100_000
             || self.tx.validate_outputs_above_dust().is_err()
@@ -1052,6 +1046,16 @@ mod tests {
         }
         // The class is judged only after everything above, and after the Hot cap.
         let verdict = judge(&|_, _| {}, true, Role::Escape).0;
+        assert_eq!(verdict.early, None);
+        assert_eq!(verdict.late, Some(Violation::TransactionClass.into()));
+        // More vault outputs than inputs is a fault of the class too (`CHN-30`).
+        let fan_out = |spend: &mut Spend, _: &mut Vec<Coin>| {
+            spend.tx.outputs[1].amount = 500_000;
+            let kept = spend.tx.outputs[1].clone();
+            spend.tx.outputs.extend([kept.clone(), kept]);
+            spend.tx.outputs[0].amount = 400_000;
+        };
+        let verdict = judge(&fan_out, true, Role::Spend).0;
         assert_eq!(verdict.early, None);
         assert_eq!(verdict.late, Some(Violation::TransactionClass.into()));
         // A Refresh does need its coins.

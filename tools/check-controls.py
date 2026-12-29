@@ -213,6 +213,14 @@ RUST_CONTROLS = [
         "rev5::tests::a_refusal_keeps_its_cause_and_its_items",
     ),
     (
+        "fan-out-is-no-fault-of-the-class",
+        "policy-btc",
+        "policy-btc/src/rev5.rs",
+        "class != Some(role) || kept > self.tx.inputs.len()",
+        "class != Some(role)",
+        "rev5::tests::a_refusal_keeps_its_cause_and_its_items",
+    ),
+    (
         "size-bound-above-the-composer",
         "policy-btc",
         "policy-btc/src/rev5.rs",

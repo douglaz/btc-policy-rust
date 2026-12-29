@@ -125,6 +125,14 @@ requirements:
       - crates/policy-btc/src/rev5.rs
     controls:
       - overspend-passes-the-fee-cap
+  - id: CHN-30
+    spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
+    status: verified
+    implementation: crates/policy-btc/src/rev5.rs
+    tests:
+      - crates/policy-btc/src/rev5.rs
+    controls:
+      - fan-out-is-no-fault-of-the-class
   - id: DUR-37
     spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
     status: verified
