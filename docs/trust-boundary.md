@@ -34,7 +34,9 @@ lists the theorems.
 The native runtime supplies the evidence those transitions consume. Trust in
 end-to-end operation includes the following components.
 
-- The Lean compiler and runtime, C11 wire bridge, and Rust FFI owner thread.
+- The Lean compiler and runtime, C11 wire bridge, and Rust FFI owner thread. The
+  runtime loads the OpenSSL that it was built with. The programs use it for nothing: their TLS and
+  signatures are in Rust.
 - Rust PSBT and manifest parsing, transaction assembly, guardian scheduling,
   key and PIN custody, TLS and authorization.
 - Bitcoin Core for chain, prevout, and mempool observations and for transaction
