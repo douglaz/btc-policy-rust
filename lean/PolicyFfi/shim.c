@@ -22,7 +22,8 @@ static lean_object *make_byte_array(const uint8_t *data, size_t len) {
 /* The generated initializers call this because the policy core imports modules of the Lean library.
  * The one in libleancpp.a also starts the whole library and Lean's own kernel and compiler. No policy
  * code uses them, so the program does not link that archive: here the runtime starts, and each
- * initializer then starts the modules that it imports. */
+ * initializer then starts the modules that it imports. The start of the runtime does nothing when it
+ * is called again (runtime/init_module.cpp); check that when the Lean version changes. */
 void lean_initialize(void) {
     lean_initialize_runtime_module();
 }

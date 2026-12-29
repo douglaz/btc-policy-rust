@@ -15,6 +15,9 @@
         LEAN_TOOLCHAIN_STORE = "${lean4}";
         LEAN_PINNED_TOOLCHAIN = "leanprover/lean4:v4.37.1";
         LEAN_ABORT_ON_PANIC = "1";
+        # A copied program must look for its libraries in the store alone, not first in the shell's own
+        # output folder, which another user may be able to create where the program runs.
+        NIX_NO_SELF_RPATH = "1";
         buildInputs = [ gmp libuv ];
         packages = [
           lean4

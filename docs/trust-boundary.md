@@ -37,7 +37,9 @@ end-to-end operation includes the following components.
 - The Lean compiler and runtime, C11 wire bridge, and Rust FFI owner thread. The
   runtime is linked into the programs from the static archives of the pinned toolchain,
   without Lean's own kernel and compiler. It starts only the modules that the policy core
-  imports. The programs load no OpenSSL.
+  imports. The runtime also brings mimalloc and the CaDiCaL solver, which no policy code
+  calls. The programs load GMP, which Lean uses for large numbers, libuv and the C++
+  library as shared libraries, and no OpenSSL.
 - Rust PSBT and manifest parsing, transaction assembly, guardian scheduling,
   key and PIN custody, TLS and authorization.
 - Bitcoin Core for chain, prevout, and mempool observations and for transaction

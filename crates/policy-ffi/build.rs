@@ -65,6 +65,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../lean/PolicyFfi");
     println!("cargo:rerun-if-changed=../../lean/PolicyFfi.lean");
     println!("cargo:rerun-if-changed=../../lean/lakefile.toml");
+    println!("cargo:rerun-if-changed=../../lean/packages/btc-codec-lean/BtcCodec");
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=policy_shim");
     println!("cargo:rustc-link-lib=static=policy_x2dkernel_PolicyFfi");
