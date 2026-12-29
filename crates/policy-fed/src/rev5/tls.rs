@@ -636,6 +636,138 @@ mod tests {
         assert_eq!(classify(&[der.as_slice(), &[0]].concat()), Caller::Unbound);
     }
 
+    /// The digests of `WIR-27` to `WIR-31` and `WIR-42`, over the values that those rules name.
+    #[test]
+    fn the_program_computes_the_published_digests() {
+        use super::super::{wire, Manifest, Member};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use policy_btc::rev5::{hex_bytes, Spend};
+        use policy_btc::{psbt::PsbtV0, tx::BitcoinTx, tx::TxInput, vault_script::VaultScript};
+        use serde_json::json;
+
+        let wallet = "22".repeat(32);
+        let member = |id: u16, signing: &str, channel: &str| {
+            json!({"node_id": id, "signing_pubkey": signing, "channel_pubkey": channel,
+                "transport_endpoints": [format!("127.0.0.1:{}", 9000 + id)]})
+        };
+        let second = member(
+            1,
+            "02531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+            "03462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b",
+        );
+        let manifest = |network: &str| -> Manifest {
+            let first = member(
+                0,
+                "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+                "024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+            );
+            serde_json::from_value(json!({
+                "protocol_version": 5, "network": network, "wallet_id": wallet,
+                "vault_descriptor": "", "manifest_hash": "33".repeat(32),
+                "coordinator_auth_pubkey":
+                    "038a3ba5c99568d26602f4cf8038371da3c86057a96eb1b6a8de1b4f1be723c236",
+                "escape_descriptor": "wpkh(escape)", "hot_allowlist": ["wpkh(hot)"],
+                "t": 2, "n": 2, "recovery_timelock": 1, "max_msg_bytes": 1_048_576,
+                "hot_max_per_tx": 0x1111_1111, "hot_max_per_window": 0x2222_2222,
+                "hot_window_secs": 0x3333_3333, "max_derivation_index": 5,
+                "escape_feerate_floor": 1, "escape_coverage_pct": 95, "policy_version": 1,
+                "refresh_min_interval_secs": 2_592_000, "refresh_max_feerate": 100,
+                "nodes": [first, second],
+            }))
+            .unwrap()
+        };
+        let endorsed: Member = serde_json::from_value(second.clone()).unwrap();
+        let envelope = wire::Envelope {
+            msg_type: "partial".into(),
+            protocol_version: 5,
+            wallet_id: wallet.clone(),
+            manifest_hash: "33".repeat(32),
+            sender_node_id: 1,
+            recipient_node_id: 2,
+            payload_b64: "cGFydGlhbA==".into(),
+            nonce: "44".repeat(16),
+            timestamp: 1_752_000_000,
+            channel_sig: String::new(),
+        };
+        let request = |body| -> [u8; 32] {
+            let request: wire::Request = serde_json::from_value(body).unwrap();
+            request.digest(&[0x11; 32])
+        };
+        let keys = || {
+            (0..3)
+                .map(|_| Key::generate().unwrap().public_key())
+                .collect()
+        };
+        let user = Key::generate().unwrap().public_key();
+        let vault = VaultScript::compile_time_recovery(user, 2, keys(), 0x0040_0004, keys());
+        let input = TxInput::from_display_txid_hex(&wallet, 0, 0xffff_fffd).unwrap();
+        let mut psbt = PsbtV0::from_unsigned_tx(&BitcoinTx::new_v2(vec![input], vec![], 0));
+        let signature = vec![0x30, 6, 2, 1, 1, 2, 1, 1, 1];
+        psbt.inputs[0].partial_sigs.insert(user, signature);
+        let spend = Spend::decode(&STANDARD.encode(psbt.serialize()), &vault.unwrap()).unwrap();
+        let hash = |text: &str| hex_bytes::<32>(text).unwrap();
+
+        for (name, digest, published) in [
+            (
+                "manifest on bitcoin",
+                manifest("bitcoin").digest().unwrap(),
+                "2b08029ab38efa8839c7302a727861d742fd513950250def274f18a7dbe22feb",
+            ),
+            (
+                "manifest on signet",
+                manifest("signet").digest().unwrap(),
+                "674e8e9df11524cf39b0ad14e7ee1d789d0683b7455f434683c2c1ee5784c6cd",
+            ),
+            (
+                "manifest on regtest",
+                manifest("regtest").digest().unwrap(),
+                "e7e1906ece91d2198b41e38fb86201d51bbb5a2a0da1d7279162b5d3ca8e7964",
+            ),
+            (
+                "channel endorsement",
+                manifest("bitcoin").endorsement_digest(&endorsed).unwrap(),
+                "d37eabd71cf3fb223a35694d4a94eb4f2975b1c922dcc7fe6954944813d03312",
+            ),
+            (
+                "channel envelope",
+                envelope.digest().unwrap(),
+                "362d8741275468c15e8ab3e522cf9e4f1fd132c87814f92066885716fabaead8",
+            ),
+            (
+                "user signatures",
+                spend.user_hash(),
+                "23a1d6d547854d3b3729083060a4f454fd21ab87a3b1784ffd541bd076cba457",
+            ),
+            (
+                "spend request",
+                request(json!({"spend": {
+                    "spend": "cHNidP8BSPEND", "escape": "cHNidP8BESCAPE", "pin": "246802",
+                    "nonce": "nonce-vector", "expiry": 1_752_500_000, "policy_version": 1,
+                }})),
+                "a3e5f85d76ae8b001e50f034d699a0b33d4ecb9ea1bb6de9b1073674aa0774fa",
+            ),
+            (
+                "refresh request",
+                request(json!({"refresh": {
+                    "refresh": "cHNidP8BREFRESH", "nonce": "r-1",
+                    "expiry": 1_752_500_000, "policy_version": 1,
+                }})),
+                "371d32bbd3e5081ec0b13d8633482a879721fab25f97e17b9d8de24966dc43ac",
+            ),
+            (
+                "TLS key of a node",
+                super::digest(
+                    CHANNEL,
+                    &hash("f1c3f7a7075f83131dc31d69cb6d75c819c4114d81446c751d3769d231fedd9c"),
+                    &hash("86c329d533c54843354039bb4806ed65d9ba29b4378b2601758e34ea61c634f9"),
+                ),
+                "c9c529c8fb10392d0dec279715ec4ec82316c6bf427a8f5eb627f1150ed7d3b7",
+            ),
+        ] {
+            assert_eq!(hex::encode(digest), published, "{name}");
+        }
+    }
+
     #[test]
     fn published_certificates_get_their_published_class() {
         let vectors: serde_json::Value =

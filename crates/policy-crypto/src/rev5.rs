@@ -238,4 +238,14 @@ mod tests {
         }
         assert!(!point(&good[..32]));
     }
+
+    /// The tenth digest of the specification, `WIR-26`. The other nine are in `policy-fed`.
+    #[test]
+    fn the_channel_key_is_the_published_one() {
+        let key = Key(SigningKey::from_slice(&[0x11; 32]).unwrap());
+        let scalar = key.channel_key().unwrap().secret_bytes();
+        let digits: String = scalar.iter().map(|byte| format!("{byte:02x}")).collect();
+        let published = "39d6dee9b0db353e509ef6daa3885eccb21dc01b4b471369b98cd6f3253f20c7";
+        assert_eq!(digits, published);
+    }
 }

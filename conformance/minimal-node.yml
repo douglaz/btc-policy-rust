@@ -133,6 +133,16 @@ requirements:
       - crates/policy-btc/src/rev5.rs
     controls:
       - fan-out-is-no-fault-of-the-class
+  - id: WIR-32
+    spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
+    status: verified
+    implementation: crates/policy-fed/src/rev5/manifest.rs
+    tests:
+      - crates/policy-fed/src/rev5/tls.rs
+      - crates/policy-crypto/src/rev5.rs
+    controls:
+      - manifest-digest-with-a-constant-network
+      - channel-key-under-another-tag
   - id: DUR-37
     spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
     status: verified

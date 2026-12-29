@@ -221,6 +221,22 @@ RUST_CONTROLS = [
         "rev5::tests::a_refusal_keeps_its_cause_and_its_items",
     ),
     (
+        "manifest-digest-with-a-constant-network",
+        "policy-fed",
+        "policy-fed/src/rev5/manifest.rs",
+        "bytes.push(self.network_code()?);",
+        "bytes.push(1);",
+        "rev5::tls::tests::the_program_computes_the_published_digests",
+    ),
+    (
+        "channel-key-under-another-tag",
+        "policy-crypto",
+        "policy-crypto/src/rev5.rs",
+        "btc-policy/channel-key/v0",
+        "btc-policy/channel-key/v1",
+        "rev5::tests::the_channel_key_is_the_published_one",
+    ),
+    (
         "size-bound-above-the-composer",
         "policy-btc",
         "policy-btc/src/rev5.rs",
