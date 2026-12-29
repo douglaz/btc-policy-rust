@@ -184,13 +184,7 @@ impl Runtime {
             } else {
                 continue;
             };
-            let key = (spend.txid.clone(), spend.outpoint.clone());
-            if state.alert_keys.insert(key) {
-                state
-                    .alerts
-                    .push(json!({"kind": kind, "spend_txid": spend.txid,
-                    "outpoint": spend.outpoint, "script": script}));
-            }
+            state.alerts.spend(kind, &spend.txid, &spend.outpoint, &script);
         }
         let spent = spends
             .iter()

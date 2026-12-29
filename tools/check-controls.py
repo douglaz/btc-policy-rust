@@ -767,6 +767,30 @@ RUST_CONTROLS = [
         "Some((version, hash)) if hash.len() == 20 && *version != p2sh => {",
         "address::tests::an_address_gives_its_script_on_its_own_network_only",
     ),
+    (
+        "peer-displaces-a-spend-alert",
+        "policy-node",
+        "policy-node/src/rev5/runtime/alerts.rs",
+        "self.events.iter().position(|event| matches!(event.key, Key::Stale(..)))",
+        "Some(0)",
+        "rev5::runtime::alerts::tests::a_peer_fills_no_queue_and_displaces_no_spend",
+    ),
+    (
+        "alert-queue-without-a-limit",
+        "policy-node",
+        "policy-node/src/rev5/runtime/alerts.rs",
+        "if self.events.len() >= CAPACITY {",
+        "if self.events.len() == usize::MAX {",
+        "rev5::runtime::alerts::tests::a_peer_fills_no_queue_and_displaces_no_spend",
+    ),
+    (
+        "rejects-at-one-high-water-fill-the-queue",
+        "policy-node",
+        "policy-node/src/rev5/runtime/alerts.rs",
+        "Some((old, _)) if water == old => {",
+        "Some((old, _)) if water == old && water == 0 => {",
+        "rev5::runtime::alerts::tests::rejects_at_one_high_water_share_one_event",
+    ),
 ]
 
 

@@ -42,8 +42,10 @@ use zeroize::Zeroizing;
 
 #[cfg(test)]
 mod drills;
+mod alerts;
 mod duties;
 mod view;
+use alerts::Alerts;
 use view::{Authorized, EscapeMaterial, Fresh, History, Pinned, Presence, View};
 
 type Result<T> = std::result::Result<T, String>;
@@ -400,9 +402,8 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
         sends: VecDeque::new(),
         unfinished: BTreeSet::new(),
         serial: 0,
-        alerts: Vec::new(),
-        alert_keys: BTreeSet::new(),
-        stale_alerts: BTreeMap::new(),
+        alerts: Alerts::default(),
+        channel_water: 0,
     };
     Ok(Ready {
         listener,
@@ -533,9 +534,9 @@ struct State {
     /// Coordinator nonces being ruled on, or ruled on but not yet on their way to any peer.
     unfinished: BTreeSet<String>,
     serial: u64,
-    alerts: Vec<Value>,
-    alert_keys: BTreeSet<(String, String)>,
-    stale_alerts: BTreeMap<u16, (u64, u64, usize)>,
+    alerts: Alerts,
+    /// The highest clock reading that judged an envelope (`NCH-16`).
+    channel_water: u64,
 }
 
 impl State {
@@ -1229,11 +1230,19 @@ impl Runtime {
             if self.poisoned() {
                 return Ok(Reply::error(500, "channel task failed unexpectedly"));
             }
-            state.apply(&command, true)?
+            let decision = state.apply(&command, true)?;
+            if decision.code != "channel_quota" {
+                // The core keeps its own high-water after every ruling but this one.
+                state.channel_water = state.channel_water.max(command.now);
+            }
+            if decision.code == "stale" {
+                let water = state.channel_water;
+                state.alerts.stale(sender, envelope.timestamp, water);
+            }
+            decision
         };
         let stale = match decision.code.as_str() {
             "stale" => {
-                self.record_stale(sender, envelope.timestamp, command.now);
                 if envelope.msg_type != "request" {
                     return reject("STALE_TIMESTAMP");
                 }
@@ -1319,28 +1328,6 @@ impl Runtime {
         Ok(Reply::accepted())
     }
 
-    fn record_stale(&self, sender: u16, sent: u64, current: u64) {
-        let mut state = self.state();
-        let (previous, count, index) = state
-            .stale_alerts
-            .get(&sender)
-            .copied()
-            .unwrap_or((0, 0, 0));
-        let event = json!({"kind": "CHANNEL_FRESHNESS_REJECT",
-            "peer_node_id": sender, "reject_count": count.saturating_add(1),
-            "skew_secs": i128::from(sent) - i128::from(current)});
-        let index = if previous == current {
-            state.alerts[index] = event;
-            index
-        } else {
-            state.alerts.push(event);
-            state.alerts.len() - 1
-        };
-        state
-            .stale_alerts
-            .insert(sender, (current, count.saturating_add(1), index));
-    }
-
     fn observe(&self, route: Route) -> Result<Reply> {
         if route == Route::Health {
             return Ok(Reply::json(200, json!(self.health())));
@@ -1357,12 +1344,7 @@ impl Runtime {
                 pending.sort();
                 Reply::json(200, json!({"pending": pending}))
             }
-            Route::Events(since) => Reply::json(
-                200,
-                json!({
-                    "alerts": state.alerts.get(since as usize..).unwrap_or_default(), "cursor": state.alerts.len(),
-                }),
-            ),
+            Route::Events(since) => Reply::json(200, state.alerts.since(since)),
             _ => Reply::empty(500),
         })
     }
