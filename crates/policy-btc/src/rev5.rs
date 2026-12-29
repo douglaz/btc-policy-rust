@@ -198,7 +198,8 @@ pub struct Spend {
     pub user_signatures: Vec<Vec<u8>>,
     pub prevouts: Vec<TxOut>,
     pub fee: u64,
-    missing: Vec<usize>,
+    /// An input map names no value for its coin.
+    valueless: bool,
     derived_outputs: Vec<usize>,
     wrong_sighash: bool,
 }
@@ -220,11 +221,11 @@ impl Spend {
             user_signatures: vec![],
             prevouts: vec![],
             fee: 0,
-            missing: vec![],
+            valueless: false,
             derived_outputs: psbt.derived_outputs,
             wrong_sighash: false,
         };
-        for (index, mut input) in psbt.inputs.into_iter().enumerate() {
+        for mut input in psbt.inputs {
             let signature = input
                 .partial_sigs
                 .remove(&vault.user_pubkey)
@@ -239,9 +240,7 @@ impl Spend {
             {
                 return Err("PSBT input names a foreign witness script".into());
             }
-            if input.witness_utxo.is_none() {
-                spend.missing.push(index);
-            }
+            spend.valueless |= input.witness_utxo.is_none();
             spend
                 .prevouts
                 .push(input.witness_utxo.unwrap_or_else(|| TxOut {
@@ -258,6 +257,9 @@ impl Spend {
     /// Verify the user's signature on every input, keeping the digests that members sign.
     fn user_signed(&mut self, vault: &VaultScript) -> bool {
         self.digests.clear();
+        if self.valueless {
+            return false;
+        }
         for (index, (prevout, signature)) in
             self.prevouts.iter().zip(&self.user_signatures).enumerate()
         {
@@ -358,13 +360,13 @@ impl Spend {
         };
         let known = |index: usize| coins.get(index).and_then(|coin| coin.output.as_ref());
         inputs(Violation::Prevout, "PSBT_INCONSISTENT", &|index| {
-            !self.missing.contains(&index)
-                && known(index).is_some_and(|output| *output != self.prevouts[index])
+            known(index).is_some_and(|output| *output != self.prevouts[index])
         })
         .or_else(|| {
-            inputs(Violation::Consistency, "PSBT_INCONSISTENT", &|index| {
-                self.missing.contains(&index)
-            })
+            self.tx
+                .outputs
+                .is_empty()
+                .then(|| Violation::Consistency.into())
         })
         .or_else(|| {
             inputs(Violation::Ownership, "UNKNOWN_INPUT", &|index| {
@@ -378,6 +380,9 @@ impl Spend {
             })
         })
         .or_else(|| self.strangers(rules))
+        .or_else(|| {
+            (total(&self.tx.outputs) > total(&self.prevouts)).then(|| Violation::Consistency.into())
+        })
         .or_else(|| {
             (10 * u128::from(self.fee) > total(&self.prevouts)).then(|| Violation::Fee.into())
         })
@@ -429,7 +434,6 @@ impl Spend {
             || self.tx.locktime != 0
             || points.len() != self.tx.inputs.len()
             || kept > points.len()
-            || total(&self.tx.outputs) > total(&self.prevouts)
             || total(&self.prevouts) > u128::from(u64::MAX)
             || self.upper_vsize(vault) > 100_000
             || self.tx.validate_outputs_above_dust().is_err()
@@ -787,6 +791,9 @@ mod tests {
             }
             Spend::decode(&STANDARD.encode(bytes), &vault)
         };
+        // No outputs is a fault that `check` names, after the signatures.
+        let bare = PsbtV0::from_unsigned_tx(&BitcoinTx::new_v2(vec![input(1)], vec![], 0));
+        assert!(Spend::decode(&STANDARD.encode(bare.serialize()), &vault).is_ok());
         let script = vault.witness_script.as_slice();
         for accepted in [None, Some((0x05, script))] {
             assert_eq!(decode(accepted).unwrap().prevouts.len(), 2);
@@ -848,7 +855,7 @@ mod tests {
                         user_signatures: vec![vec![0; user_size]; usize::from(inputs)],
                         prevouts: vec![coin; usize::from(inputs)],
                         fee: 0,
-                        missing: vec![],
+                        valueless: false,
                         derived_outputs: vec![],
                         wrong_sighash: false,
                     };
@@ -909,7 +916,7 @@ mod tests {
                 user_signatures: vec![vec![]; 2],
                 prevouts: vec![coin.clone(); 2],
                 fee: 100_000,
-                missing: vec![],
+                valueless: false,
                 derived_outputs: vec![],
                 wrong_sighash: false,
             };
@@ -941,7 +948,20 @@ mod tests {
                 output.script_pubkey = vec![0x33; 22];
             }
         };
-        let cases: [(Edit<'_>, bool, Violation, &[(bool, usize, &str)]); 8] = [
+        // A signature over amount 0 and no script stands for no value that the PSBT leaves out.
+        let valueless = |spend: &mut Spend| {
+            spend.valueless = true;
+            spend.prevouts[0] = TxOut {
+                amount: 0,
+                script_pubkey: vec![],
+            };
+        };
+        // More leaves than the coins hold, which is judged before the Hot cap (`POL-12`).
+        let overspend = |spend: &mut Spend| {
+            spend.tx.outputs[0].amount = 1_000_001;
+            spend.fee = 0;
+        };
+        let cases: [(Edit<'_>, bool, Violation, &[(bool, usize, &str)]); 13] = [
             // The signature check comes before the destination check.
             (&|s, _| stranger(s), false, Violation::UserSignature, &[]),
             (
@@ -978,11 +998,37 @@ mod tests {
                 Violation::Prevout,
                 &[(false, 1, "PSBT_INCONSISTENT")],
             ),
+            (&|s, _| valueless(s), true, Violation::UserSignature, &[]),
             (
-                &|s, _| s.missing = vec![0],
+                &|s, _| {
+                    valueless(s);
+                    s.wrong_sighash = true;
+                },
+                true,
+                Violation::Sighash,
+                &[],
+            ),
+            (
+                &|s, _| s.tx.outputs.clear(),
+                false,
+                Violation::UserSignature,
+                &[],
+            ),
+            (
+                &|s, _| s.tx.outputs.clear(),
                 true,
                 Violation::Consistency,
-                &[(false, 0, "PSBT_INCONSISTENT")],
+                &[],
+            ),
+            (&|s, _| overspend(s), true, Violation::Consistency, &[]),
+            (
+                &|s, _| {
+                    overspend(s);
+                    stranger(s);
+                },
+                true,
+                Violation::Destination,
+                &[(true, 0, "DEST_NOT_ALLOWED"), (true, 1, "DEST_NOT_ALLOWED")],
             ),
             (
                 &|s, coins| {

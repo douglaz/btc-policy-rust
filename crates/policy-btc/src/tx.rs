@@ -295,7 +295,7 @@ impl BitcoinTx {
             });
         }
         let count = read_compact_size(bytes, &mut offset)? as usize;
-        if count == 0 || count > bytes.len() / 9 {
+        if count > bytes.len() / 9 {
             return Err(error("invalid unsigned transaction output count"));
         }
         let mut outputs = Vec::with_capacity(count);

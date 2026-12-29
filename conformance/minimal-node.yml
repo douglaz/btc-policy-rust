@@ -106,6 +106,25 @@ requirements:
     controls:
       - settlement-ends-an-escape
       - lost-escape-abandoned
+  - id: SPN-26
+    spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
+    status: verified
+    limits: a PSBT with no inputs is refused when it is decoded
+    implementation: crates/policy-btc/src/rev5.rs
+    tests:
+      - crates/policy-btc/src/rev5.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - missing-value-verified-as-zero
+      - empty-outputs-answered-before-the-signature
+  - id: POL-12
+    spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
+    status: verified
+    implementation: crates/policy-btc/src/rev5.rs
+    tests:
+      - crates/policy-btc/src/rev5.rs
+    controls:
+      - overspend-passes-the-fee-cap
   - id: DUR-37
     spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
     status: verified

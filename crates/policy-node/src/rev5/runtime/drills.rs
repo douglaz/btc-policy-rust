@@ -330,18 +330,24 @@ impl Federation {
 
     /// Pay a whole coin less the fee to one script. Returns the signed PSBT and its txid.
     fn psbt(&self, coin: Coin, script: &[u8], fee: u64) -> (String, String) {
+        self.psbt_with(coin, script, fee, true)
+    }
+
+    /// The same. A PSBT that does not name its coin's value is signed over amount 0.
+    fn psbt_with(&self, coin: Coin, script: &[u8], fee: u64, valued: bool) -> (String, String) {
         let input = TxInput::from_display_txid_hex(coin.0, coin.1, 0xffff_fffd).unwrap();
         let output = TxOut {
             amount: coin.2 - fee,
             script_pubkey: script.to_vec(),
         };
         let tx = BitcoinTx::new_v2(vec![input], vec![output], 0);
-        let digest = tx.bip143_sighash(0, &self.vault.witness_script, coin.2, 1);
+        let amount = if valued { coin.2 } else { 0 };
+        let digest = tx.bip143_sighash(0, &self.vault.witness_script, amount, 1);
         let mut signature = self.user.sign(&digest.unwrap()).unwrap();
         signature.push(1);
         let mut psbt = PsbtV0::from_unsigned_tx(&tx);
-        psbt.inputs[0].witness_utxo = Some(TxOut {
-            amount: coin.2,
+        psbt.inputs[0].witness_utxo = valued.then(|| TxOut {
+            amount,
             script_pubkey: self.vault.script_pubkey.clone(),
         });
         let user = self.user.public_key();
@@ -1550,6 +1556,21 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
     for pin in [NORMAL_PIN, DURESS_PIN] {
         let script = Arc::new(Script::default());
         let federation = script.federation(SLACK);
+        // A pair with a value left out leaves nothing behind (`SPN-26`).
+        for valued in [[false, true], [true, false]] {
+            let spend = federation
+                .psbt_with(COIN, &federation.hot, HOT_FEE, valued[0])
+                .0;
+            let escape = federation
+                .psbt_with(COIN, &federation.escape, ESCAPE_FEE, valued[1])
+                .0;
+            let fields = json!({"spend": spend, "escape": escape, "pin": pin});
+            let refused = federation.sign("spend", fields, 100);
+            assert_eq!(refused["refusal"]["code"], "USER_SIG_INVALID", "{refused}");
+            let state = federation.members[0].0.state();
+            assert!(state.authorized.is_empty() && state.candidates.is_empty());
+            assert!(state.escape_history.is_empty() && state.acceptance_keys.is_empty());
+        }
         let txid = federation.submit(COIN, pin);
         let state = federation.members[0].0.state();
         let mut materials = state.escape_history.values();
