@@ -58,7 +58,7 @@ theorem revision5_channel_clock_is_its_own (s : State) (input : Command) (wall w
       (s.channel input).1.ratchet = s.ratchet := by
   simp only [State.channel, Id.run]
   repeat' split
-  all_goals simp_all [pure, bind, State.observe]
+  all_goals simp_all [pure, State.observe]
 
 /-- The refusal of a Refresh does not read the arm (`SPN-45`). -/
 theorem revision5_refresh_refusal_ignores_the_arm (s : State) (input : Command) (armed : Bool) :
@@ -123,12 +123,12 @@ theorem revision5_row_leaves_by_its_own_times (s : State) (c : Candidate) (now :
   obtain ⟨old, ⟨_, stays⟩, same⟩ := kept
   cases held : s.keeps (max s.highWater now) old with
   | true =>
-    simp only [held, if_true] at same
+    simp only [held, ite_true] at same
     subst same
     simp only [State.keeps, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at held
     omega
   | false =>
-    simp only [held, Bool.false_eq_true, if_false] at same
+    simp only [held, Bool.false_eq_true, ite_false] at same
     subst same
     simp only [held, Bool.false_or, decide_eq_true_eq] at stays
     exact .inr ⟨rfl, stays⟩
@@ -200,9 +200,9 @@ theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
     · cases armed : s.armed with
       | true =>
         have ahead := early armed
-        simp only [quorum, decide_true, Bool.true_or, Bool.not_true, if_true,
-          Bool.false_eq_true, if_false, true_and]
-        simp only [quorum, decide_true, if_true, Bool.true_and] at same
+        simp only [quorum, decide_true, Bool.true_or, Bool.not_true, ite_true,
+          Bool.false_eq_true, ite_false, true_and]
+        simp only [quorum, decide_true, ite_true, Bool.true_and] at same
         split at same
         · subst same; dsimp only; omega
         · split at same
@@ -217,8 +217,8 @@ theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
           | false => rfl
           | true => simp [armed] at before; exact absurd d (by simp [before a b])
         simp only [quorum, decide_true, Bool.true_and, Bool.false_or, Bool.not_true,
-          Bool.false_eq_true, if_false]
-        simp only [quorum, decide_true, if_true, Bool.true_and] at same
+          Bool.false_eq_true, ite_false]
+        simp only [quorum, decide_true, ite_true, Bool.true_and] at same
         split at same
         · subst same; exact ⟨selected, computed⟩
         · split at same
@@ -238,8 +238,8 @@ theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
                 simp_all
           · subst same
             simp [unselected spend opened] at selected
-    · simp only [quorum, decide_false, Bool.not_false, if_true, Bool.false_and, Bool.or_false]
-      simp only [quorum, decide_false, Bool.false_and, Bool.false_eq_true, if_false] at same
+    · simp only [quorum, decide_false, Bool.not_false, ite_true, Bool.false_and, Bool.or_false]
+      simp only [quorum, decide_false, Bool.false_and, Bool.false_eq_true, ite_false] at same
       split at same
       · subst same; simp at opened
       · subst same; exact before spend opened selected
@@ -304,11 +304,11 @@ theorem revision5_release_binds_one_commitment (s : State) (input : Command)
     · split at released <;> simp [pure, State.observe] at released
     · rename_i ready
       split at released
-      · simp [pure, bind, State.observe] at released
+      · simp [pure, State.observe] at released
       · split at released
-        · simp [pure, bind, State.observe] at released
+        · simp [pure, State.observe] at released
         · split at released
-          · simp [pure, bind, State.observe] at released
+          · simp [pure, State.observe] at released
           · rename_i replaced
             simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at ready
             refine ⟨c, List.mem_of_find?_eq_some found, named.1, named.2, ready.1, ready.2, ?_⟩
@@ -330,7 +330,7 @@ theorem revision5_no_escape_before_its_window (s : State) (input : Command)
     have own : (c.escape == input.id) = true :=
       beq_iff_eq.mpr (named.resolve_left (escape c known admitted))
     rw [own] at due
-    simp only [State.eligible, Bool.and_eq_true, decide_eq_true_eq, if_true] at due
+    simp only [State.eligible, Bool.and_eq_true, decide_eq_true_eq, ite_true] at due
     omega
   refine ⟨waits, ?_⟩
   simp [State.exportParent, waits, State.observe]
@@ -361,11 +361,12 @@ theorem revision5_step_holds_windows (s : State) (input : Command) (held : Windo
   have early : (s.advance input.now).locked = false → (s.advance input.now).armed = true →
       (s.advance input.now).latest < (s.advance input.now).deadline := by
     intro free armed
-    simp only [State.advance, State.latest, Bool.or_eq_false_iff, Bool.and_eq_false_iff,
-      decide_eq_false_iff_not] at free armed ⊢
+    simp only [State.advance, State.latest, Bool.or_eq_false_iff, Bool.and_eq_false_iff]
+      at free armed ⊢
     rcases free.2 with other | other
     · simp [armed] at other
-    · omega
+    · have := of_decide_eq_false other
+      omega
   unfold step
   dsimp only
   generalize s.advance input.now = t at advanced early ⊢
@@ -523,7 +524,7 @@ theorem revision5_admission_charges (s : State) (input : Command) :
         subst accepted
         refine ⟨rfl, by simp [State.charged, spend, live], ?_⟩
         simp only [State.charged, spend, live, Bool.false_or, bne_self_eq_false,
-          Bool.false_eq_true, if_false, hotTotal, List.map_cons, List.sum_cons] at fits ⊢
+          Bool.false_eq_true, ite_false, hotTotal, List.map_cons, List.sum_cons] at fits ⊢
         omega
       · left
         simp [State.charged, accepted, same]
@@ -571,7 +572,7 @@ theorem revision5_refund_is_unexposed (s : State) (now : Nat) (c : Charge) (know
     c ∈ (s.advance now).charges ∨ (c.exposed = false ∧ c.expiry < now ∧
       ∀ row ∈ (s.advance now).candidates, row.admitted = true → row.id ≠ c.id) := by
   cases gone : c.refundable now (s.advance now).candidates with
-  | false => exact .inl (List.mem_filter.mpr ⟨known, by simpa using gone⟩)
+  | false => exact .inl (List.mem_filter.mpr ⟨known, congrArg not gone⟩)
   | true =>
     right
     simp only [Charge.refundable, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
