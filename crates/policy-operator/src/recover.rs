@@ -6,7 +6,7 @@
 
 use crate::rev5::{create_file, Backup};
 use policy_btc::address::{address_of, script_of};
-use policy_btc::inventory::{split_outpoint, Evidence, Inventory, Reader, Stage};
+use policy_btc::inventory::{split_outpoint, Evidence, Inventory, Reader, Stage, RETAINED};
 use policy_btc::recovery::Funds;
 use policy_btc::rev5::Vault;
 use policy_btc::scan::Limits;
@@ -19,6 +19,7 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// The largest PSBT file: 64 MiB of previous transactions in base64, with room for the rest.
 const PSBT_LIMIT: usize = 96 << 20;
@@ -474,14 +475,16 @@ impl Shared {
         let (chain, rate) = read_chain(&self.client(), &cold, err, at, |reader| {
             let keep = |point: &str| chosen.is_empty() || chosen.contains(point);
             let found = reader.prove(&keep)?;
-            Ok((found, reader.fee_rate()?))
+            Ok((found, reader.fee_rate()))
         })?;
         let spent: BTreeSet<String> = if chosen.is_empty() {
             chain.inventory.coins.keys().cloned().collect()
         } else {
             chosen.clone()
         };
+        // The report comes before anything that can refuse the composition.
         say(out, &chain.report(&spent))?;
+        let rate = rate.map_err(|error| error.to_string())?;
         if spent.is_empty() {
             return Err("the vault holds no confirmed coin".into());
         }
@@ -494,15 +497,23 @@ impl Shared {
             )));
         }
         chain.refuse_immature(&spent)?;
+        let bytes: usize = spent.iter().map(|point| chain.evidence.proofs[point].size).sum();
+        if bytes > RETAINED {
+            return Err(Stop::Refused(format!(
+                "the creating transactions of {} coins take {bytes} bytes in the PSBT, and \
+                 {RETAINED} is the most. Choose other coins with --coin",
+                spent.len()
+            )));
+        }
         let mut coins: Vec<_> = spent
             .iter()
-            .map(|point| Funds {
-                point: point.clone(),
-                amount: chain.inventory.coins[point].amount,
-                parent: chain.evidence.proofs[point]
-                    .parent
-                    .clone()
-                    .expect("the parent of a chosen coin"),
+            .map(|point| {
+                let (txid, _) = split_outpoint(point).expect("a proved coin");
+                Funds {
+                    point: point.clone(),
+                    amount: chain.inventory.coins[point].amount,
+                    parent: Rc::clone(&chain.evidence.parents[txid]),
+                }
             })
             .collect();
         // Canonical order: by transaction, then by the number of the output.

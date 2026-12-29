@@ -1285,8 +1285,8 @@ fn each_coin_is_proved_from_its_own_block() {
     // The lock counts from the block before the coin's (`OPR-62`).
     assert_eq!((coinbase.since, payment.since), (median(3), median(3)));
     assert_eq!((coinbase.coinbase, payment.coinbase), (true, false));
-    assert!(coinbase.parent.is_none());
-    let parent = payment.parent.as_ref().unwrap();
+    assert_eq!(evidence.parents.len(), 1, "only what was asked for is held");
+    let parent = &evidence.parents[paid.split_once(':').unwrap().0];
     let block = &world.chain.borrow()[4];
     assert_eq!(**parent, block.txs[1].serialize_wire());
 }

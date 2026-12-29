@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-/// The most bytes of creating transactions that one command holds, counted once for each coin.
-const RETAINED: usize = 64 << 20;
+/// The most bytes of creating transactions that one artifact carries, counted once for each coin
+/// (`OPR-35`).
+pub const RETAINED: usize = 64 << 20;
 /// How often the command looks at its open scan.
 const TICK: Duration = Duration::from_millis(250);
 
@@ -37,8 +38,8 @@ pub struct Proof {
     /// The median time past of the block before the coin's, from which BIP-68 counts its lock.
     pub since: u64,
     pub coinbase: bool,
-    /// The whole creating transaction, for the coins that were asked for.
-    pub parent: Option<Rc<Vec<u8>>>,
+    /// The bytes of the creating transaction.
+    pub size: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +48,9 @@ pub struct Evidence {
     pub time: u64,
     /// One proof for each coin of the inventory.
     pub proofs: BTreeMap<String, Proof>,
+    /// The creating transactions of the coins that were asked for, each held once. Empty if one
+    /// artifact cannot carry them all (`RETAINED`).
+    pub parents: BTreeMap<String, Rc<Vec<u8>>>,
 }
 
 /// Whether an interrupted command leaves a scan of its own running in the backend.
@@ -73,7 +77,7 @@ impl<B: Backend> Reader<'_, B> {
     }
 
     /// The same coins, each proved from its own block inside that bracket (`OPR-82`). `keep` names
-    /// the coins whose creating transactions are returned.
+    /// the coins whose creating transactions are returned. Their size refuses no proof.
     pub fn prove(&mut self, keep: &dyn Fn(&str) -> bool) -> Result<(Inventory, Evidence)> {
         self.accept(|reader, inventory| reader.evidence(inventory, keep))
     }
@@ -129,53 +133,53 @@ impl<B: Backend> Reader<'_, B> {
         if tip.hash != inventory.anchor.hash {
             return Err(bad("the tip's height holds another block"));
         }
-        let mut parents: BTreeMap<String, Rc<Vec<u8>>> = BTreeMap::new();
-        let mut proofs = BTreeMap::new();
-        let mut retained = 0;
+        // A stranger can pay the vault many times in one transaction, so each is read once.
+        let mut made: BTreeMap<&str, Vec<(u32, &String, &Coin)>> = BTreeMap::new();
         for (point, coin) in &inventory.coins {
-            let own = self.header(&mut headers, coin.height)?;
-            let since = if coin.height == 0 {
+            let (txid, vout) = split_outpoint(point).ok_or_else(|| bad("invalid scan coin"))?;
+            made.entry(txid).or_default().push((vout, point, coin));
+        }
+        let (mut proofs, mut parents, mut retained) = (BTreeMap::new(), BTreeMap::new(), 0usize);
+        for (txid, coins) in made {
+            let height = coins[0].2.height;
+            if coins.iter().any(|(_, _, coin)| coin.height != height) {
+                return Err(bad("the scan gives one transaction two heights"));
+            }
+            let own = self.header(&mut headers, height)?;
+            let since = if height == 0 {
                 own.time
             } else {
-                let previous = self.header(&mut headers, coin.height - 1)?;
+                let previous = self.header(&mut headers, height - 1)?;
                 if own.previous.as_ref() != Some(&previous.hash) {
                     return Err(bad("a coin's block does not follow the block below it"));
                 }
                 previous.time
             };
-            let (txid, vout) = split_outpoint(point).ok_or_else(|| bad("invalid scan coin"))?;
-            let raw = match parents.get(txid) {
-                Some(raw) => Rc::clone(raw),
-                None => {
-                    let params = json!([txid, false, own.hash]);
-                    let raw = text(&self.ask("getrawtransaction", params)?)?;
-                    let raw = hex::decode(raw);
-                    Rc::new(raw.map_err(|_| bad("a creating transaction is not hexadecimal"))?)
-                }
-            };
-            let (_, coinbase) = created_output(&raw, txid, vout)
-                .filter(|(output, _)| {
-                    output.amount == coin.amount && output.script_pubkey == self.script
-                })
-                .ok_or_else(|| bad("a creating transaction does not make the scanned coin"))?;
-            let parent = keep(point).then(|| Rc::clone(&raw));
-            if parent.is_some() {
-                retained += raw.len();
-                if retained > RETAINED {
-                    return Err(bad("the creating transactions of the chosen coins pass 64 MiB"));
-                }
-                parents.insert(txid.to_owned(), raw);
+            let raw = text(&self.ask("getrawtransaction", json!([txid, false, own.hash]))?)?;
+            let raw = hex::decode(raw)
+                .map_err(|_| bad("a creating transaction is not hexadecimal"))?;
+            let differs = || bad("a creating transaction does not make the scanned coin");
+            let (tx, coinbase) = created(&raw, txid).ok_or_else(differs)?;
+            for (vout, point, coin) in &coins {
+                tx.outputs
+                    .get(*vout as usize)
+                    .filter(|(amount, script)| *amount == coin.amount && *script == self.script)
+                    .ok_or_else(differs)?;
+                let size = raw.len();
+                proofs.insert((*point).clone(), Proof { since, coinbase, size });
             }
-            let proof = Proof {
-                since,
-                coinbase,
-                parent,
-            };
-            proofs.insert(point.clone(), proof);
+            let kept = coins.iter().filter(|(_, point, _)| keep(point)).count();
+            retained = retained.saturating_add(kept * raw.len());
+            if retained > RETAINED {
+                parents.clear();
+            } else if kept > 0 {
+                parents.insert(txid.to_owned(), Rc::new(raw));
+            }
         }
         Ok(Evidence {
             time: tip.time,
             proofs,
+            parents,
         })
     }
 
@@ -380,18 +384,24 @@ pub fn transaction_id(raw: &[u8]) -> Option<String> {
 /// One output of a serialized transaction with this id, and whether the transaction is a coinbase.
 /// Nothing if the bytes are not exactly that transaction.
 pub fn created_output(raw: &[u8], txid: &str, vout: u32) -> Option<(TxOut, bool)> {
-    let mut bytes = Bytes(raw);
-    let (id, tx) = bytes.transaction()?;
-    if !bytes.0.is_empty() || display(id) != txid {
-        return None;
-    }
-    let coinbase = tx.spent == [format!("{}:{}", "0".repeat(64), u32::MAX)];
+    let (tx, coinbase) = created(raw, txid)?;
     let (amount, script) = tx.outputs.get(vout as usize)?;
     let output = TxOut {
         amount: *amount,
         script_pubkey: script.to_vec(),
     };
     Some((output, coinbase))
+}
+
+/// The transaction with this id, and whether it is a coinbase.
+fn created<'a>(raw: &'a [u8], txid: &str) -> Option<(Tx<'a>, bool)> {
+    let mut bytes = Bytes(raw);
+    let (id, tx) = bytes.transaction()?;
+    if !bytes.0.is_empty() || display(id) != txid {
+        return None;
+    }
+    let coinbase = tx.spent == [format!("{}:{}", "0".repeat(64), u32::MAX)];
+    Some((tx, coinbase))
 }
 
 fn scan_stopped(error: &BtcError) -> bool {

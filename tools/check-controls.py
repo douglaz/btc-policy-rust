@@ -611,8 +611,8 @@ RUST_CONTROLS = [
         "recovery-ignores-the-scanned-output",
         "policy-btc",
         "policy-btc/src/inventory.rs",
-        "output.amount == coin.amount && output.script_pubkey == self.script",
-        "true || output.amount == coin.amount",
+        "*amount == coin.amount && *script == self.script",
+        "true || *amount == coin.amount && *script == self.script",
         "scripted::evidence_that_does_not_fit_refuses_the_whole_inventory",
     ),
     (
