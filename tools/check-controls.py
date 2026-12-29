@@ -835,7 +835,8 @@ def plant_faults(crate: str, build: Path) -> list[str]:
                 text=True,
             )
             target.write_text(src)
-            if res.returncode == 0 or f"test {test} ... FAILED" not in res.stdout:
+            # The closing list, because on one CPU the output of the test splits its "... FAILED" line.
+            if res.returncode == 0 or f"\nfailures:\n    {test}\n\ntest result: FAILED" not in res.stdout:
                 raise RuntimeError(f"[{name}] NEGATIVE CONTROL FAILED:\n{res.stdout}")
             passed.append(f"CONTROL PASS (rejected as expected): {name}")
     return passed
