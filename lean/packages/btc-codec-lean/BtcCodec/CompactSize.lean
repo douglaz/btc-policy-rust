@@ -42,12 +42,12 @@ theorem parseCompactSize_encodeCompactSize {n : Nat} (h : n < 2 ^ 64) (rest : By
     simp [parseCompactSize, *]
   split
   · change extended 2 253 (encodeLE 2 n ++ rest) = _
-    rw [extended_ok (by omega), if_pos (by omega)]
+    rw [extended_ok (by omega), ite_eq_left (by omega)]
   split
   · change extended 4 65536 (encodeLE 4 n ++ rest) = _
-    rw [extended_ok (by omega), if_pos (by omega)]
+    rw [extended_ok (by omega), ite_eq_left (by omega)]
   · change extended 8 4294967296 (encodeLE 8 n ++ rest) = _
-    rw [extended_ok h, if_pos (by omega)]
+    rw [extended_ok h, ite_eq_left (by omega)]
 
 theorem encodeCompactSize_injective {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64)
     (e : encodeCompactSize a = encodeCompactSize b) : a = b :=
@@ -57,17 +57,17 @@ theorem encodeCompactSize_injective {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 
 theorem parseCompactSize_rejects_non_minimal_fd {n : Nat} (h : n < 253) (rest : Bytes) :
     parseCompactSize (253 :: (encodeLE 2 n ++ rest)) = none := by
   change extended 2 253 (encodeLE 2 n ++ rest) = _
-  rw [extended_ok (by omega), if_neg (by omega)]
+  rw [extended_ok (by omega), ite_eq_right (by omega)]
 
 theorem parseCompactSize_rejects_non_minimal_fe {n : Nat} (h : n < 65536) (rest : Bytes) :
     parseCompactSize (254 :: (encodeLE 4 n ++ rest)) = none := by
   change extended 4 65536 (encodeLE 4 n ++ rest) = _
-  rw [extended_ok (by omega), if_neg (by omega)]
+  rw [extended_ok (by omega), ite_eq_right (by omega)]
 
 theorem parseCompactSize_rejects_non_minimal_ff {n : Nat} (h : n < 4294967296) (rest : Bytes) :
     parseCompactSize (255 :: (encodeLE 8 n ++ rest)) = none := by
   change extended 8 4294967296 (encodeLE 8 n ++ rest) = _
-  rw [extended_ok (by omega), if_neg (by omega)]
+  rw [extended_ok (by omega), ite_eq_right (by omega)]
 
 theorem parseCompactSize_rejects_non_minimal (n : Nat) (r : Bytes) :
     (n < 253 → parseCompactSize (253 :: (encodeLE 2 n ++ r)) = none) ∧

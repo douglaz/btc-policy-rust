@@ -188,7 +188,7 @@ theorem parseTx_serializeLegacy {t : Tx} (h : t.WellFormed) (hw : t.witnesses = 
   have nz : t.inputs.length ≠ 0 := by simp [hn]
   simp only [parseTx, serializeLegacy, List.append_assoc, parseLE_encodeLE (w := 4) h.version,
     Option.bind_eq_bind, Option.bind_some, parseCompactSize_encodeCompactSize h.inputCount,
-    if_neg nz]
+    ite_eq_right nz]
   simpa [← hw] using parseBody_encode h false (by simp)
 
 theorem parseTx_serializeSegwit {t : Tx} (h : t.WellFormed)
@@ -197,13 +197,13 @@ theorem parseTx_serializeSegwit {t : Tx} (h : t.WellFormed)
   have ne : t.witnesses ≠ [] := by intro e; simp [e] at hw
   have nz : t.inputs.length ≠ 0 := by simp [(h.framing ne).1]
   have nw : t.witnesses.isEmpty ≠ true := by simp [ne]
-  rw [parseTx, serializeSegwit, if_neg nw, List.append_assoc, List.append_assoc,
+  rw [parseTx, serializeSegwit, ite_eq_right nw, List.append_assoc, List.append_assoc,
     parseLE_encodeLE (w := 4) h.version]
   change (do
     let (count, bs) ← parseCompactSize (encodeCompactSize t.inputs.length ++ body t t.witnesses)
     if count = 0 then none else parseBody t.version count true bs) = some t
   rw [parseCompactSize_encodeCompactSize h.inputCount]
-  simp only [Option.bind_eq_bind, Option.bind_some, if_neg nz]
+  simp only [Option.bind_eq_bind, Option.bind_some, ite_eq_right nz]
   exact parseBody_encode h true (fun _ => ne)
 
 theorem serializeLegacy_injective {a b : Tx} (ha : a.WellFormed) (hb : b.WellFormed)
