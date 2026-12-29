@@ -6,15 +6,16 @@
   outputs = { nixpkgs, nixpkgs-lean, ... }:
     let
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
-      # The programs link libleanshared, which needs the C and C++ libraries that Lean was built
-      # with (glibc 2.44, GLIBCXX_3.4.35). So the C compiler comes from the same revision as Lean.
-      inherit (nixpkgs-lean.legacyPackages.x86_64-linux) lean4 gcc;
+      # The programs link Lean's static archives, which need the C and C++ libraries that Lean was
+      # built with (glibc 2.44, GLIBCXX_3.4.35), GMP and libuv. All come from the same revision as Lean.
+      inherit (nixpkgs-lean.legacyPackages.x86_64-linux) lean4 gcc gmp libuv;
       mkShell = pkgs.mkShell.override { stdenv = pkgs.overrideCC pkgs.stdenv gcc; };
     in {
       devShells.x86_64-linux.default = mkShell {
         LEAN_TOOLCHAIN_STORE = "${lean4}";
         LEAN_PINNED_TOOLCHAIN = "leanprover/lean4:v4.37.1";
         LEAN_ABORT_ON_PANIC = "1";
+        buildInputs = [ gmp libuv ];
         packages = [
           lean4
           gcc
