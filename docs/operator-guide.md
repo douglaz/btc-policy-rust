@@ -168,7 +168,8 @@ transaction through your own Bitcoin Core, and no guardian is asked. You can als
 If the program is interrupted or loses its connection while it sends, the transaction may be out.
 The file holds its exact bytes, and sending the same bytes again is safe. Run the same command again
 with a new `--out`: it says so if the transaction is in the mempool or confirmed already, and exits
-with 0. If its payment was spent since, look for its id instead.
+with 0. If its payment was spent since, look for its id instead. If another transaction replaced it,
+the command refuses.
 
 ### Practise it
 

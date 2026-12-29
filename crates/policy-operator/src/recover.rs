@@ -6,13 +6,14 @@
 
 use crate::rev5::{create_file, Backup};
 use policy_btc::address::{address_of, script_of};
-use policy_btc::inventory::{split_outpoint, Evidence, Fees, Inventory, Reader, Stage, RETAINED};
+use policy_btc::inventory::{ask, split_outpoint, Evidence, Fees, Inventory, Reader, Stage, RETAINED};
 use policy_btc::recovery::{Funds, Payment, Price, LARGEST};
-use policy_btc::rev5::Vault;
+use policy_btc::rev5::{sats, Vault};
 use policy_btc::scan::Limits;
 use policy_btc::tx::BitcoinTx;
 use policy_btc::{BitcoinRpcClient, BtcError};
 use policy_crypto::sha256;
+use policy_ffi::TxOut;
 use policy_fed::rev5::{artifact_json, read_public_bytes, read_public_file, trimmed, MAX_BODY, REVISION};
 use serde_json::{json, Map, Value};
 use std::cmp::Reverse;
@@ -766,7 +767,7 @@ impl Shared {
         let raw = hex::encode(signed.tx.serialize_wire());
         let report = describe(&signed.tx, &signed.payment, &cold);
         // Once this transaction is confirmed, its coins are gone from the vault.
-        if let Some(blocks) = sender.known(&txid)? {
+        if let Some(blocks) = sender.known(&txid, &signed.payment.output, err)? {
             say(out, &chain.report(&BTreeSet::new(), None))?;
             at(At::Writing);
             self.write(&format!("{raw}\n"))?;
@@ -853,13 +854,26 @@ struct Sender(BitcoinRpcClient);
 
 impl Sender {
     /// The confirmations of a transaction whose payment nobody has spent, and 0 for one in the mempool.
-    /// Nothing if Bitcoin Core does not know it, or knows that its payment is spent.
-    fn known(&self, txid: &str) -> Result<Option<u64>, Stop> {
-        let coin = self.0.call("gettxout", json!([txid, 0, true]));
-        let coin = coin.map_err(|error| {
-            format!("the search for this transaction failed: {error}. Nothing was written or sent")
-        })?;
-        Ok(coin["confirmations"].as_u64())
+    /// Nothing if Bitcoin Core does not show it. That proves nothing, so it never ends the command.
+    fn known(
+        &self,
+        txid: &str,
+        payment: &TxOut,
+        err: &mut dyn Write,
+    ) -> Result<Option<u64>, Stop> {
+        let mut lost = None;
+        let mut warn = |line| lost = say(err, &format!("{line}\n")).err().or(lost.take());
+        let coin = ask(&self.0, Limits::FIXED, &mut warn, "gettxout", json!([txid, 0, true]));
+        let coin = coin.unwrap_or_else(|error| {
+            warn(format!("warning: the search for this transaction failed: {error}. Going on without it"));
+            Value::Null
+        });
+        if let Some(stop) = lost {
+            return Err(stop);
+        }
+        let same = sats(&coin["value"]) == Some(payment.amount)
+            && coin["scriptPubKey"]["hex"] == hex::encode(&payment.script_pubkey);
+        Ok(coin["confirmations"].as_u64().filter(|_| same))
     }
 
     /// Whether the mempool would take the transaction. False if it holds it already.

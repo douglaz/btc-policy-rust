@@ -640,7 +640,8 @@ pub fn display_prev(input: &TxInput) -> String {
     hex::encode(bytes)
 }
 
-pub(crate) fn sats(number: &Value) -> Option<u64> {
+/// The satoshis of an amount that Bitcoin Core states in whole coins.
+pub fn sats(number: &Value) -> Option<u64> {
     let number = format!("{:.8}", number.as_f64()?);
     let (integer, fraction) = number.split_once('.').unwrap_or((&number, ""));
     let coins = integer.parse::<u64>().ok()?;

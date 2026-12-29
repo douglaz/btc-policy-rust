@@ -304,10 +304,13 @@ fn live_bitcoind_a_vault_is_recovered_with_every_guardian_gone() {
     let own = ["--psbt", one_signed, "--out", one_sent, "--broadcast", "yes"];
     passes(&desk.rust("--backup", "finalize", &own), "sent:");
     assert_eq!(fs::read(one_final).unwrap(), fs::read(one_sent).unwrap());
-    // The answer was lost, and the owner asks again: before the transaction is confirmed, and after.
-    let again = ["pooled", "mined"].map(|name| desk.path(name));
+    // The answer was lost, and the owner asks again: before the transaction is confirmed, also with the
+    // signatures of another pair, and after.
+    let again = ["pooled", "mined", "one-other"].map(|name| desk.path(name));
+    desk.sign("one", "one-other", &[1, 2]);
+    let own = ["--psbt", &again[2], "--broadcast", "yes", "--out", &again[0]];
+    passes(&desk.rust("--backup", "finalize", &own), "sent already");
     let own = ["--psbt", one_signed, "--broadcast", "yes", "--out"];
-    passes(&desk.rust("--backup", "finalize", &[&own[..], &[&again[0]]].concat()), "sent already");
     desk.confirm(1);
     passes(&desk.rust("--backup", "finalize", &[&own[..], &[&again[1]]].concat()), "confirmed already, 1 ");
     assert_eq!(fs::read(one_final).unwrap(), fs::read(&again[1]).unwrap());
@@ -320,7 +323,20 @@ fn live_bitcoind_a_vault_is_recovered_with_every_guardian_gone() {
     desk.sign("rest", "rest-signed", &[1, 2]);
     let own = ["--psbt", &signed, "--out", &sent, "--broadcast", "yes"];
     passes(&desk.rust("--sealed", "finalize", &own), "sent:");
+    // A higher fee replaces it. Then it is not sent, before and after the other one is confirmed.
+    let [more, signed_more, sent_more] = ["more", "more-signed", "more-sent"].map(|name| desk.path(name));
+    let own = ["--to", &to, "--fee", "9000", "--out", &more];
+    passes(&desk.rust("--sealed", "plan", &own), "2 input(s)");
+    desk.sign("more", "more-signed", &[1, 2]);
+    let own = ["--psbt", &signed_more, "--out", &sent_more, "--broadcast", "yes"];
+    passes(&desk.rust("--sealed", "finalize", &own), "sent:");
+    let [first, second] = ["replaced-1", "replaced-2"].map(|name| desk.path(name));
+    let own = ["--psbt", &signed, "--broadcast", "yes", "--out"];
+    let output = desk.rust("--sealed", "finalize", &[&own[..], &[&first]].concat());
+    refuses(&output, "an unconfirmed transaction spends one of these coins already");
     desk.confirm(2);
+    let output = desk.rust("--sealed", "finalize", &[&own[..], &[&second]].concat());
+    refuses(&output, "input 0 is not an unspent confirmed coin of this vault");
     let output = desk.rust("--backup", "plan", &["--to", &to, "--out", early]);
     refuses(&output, "the vault holds no confirmed coin");
     assert!(output.stdout.starts_with(b"tip: height "), "an empty vault still reports the tip");

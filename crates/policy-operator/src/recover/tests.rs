@@ -40,7 +40,11 @@ struct Desk {
     deposits: Arc<Vec<Deposit>>,
     core: String,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    fault: Arc<Mutex<Fault>>,
 }
+
+/// Another reply to a call, or none. An empty one closes the connection.
+type Fault = Box<dyn FnMut(&str) -> Option<Value> + Send>;
 
 impl Drop for Desk {
     fn drop(&mut self) {
@@ -81,8 +85,10 @@ impl Desk {
         std::fs::create_dir(&folder).unwrap();
         create_file(&folder.join("cookie"), "user:pass").unwrap();
         let (deposits, calls) = (Arc::new(deposits), Arc::default());
+        let none: Fault = Box::new(|_| None);
+        let fault = Arc::new(Mutex::new(none));
         let script = hex::encode(&vault.script.script_pubkey);
-        let core = serve(Arc::clone(&deposits), script, Arc::clone(&calls));
+        let core = serve(Arc::clone(&deposits), script, Arc::clone(&calls), Arc::clone(&fault));
         let desk = Self {
             folder,
             keys,
@@ -91,6 +97,7 @@ impl Desk {
             deposits,
             core,
             calls,
+            fault,
         };
         desk.backup("regtest");
         desk
@@ -111,6 +118,13 @@ impl Desk {
         let (backup, cookie) = (self.path("backup.json"), self.path("cookie"));
         let shared = ["--backup", &backup, "--core", &self.core, "--core-auth", &cookie];
         run_all(&[&[command], &shared[..], own].concat())
+    }
+
+    /// Let the backend answer one method with these replies in turn, and then as before.
+    fn answers(&self, method: &'static str, replies: Vec<Value>) {
+        let mut replies = replies.into_iter();
+        *self.fault.lock().unwrap() =
+            Box::new(move |called| if called == method { replies.next() } else { None });
     }
 
     fn called(&self, method: &str) -> Vec<Value> {
@@ -191,6 +205,7 @@ fn serve(
     deposits: Arc<Vec<Deposit>>,
     script: String,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    fault: Arc<Mutex<Fault>>,
 ) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -209,8 +224,14 @@ fn serve(
             let ask: Value = serde_json::from_slice(&body).unwrap();
             let (method, params) = (ask["method"].as_str().unwrap(), &ask["params"]);
             calls.lock().unwrap().push((method.into(), params.clone()));
-            let result = answer(&deposits, &script, method, params);
-            let reply = json!({"result": result, "error": null, "id": ask["id"]}).to_string();
+            let fault = (*fault.lock().unwrap())(method);
+            if fault == Some(Value::Null) {
+                continue;
+            }
+            let mut reply =
+                fault.unwrap_or_else(|| json!({"result": answer(&deposits, &script, method, params)}));
+            reply["id"] = ask["id"].clone();
+            let reply = reply.to_string();
             let size = reply.len();
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{reply}");
         }
@@ -512,11 +533,27 @@ fn finalize_refuses_every_altered_artifact() {
     };
     refused(&desk, &break_one(|signature| signature[20] ^= 1), "input 1: 1 valid recovery signatures of 2");
     refused(&desk, &break_one(|signature| *signature.last_mut().unwrap() = 2), "input 1: 1 valid");
+    refused(&desk, &break_one(|signature| *signature = high(signature)), "input 1: 1 valid");
     let mut user = two.clone();
     let signature = user.inputs[0].partial_sigs.remove(&holder).unwrap();
     user.inputs[0].partial_sigs.insert(desk.keys[0].public_key(), signature);
     refused(&desk, &user, "input 0: 1 valid recovery signatures of 1");
     assert_eq!(desk.finalize(&two, &[]).0, 0);
+}
+
+/// The same signature with the other S, which is as valid without the rule of low S.
+fn high(signature: &[u8]) -> Vec<u8> {
+    let order = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
+    let (order, at) = (hex::decode(order).unwrap(), 4 + usize::from(signature[3]));
+    let (r, s) = (&signature[2..at], &signature[at + 2..signature.len() - 1]);
+    let (mut other, mut borrow) = (vec![0; 33], 0);
+    for index in 1..=32 {
+        let own = s.len().checked_sub(index).map_or(0, |place| i32::from(s[place]));
+        let digit = i32::from(order[32 - index]) - own - borrow;
+        borrow = i32::from(digit < 0);
+        other[33 - index] = digit.rem_euclid(256) as u8;
+    }
+    [&[0x30, (r.len() + 35) as u8][..], r, &[2, 33], &other, &[1]].concat()
 }
 
 #[track_caller]
@@ -557,6 +594,38 @@ fn the_earliest_maturity_is_by_time_and_shows_the_blocks_of_a_coinbase_output() 
     assert!(summary(&[(TIP - 99, true)], 10_512).ends_with(" 10512, reached"));
     assert!(summary(&[(8, false), (TIP - 98, true)], 10_513).ends_with(" 10512, reached, but a coinbase output also needs 1 more blocks"));
     assert!(summary(&[(TIP, true), (TIP, false)], 10_512).ends_with(" 10512, reached"));
+}
+
+#[test]
+fn the_search_for_a_sent_recovery_costs_no_scan_and_takes_only_its_own_payment() {
+    let desk = Desk::new(&[200]);
+    let mut psbt = desk.planned();
+    desk.sign(&mut psbt, &[0, 1]);
+    let paid = unsigned(&psbt).outputs[0].clone();
+    let coin = |amount: u64, blocks: u64| {
+        json!({"result": {"confirmations": blocks, "value": amount as f64 / 1e8,
+            "scriptPubKey": {"hex": hex::encode(&paid.script_pubkey)}}})
+    };
+    let refusal = json!({"error": {"code": -8, "message": "CHOSEN"}});
+    let own = "Nothing was sent: that needs";
+    for (replies, says, warns) in [
+        // A lost connection, and then an answer.
+        (vec![Value::Null, coin(paid.amount, 0)], "sent already", "asking again in 1 s"),
+        (vec![coin(paid.amount, 3)], "confirmed already, 3 confirmation(s)", ""),
+        (vec![refusal], own, "Going on without it"),
+        (vec![json!({"result": "CHOSEN"})], own, ""),
+        (vec![coin(paid.amount - 1, 0)], own, ""),
+    ] {
+        desk.answers("gettxout", replies);
+        let (status, report, errors) = desk.finalize(&psbt, &[]);
+        assert_eq!(status, 0, "{errors}");
+        assert!(report.contains(says) && errors.contains(warns), "{says}: {report}{errors}");
+        assert!(!errors.contains("CHOSEN"), "{errors}");
+        assert_eq!(desk.called("testmempoolaccept").len(), usize::from(says == own));
+        assert_eq!(desk.called("scantxoutset").len(), 1);
+        let raw = std::fs::read_to_string(desk.path("final")).unwrap();
+        assert_eq!(raw, format!("{}\n", raw.trim().to_ascii_lowercase()));
+    }
 }
 
 #[test]

@@ -688,6 +688,22 @@ RUST_CONTROLS = [
         "recover::tests::finalize_sends_only_when_it_is_told_to",
     ),
     (
+        "recovery-takes-a-high-s-signature",
+        "policy-operator",
+        "policy-crypto/src/rev5.rs",
+        "sig.normalize_s().is_none() && key.verify_prehash(digest, sig)",
+        "key.verify_prehash(digest, &sig.normalize_s().unwrap_or(*sig))",
+        "recover::tests::finalize_refuses_every_altered_artifact",
+    ),
+    (
+        "recovery-sent-already-by-another-payment",
+        "policy-operator",
+        "policy-operator/src/recover.rs",
+        "as_u64().filter(|_| same)",
+        "as_u64().filter(|_| true || same)",
+        "recover::tests::the_search_for_a_sent_recovery_costs_no_scan_and_takes_only_its_own_payment",
+    ),
+    (
         "recovery-fee-is-not-the-rate-times-the-size",
         "policy-operator",
         "policy-btc/src/recovery.rs",

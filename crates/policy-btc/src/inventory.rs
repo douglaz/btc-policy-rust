@@ -335,22 +335,8 @@ impl<B: Backend> Reader<'_, B> {
         })
     }
 
-    /// Repeat one call until the backend answers it.
     fn ask(&mut self, method: &str, params: Value) -> Result<Value> {
-        let mut backoff = Backoff::new(self.limits);
-        loop {
-            match self.backend.quick(method, params.clone()) {
-                Err(error) if error.unanswered() => {
-                    let delay = backoff.next();
-                    (self.say)(format!(
-                        "no answer to {method} ({error}): asking again in {} s",
-                        delay.as_secs()
-                    ));
-                    self.backend.sleep(delay);
-                }
-                answer => return answer,
-            }
-        }
+        ask(self.backend, self.limits, self.say, method, params)
     }
 
     fn active_hash(&mut self, height: u64) -> Result<Option<String>> {
@@ -412,6 +398,30 @@ impl<B: Backend> Reader<'_, B> {
             (self.say)(format!("walked to height {height}"));
         }
         Ok(true)
+    }
+}
+
+/// Repeat one call until the backend answers it.
+pub fn ask(
+    backend: &impl Backend,
+    limits: Limits,
+    say: &mut dyn FnMut(String),
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let mut backoff = Backoff::new(limits);
+    loop {
+        match backend.quick(method, params.clone()) {
+            Err(error) if error.unanswered() => {
+                let delay = backoff.next();
+                say(format!(
+                    "no answer to {method} ({error}): asking again in {} s",
+                    delay.as_secs()
+                ));
+                backend.sleep(delay);
+            }
+            answer => return answer,
+        }
     }
 }
 

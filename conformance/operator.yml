@@ -41,6 +41,7 @@ requirements:
       - recovery-trusts-the-stated-amount
       - recovery-with-one-signature
       - recovery-counts-an-invalid-signature
+      - recovery-takes-a-high-s-signature
       - recovery-signatures-in-another-order
       - recovery-fee-is-not-the-rate-times-the-size
       - recovery-pays-an-address-of-another-network
@@ -72,3 +73,4 @@ requirements:
       - recovery-sent-without-the-flag
       - recovery-sent-on-any-flag-value
       - recovery-sent-without-a-mempool-test
+      - recovery-sent-already-by-another-payment
