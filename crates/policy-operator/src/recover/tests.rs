@@ -280,6 +280,7 @@ fn a_plan_spends_only_mature_coins() {
     let own: Vec<_> = ["--to", TO, "--out", &out].into_iter().chain(last.split(' ')).collect();
     let (status, report, errors) = desk.run("plan", &own);
     assert_eq!(status, 0, "{errors}");
+    assert!(report.contains("3 input(s)"), "{report}");
     let psbt = decode(&out);
     let tx = unsigned(&psbt);
     let spent: Vec<_> = tx
@@ -299,10 +300,6 @@ fn a_plan_spends_only_mature_coins() {
         let (coin, _) = created_output(parent, txid, vout).unwrap();
         assert_eq!(input.witness_utxo.as_ref(), Some(&coin));
     }
-    // The estimate of 2,001 sat/kvB rounds up to 3 sat/vB.
-    let held: u64 = desk.deposits[..3].iter().map(Deposit::amount).sum();
-    let fee = held - tx.outputs[0].amount;
-    assert!(report.contains(&format!("fee {fee} sat")) && fee % 3 == 0, "{report}");
 
     // A used path, a coin of nobody and an address of another network.
     let stranger = format!("{}:0", "ab".repeat(32));
@@ -318,6 +315,53 @@ fn a_plan_spends_only_mature_coins() {
         assert!(errors.contains(reason), "{errors}");
     }
     assert!(!Path::new(&other).exists());
+}
+
+#[test]
+fn the_fee_is_shown_with_its_rate_and_its_share_of_the_coins() {
+    let desk = Desk::new(&[200]);
+    let held: u64 = desk.deposits.iter().map(Deposit::amount).sum();
+    let out = desk.path("plan");
+    let plan = |fee: &[&str]| {
+        let _ = std::fs::remove_file(&out);
+        desk.run("plan", &[&["--to", TO, "--out", &out], fee].concat())
+    };
+    let paid = || held - unsigned(&decode(&out)).outputs[0].amount;
+    let line = |report: &str| {
+        let mut lines = report.lines().map(str::to_owned);
+        lines.find(|line| line.starts_with("  fee ")).unwrap()
+    };
+
+    // The estimate of 2,001 sat/kvB rounds up to 3 sat/vB, for two signatures of 73 bytes an input.
+    let (status, report, errors) = plan(&[]);
+    assert_eq!(status, 0, "{errors}");
+    let script = desk.vault.script.witness_script.len();
+    let legacy = unsigned(&decode(&out)).serialize_legacy().len();
+    let size = (4 * legacy + 2 + 2 * (1 + 1 + 2 * 73 + 1 + 3 + script) + 3) as u64 / 4;
+    assert_eq!(paid(), 3 * size);
+    let shown = format!("fee {} sat: 3.00 sat/vB for at most {size} vB, 0.70 % of", 3 * size);
+    assert!(line(&report).contains(&shown), "{report}");
+    assert!(report.contains("3 sat/vB, its six-block estimate"), "{report}");
+    assert!(!errors.contains("warning"), "{errors}");
+
+    // A whole fee is paid as it is, and only an odd one gets a warning.
+    let (status, report, errors) = plan(&["--fee", "100"]);
+    assert_eq!((status, paid()), (0, 100), "{errors}");
+    assert!(report.contains("Bitcoin Core asks for 3 sat/vB now"), "{report}");
+    assert!(errors.contains("below the floor") && !errors.contains("a tenth"), "{errors}");
+    let (status, report, errors) = plan(&["--fee", "20000"]);
+    assert_eq!((status, paid()), (0, 20_000), "{errors}");
+    assert!(errors.contains("a tenth") && !errors.contains("below the floor"), "{errors}");
+    let mut psbt = decode(&out);
+    desk.sign(&mut psbt, &[0, 1]);
+    let (status, again, errors) = desk.finalize(&psbt, &[]);
+    assert_eq!((status, line(&again)), (0, line(&report)));
+    assert!(errors.contains("a tenth"), "{errors}");
+
+    let points: Vec<_> = desk.deposits.iter().map(Deposit::point).collect();
+    let fee = (held - 293).to_string();
+    let (status, _, errors) = plan(&["--fee", &fee, "--coin", &points[0], "--coin", &points[1]]);
+    assert!(status == 1 && errors.contains("too little") && errors.contains("--fee"), "{errors}");
 }
 
 #[test]
@@ -490,6 +534,8 @@ fn a_wrong_command_line_exits_2_and_help_exits_0_without_any_access() {
         with("plan", &["--to", TO, "--out", "a", "--sealed", "b"]),
         with("plan", &["--to", TO, "--out", "a", "--psbt", "b"]),
         with("plan", &["--to", TO, "--out", "a", "--coin", "ab:0"]),
+        with("plan", &["--to", TO, "--out", "a", "--fee", "+1"]),
+        with("finalize", &["--psbt", "a", "--out", "b", "--fee", "1"]),
         with("plan", &["--to", TO, "--out", "a", "--coin", coin, "--coin", coin]),
         with("finalize", &["--psbt", "a", "--out", "b", "--broadcast", "no"]),
         with("finalize", &["--psbt", "a", "--out", "b", "--broadcast", "YES"]),

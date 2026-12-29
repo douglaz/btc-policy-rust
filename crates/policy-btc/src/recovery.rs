@@ -14,6 +14,37 @@ use std::rc::Rc;
 /// The largest transaction that Bitcoin Core relays, in virtual bytes.
 pub const LARGEST: u64 = 100_000;
 
+/// What the owner pays for a Recovery.
+#[derive(Clone, Copy, Debug)]
+pub enum Price {
+    /// A rate in sat/vB, for the largest size after signing.
+    Rate(u64),
+    /// The whole fee in satoshis, whatever the size.
+    Whole(u64),
+}
+
+impl Price {
+    /// The fee of a transaction of this virtual size. One that is too large to count is more than
+    /// any coins hold.
+    pub fn fee(self, size: u64) -> u64 {
+        match self {
+            Self::Rate(rate) => rate.saturating_mul(size),
+            Self::Whole(fee) => fee,
+        }
+    }
+}
+
+/// The one payment of a Recovery and what it costs.
+#[derive(Clone, Debug)]
+pub struct Payment {
+    pub output: TxOut,
+    /// What the coins hold.
+    pub funds: u64,
+    pub fee: u64,
+    /// The largest virtual size after signing, from which every rate is counted.
+    pub size: u64,
+}
+
 /// One coin to recover, with its whole creating transaction.
 pub struct Funds {
     pub point: String,
@@ -47,47 +78,56 @@ impl Vault {
         (4 * legacy + 2 + coins * self.recovery_witness() + 3) as u64 / 4
     }
 
-    /// What one input costs at this rate, rounded up.
-    pub fn recovery_input_cost(&self, rate: u64) -> u64 {
+    /// What each of so many inputs costs: its part of the fee by weight, rounded up.
+    pub fn recovery_input_cost(&self, coins: usize, to: &[u8], price: Price) -> u64 {
         let weight = 4 * (32 + 4 + 1 + 4) + self.recovery_witness();
-        rate.saturating_mul(weight as u64).div_ceil(4)
+        let size = self.recovery_size(coins, to);
+        let cost = u128::from(price.fee(size)) * weight as u128;
+        let cost = cost.div_ceil(4 * u128::from(size));
+        cost.try_into().unwrap_or(u64::MAX)
     }
 
-    /// What so many coins that hold these funds pay to this script, and the fee.
+    /// What so many coins that hold these funds pay to this script.
     pub fn recovery_payment(
         &self,
         coins: usize,
         funds: u64,
         to: &[u8],
-        rate: u64,
-    ) -> Result<(TxOut, u64), String> {
+        price: Price,
+    ) -> Result<Payment, String> {
         let size = self.recovery_size(coins, to);
         if size > LARGEST {
             return Err(format!(
                 "a Recovery of {coins} coins can take {size} vB, and the network relays {LARGEST} at most"
             ));
         }
-        let fee = rate.checked_mul(size).ok_or("the fee overflows")?;
-        let payment = TxOut {
+        let fee = price.fee(size);
+        let output = TxOut {
             amount: funds.saturating_sub(fee),
             script_pubkey: to.to_vec(),
         };
-        if !above_dust(&payment)? {
+        if !above_dust(&output)? {
             return Err(format!(
-                "the coins hold {funds} sat: too little for a fee of {fee} sat and a payment above dust"
+                "the coins hold {funds} sat: too little for a fee of {fee} sat and a payment above dust. \
+                 --fee takes a lower whole fee"
             ));
         }
-        Ok((payment, fee))
+        Ok(Payment {
+            output,
+            funds,
+            fee,
+            size,
+        })
     }
 
-    /// One payment of everything these coins hold, less a fee at this rate. Returns the unsigned
-    /// artifact with the payment and the fee.
+    /// One payment of everything these coins hold, less the fee. Returns the unsigned artifact, its
+    /// transaction and the payment.
     pub fn compose_recovery(
         &self,
         coins: &[Funds],
         to: &[u8],
-        rate: u64,
-    ) -> Result<(PsbtV0, BitcoinTx, u64), String> {
+        price: Price,
+    ) -> Result<(PsbtV0, BitcoinTx, Payment), String> {
         let mut funds: u64 = 0;
         let mut inputs = Vec::with_capacity(coins.len());
         for coin in coins {
@@ -96,8 +136,8 @@ impl Vault {
             inputs.push(input.map_err(|err| err.to_string())?);
             funds = funds.checked_add(coin.amount).ok_or("the coins overflow")?;
         }
-        let (payment, fee) = self.recovery_payment(coins.len(), funds, to, rate)?;
-        let tx = BitcoinTx::new_v2(inputs, vec![payment], 0);
+        let payment = self.recovery_payment(coins.len(), funds, to, price)?;
+        let tx = BitcoinTx::new_v2(inputs, vec![payment.output.clone()], 0);
         let mut psbt = PsbtV0::from_unsigned_tx(&tx);
         for (input, coin) in psbt.inputs.iter_mut().zip(coins) {
             input.non_witness_utxo = Some(coin.parent.to_vec());
@@ -108,7 +148,7 @@ impl Vault {
             input.sighash_type = Some(SIGHASH_ALL);
             input.witness_script = Some(self.script.witness_script.clone());
         }
-        Ok((psbt, tx, fee))
+        Ok((psbt, tx, payment))
     }
 
     /// Read a signed artifact. It must be a Recovery of this vault and nothing else: every input has
@@ -124,7 +164,8 @@ impl Vault {
         if tx.outputs.len() != 1 {
             return Err("a Recovery makes one payment and nothing else".into());
         }
-        if self.recovery_size(tx.inputs.len(), &tx.outputs[0].script_pubkey) > LARGEST {
+        let size = self.recovery_size(tx.inputs.len(), &tx.outputs[0].script_pubkey);
+        if size > LARGEST {
             return Err("the transaction is too large for the network to relay".into());
         }
         if !above_dust(&tx.outputs[0])? {
@@ -197,7 +238,13 @@ impl Vault {
         for (input, witness) in tx.inputs.iter_mut().zip(witnesses) {
             input.witness = witness;
         }
-        Ok(SignedRecovery { tx, coins, fee })
+        let payment = Payment {
+            output: tx.outputs[0].clone(),
+            funds,
+            fee,
+            size,
+        };
+        Ok(SignedRecovery { tx, coins, payment })
     }
 }
 
@@ -214,5 +261,5 @@ pub struct SignedRecovery {
     pub tx: BitcoinTx,
     /// The outpoint and the amount of each input, as its previous transaction states them.
     pub coins: Vec<(String, u64)>,
-    pub fee: u64,
+    pub payment: Payment,
 }

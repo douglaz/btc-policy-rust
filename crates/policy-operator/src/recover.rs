@@ -6,10 +6,11 @@
 
 use crate::rev5::{create_file, Backup};
 use policy_btc::address::{address_of, script_of};
-use policy_btc::inventory::{split_outpoint, Evidence, Inventory, Reader, Stage, RETAINED};
-use policy_btc::recovery::{Funds, LARGEST};
+use policy_btc::inventory::{split_outpoint, Evidence, Fees, Inventory, Reader, Stage, RETAINED};
+use policy_btc::recovery::{Funds, Payment, Price, LARGEST};
 use policy_btc::rev5::Vault;
 use policy_btc::scan::Limits;
+use policy_btc::tx::BitcoinTx;
 use policy_btc::{BitcoinRpcClient, BtcError};
 use policy_crypto::sha256;
 use policy_fed::rev5::{artifact_json, read_public_bytes, read_public_file, trimmed, MAX_BODY, REVISION};
@@ -31,6 +32,7 @@ pub const USAGE: &str = "\
 Usage:
   btc-policy-operator-rs recover plan (--sealed <DIR> | --backup <descriptor-backup.json>)
     --core <IP:PORT> --core-auth <PATH> --to <ADDRESS> --out <NEW_PATH> [--coin <TXID:VOUT> ...]
+    [--fee <U64>]
   btc-policy-operator-rs recover finalize (--sealed <DIR> | --backup <descriptor-backup.json>)
     --core <IP:PORT> --core-auth <PATH> --psbt <PATH> --out <NEW_PATH> [--broadcast yes]
 ";
@@ -41,7 +43,12 @@ those keys and your own Bitcoin Core: no guardian, no coordinator and no PIN.
 
 `plan` reads the vault's confirmed coins, reports when each one matures, and writes one payment of
 them to --to as an unsigned PSBT. It refuses if a coin that it would spend is immature. --coin names
-the coins to spend. Without it, `plan` spends all of them.
+the coins to spend. Without it, `plan` spends all of them. If it cannot, the refusal ends with the
+--coin arguments of the coins that can move now.
+
+The fee is what your Bitcoin Core asks for now, or the whole fee in satoshis that you give with --fee.
+The report shows the fee, its rate and its share of the coins. A low fee can keep the transaction
+waiting, and a high one is lost to you. Check it before anybody signs.
 
 Two recovery-key holders sign the PSBT, each on their own machine. This program takes no key. Before
 signing, each holder checks with their own descriptor backup and their own Bitcoin Core that every
@@ -136,7 +143,7 @@ fn command(
         _ => return Err(usage("recover is `recover plan` or `recover finalize`")),
     };
     let own: &[&str] = if plan {
-        &["--to", "--coin"]
+        &["--to", "--coin", "--fee"]
     } else {
         &["--psbt", "--broadcast"]
     };
@@ -169,7 +176,11 @@ fn command(
                 return Err(usage("--coin names one coin twice"));
             }
         }
-        shared.plan(to, &chosen, out, err, at)
+        let fee = match args.all("--fee").next() {
+            None => None,
+            Some(fee) => Some(number(fee).ok_or_else(|| usage("--fee is a whole number of satoshis"))?),
+        };
+        shared.plan(to, &chosen, fee, out, err, at)
     } else {
         let send = match args.all("--broadcast").next() {
             None => false,
@@ -178,6 +189,13 @@ fn command(
         };
         shared.finalize(Path::new(args.need("--psbt")?), send, out, err, at)
     }
+}
+
+/// Decimal digits and nothing else.
+fn number(text: &OsString) -> Option<u64> {
+    let text = text.to_str()?;
+    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+    text.parse().ok().filter(|_| digits)
 }
 
 /// The outpoint in Bitcoin Core's spelling.
@@ -350,8 +368,9 @@ impl Chain {
         }
     }
 
-    /// One line for each coin of the vault, and the earliest maturity of them all.
-    fn report(&self, spent: &BTreeSet<String>) -> String {
+    /// One line for each coin of the vault, and the earliest maturity of them all. `cost` is that of
+    /// one input, if it is known.
+    fn report(&self, spent: &BTreeSet<String>, cost: Option<u64>) -> String {
         let mut text = format!(
             "tip: height {}, median time past {}\n",
             self.inventory.anchor.height, self.evidence.time
@@ -370,8 +389,14 @@ impl Chain {
             } else {
                 ""
             };
+            let loss = match cost {
+                Some(cost) if coin.amount <= cost => {
+                    format!(", not worth the {cost} sat that spending it costs")
+                }
+                _ => String::new(),
+            };
             text += &format!(
-                "coin {point}: {} sat, height {}, due at median time past {}: {state}{mark}\n",
+                "coin {point}: {} sat, height {}, due at median time past {}: {state}{loss}{mark}\n",
                 coin.amount, coin.height, maturity.due
             );
         }
@@ -415,20 +440,18 @@ impl Chain {
         &self,
         spent: &BTreeSet<String>,
         whole: bool,
-        vault: &Vault,
-        to: &[u8],
-        rate: u64,
+        terms: &Terms<'_>,
     ) -> Option<String> {
-        let cost = vault.recovery_input_cost(rate);
+        let cost = terms.cost(spent.len());
         let coins = &self.inventory.coins;
         let losing = spent.iter().filter(|point| coins[*point].amount <= cost).count();
-        let size = vault.recovery_size(spent.len(), to);
+        let size = terms.vault.recovery_size(spent.len(), terms.to);
         let bytes: usize = spent.iter().map(|point| self.evidence.proofs[point].size).sum();
         let count = spent.len();
         self.immature(spent).or_else(|| {
             if whole && losing > 0 {
                 Some(format!(
-                    "{losing} of the {count} coins hold no more than the {cost} sat that spending each costs"
+                    "{losing} of the {count} coins are not worth the {cost} sat that spending each one costs"
                 ))
             } else if size > LARGEST {
                 Some(format!(
@@ -447,37 +470,38 @@ impl Chain {
 
     /// The coins that one Recovery can move now, the largest first: mature, worth more than their own
     /// inputs cost, and within the limits of `obstacle`.
-    fn movable(&self, vault: &Vault, to: &[u8], rate: u64) -> Vec<&str> {
-        let cost = vault.recovery_input_cost(rate);
+    fn movable(&self, terms: &Terms<'_>) -> Vec<&str> {
         let coins = self.inventory.coins.iter();
-        let mut coins: Vec<_> = coins
-            .filter(|(point, coin)| self.maturity(point).ready() && coin.amount > cost)
-            .collect();
+        let mut coins: Vec<_> = coins.filter(|(point, _)| self.maturity(point).ready()).collect();
         coins.sort_by_key(|(_, coin)| Reverse(coin.amount));
-        let (mut chosen, mut funds, mut bytes) = (Vec::new(), 0, 0);
+        let (mut chosen, mut good) = (Vec::new(), 0);
+        let (mut funds, mut bytes) = (0, 0);
         for (point, coin) in coins {
             let size = self.evidence.proofs[point].size;
-            if vault.recovery_size(chosen.len() + 1, to) > LARGEST {
+            if bytes + size > RETAINED {
+                continue;
+            }
+            chosen.push(point.as_str());
+            (funds, bytes) = (funds + coin.amount, bytes + size);
+            // A whole fee is shared. One coin can be worth too little for it where two are not, and
+            // from there on more coins only thin the rate, down to what the mempool still takes.
+            if coin.amount > terms.cost(chosen.len()) && terms.carries(chosen.len(), funds) {
+                good = chosen.len();
+            } else if good > 0 {
                 break;
             }
-            if bytes + size <= RETAINED {
-                chosen.push(point.as_str());
-                (funds, bytes) = (funds + coin.amount, bytes + size);
-            }
         }
-        if vault.recovery_payment(chosen.len(), funds, to, rate).is_err() {
-            chosen.clear();
-        }
+        chosen.truncate(good);
         chosen
     }
 
     /// The end of a refusal to spend every coin. It only names what the owner can choose.
-    fn way_out(&self, vault: &Vault, to: &[u8], rate: u64) -> String {
-        let movable = self.movable(vault, to, rate);
+    fn way_out(&self, terms: &Terms<'_>) -> String {
+        let movable = self.movable(terms);
         if movable.is_empty() {
             let mature = self.inventory.coins.keys().any(|point| self.maturity(point).ready());
             return if mature {
-                "No mature coin is worth moving at this fee"
+                "No mature coin can move at this fee. --fee takes another whole fee"
             } else {
                 "No coin can move now. Wait"
             }
@@ -495,23 +519,92 @@ impl Chain {
     }
 }
 
+/// Where a Recovery pays, and what for.
+struct Terms<'a> {
+    vault: &'a Vault,
+    to: &'a [u8],
+    price: Price,
+    fees: Fees,
+}
+
+impl Terms<'_> {
+    /// What each of so many inputs costs.
+    fn cost(&self, coins: usize) -> u64 {
+        self.vault.recovery_input_cost(coins, self.to, self.price)
+    }
+
+    /// Whether so many coins that hold these funds make a payment that the backend relays now.
+    fn carries(&self, coins: usize, funds: u64) -> bool {
+        let payment = self.vault.recovery_payment(coins, funds, self.to, self.price);
+        payment.is_ok_and(|payment| !self.fees.refuse(payment.size, payment.fee))
+    }
+
+    /// Where the rate comes from.
+    fn origin(&self) -> String {
+        let Fees { estimate, floor } = self.fees;
+        let source = match estimate {
+            Some(estimate) if estimate >= floor => "its six-block estimate",
+            Some(_) => "its mempool's floor, which is above its six-block estimate",
+            None => "its mempool's floor only, because it has no estimate",
+        };
+        let now = self.fees.rate();
+        match self.price {
+            Price::Rate(_) => format!("  rate from Bitcoin Core: {now} sat/vB, {source}\n"),
+            Price::Whole(_) => {
+                format!("  fee from --fee. Bitcoin Core asks for {now} sat/vB now: {source}\n")
+            }
+        }
+    }
+
+    fn warnings(&self, payment: &Payment) -> String {
+        let mut text = large_fee(payment).to_owned();
+        if self.fees.refuse(payment.size, payment.fee) {
+            text += "warning: the rate is below the floor of Bitcoin Core's mempool. It would not relay \
+                     this transaction now. --fee takes a higher whole fee\n";
+        }
+        text
+    }
+}
+
+fn large_fee(payment: &Payment) -> &'static str {
+    if payment.fee > payment.funds / 10 {
+        "warning: the fee is more than a tenth of what the coins hold\n"
+    } else {
+        ""
+    }
+}
+
+/// A fraction with two decimal places, rounded down.
+fn hundredths(part: u64, whole: u64) -> String {
+    let value = u128::from(part) * 100 / u128::from(whole.max(1));
+    format!("{}.{:02}", value / 100, value % 100)
+}
+
 fn duration(secs: u64) -> String {
     let (days, hours, minutes) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
     format!("{secs} s ({days} d {hours} h {minutes} min)")
 }
 
 /// The lines of the report for a payment.
-fn payment(tx: &policy_btc::tx::BitcoinTx, fee: u64, cold: &Cold) -> String {
-    let output = &tx.outputs[0];
+fn describe(tx: &BitcoinTx, payment: &Payment, cold: &Cold) -> String {
+    let Payment {
+        output,
+        funds,
+        fee,
+        size,
+    } = payment;
     let to = address_of(&output.script_pubkey, &cold.network)
         .unwrap_or_else(|| format!("script {}", hex::encode(&output.script_pubkey)));
     format!(
-        "recovery {}: {} input(s), version {}, sequence {}\n  pays {} sat to {to}\n  fee {fee} sat\n",
+        "recovery {}: {} input(s), version {}, sequence {}\n  pays {} sat to {to}\n  \
+         fee {fee} sat: {} sat/vB for at most {size} vB, {} % of the {funds} sat that the coins hold\n",
         tx.txid_display_hex(),
         tx.inputs.len(),
         tx.version,
         cold.vault.recovery_lock,
         output.amount,
+        hundredths(*fee, *size),
+        hundredths(fee.saturating_mul(100), *funds),
     )
 }
 
@@ -548,6 +641,7 @@ impl Shared {
         &self,
         to: &str,
         chosen: &BTreeSet<String>,
+        fee: Option<u64>,
         out: &mut dyn Write,
         err: &mut dyn Write,
         at: &dyn Fn(At),
@@ -555,10 +649,10 @@ impl Shared {
         let cold = self.source.read()?;
         let script = script_of(to, &cold.network)?;
         self.refuse_used_path()?;
-        let (chain, rate) = read_chain(&self.client(), &cold, err, at, |reader| {
+        let (chain, fees) = read_chain(&self.client(), &cold, err, at, |reader| {
             let keep = |point: &str| chosen.is_empty() || chosen.contains(point);
             let found = reader.prove(&keep)?;
-            Ok((found, reader.fee_rate()))
+            Ok((found, reader.fees()))
         })?;
         let spent: BTreeSet<String> = if chosen.is_empty() {
             chain.inventory.coins.keys().cloned().collect()
@@ -566,8 +660,20 @@ impl Shared {
             chosen.clone()
         };
         // The report comes before anything that can refuse the composition.
-        say(out, &chain.report(&spent))?;
-        let rate = rate.map_err(|error| error.to_string())?;
+        let fees = match fees {
+            Ok(fees) => fees,
+            Err(error) => {
+                say(out, &chain.report(&spent, None))?;
+                return Err(Stop::Refused(format!("the fee quotes: {error}")));
+            }
+        };
+        let terms = Terms {
+            vault: &cold.vault,
+            to: &script,
+            price: fee.map_or(Price::Rate(fees.rate()), Price::Whole),
+            fees,
+        };
+        say(out, &chain.report(&spent, Some(terms.cost(spent.len()))))?;
         if spent.is_empty() {
             return Err("the vault holds no confirmed coin".into());
         }
@@ -580,9 +686,9 @@ impl Shared {
             )));
         }
         let whole = chosen.is_empty();
-        if let Some(reason) = chain.obstacle(&spent, whole, &cold.vault, &script, rate) {
+        if let Some(reason) = chain.obstacle(&spent, whole, &terms) {
             let next = if whole {
-                chain.way_out(&cold.vault, &script, rate)
+                chain.way_out(&terms)
             } else {
                 "Name other coins of the report above with --coin".into()
             };
@@ -601,19 +707,19 @@ impl Shared {
             .collect();
         // Canonical order: by transaction, then by the number of the output.
         coins.sort_by(|a, b| split_outpoint(&a.point).cmp(&split_outpoint(&b.point)));
-        let (psbt, tx, fee) = cold
-            .vault
-            .compose_recovery(&coins, &script, rate)?;
+        let (psbt, tx, payment) = cold.vault.compose_recovery(&coins, &script, terms.price)?;
         at(At::Writing);
         self.write(&(psbt.to_base64() + "\n"))?;
         say(
             out,
             &format!(
-                "{}wrote the unsigned PSBT. Two recovery-key holders sign it, then run recover finalize.\n\
+                "{}{}wrote the unsigned PSBT. Two recovery-key holders sign it, then run recover finalize.\n\
                  Tell each holder the address by another way than this file.\n",
-                payment(&tx, fee, &cold)
+                describe(&tx, &payment, &cold),
+                terms.origin()
             ),
-        )
+        )?;
+        say(err, &terms.warnings(&payment))
     }
 
     fn finalize(
@@ -648,7 +754,7 @@ impl Shared {
             }
         }
         let spent = coins.into_keys().collect();
-        say(out, &chain.report(&spent))?;
+        say(out, &chain.report(&spent, None))?;
         if let Some(reason) = chain.immature(&spent) {
             return Err(Stop::Refused(format!("{reason}. Nothing was written")));
         }
@@ -657,8 +763,9 @@ impl Shared {
         // On disk first, so that the exact bytes outlive a broadcast whose answer is lost.
         self.write(&format!("{raw}\n"))?;
         let txid = signed.tx.txid_display_hex();
-        let report = payment(&signed.tx, signed.fee, &cold);
+        let report = describe(&signed.tx, &signed.payment, &cold);
         say(out, &format!("{report}wrote the final transaction.\n"))?;
+        say(err, large_fee(&signed.payment))?;
         let sender = Sender(self.client());
         sender.test(&txid, &raw)?;
         if !send {

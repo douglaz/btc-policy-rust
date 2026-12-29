@@ -344,19 +344,34 @@ fn live_bitcoind_a_vault_that_a_stranger_filled_with_dust_is_recovered() {
     let paste = pasted(&output);
     assert_eq!(paste, ["--coin", &old]);
     let paste: Vec<_> = paste.iter().map(String::as_str).collect();
-    passes(&desk.rust("--backup", "plan", &[&own[..], &paste].concat()), "1 input(s)");
+    let output = desk.rust("--backup", "plan", &[&own[..], &paste].concat());
+    passes(&output, "1 sat/vB, its mempool's floor only, because it has no estimate");
     desk.sign("dust", "dust-signed", &[0, 1]);
     let own = ["--psbt", &signed, "--out", &sent, "--broadcast", "yes"];
     passes(&desk.rust("--backup", "finalize", &own), "sent:");
     desk.confirm(1);
 
-    // Mature dust passes the limits of one Recovery. What the refusal names is within them.
+    // Mature dust passes the limits of one Recovery. A whole fee is not thinned out by dust, and
+    // dust that is not worth its input is named.
+    let next = desk.deposit();
     desk.pass(4 * 512, 11);
     let many = desk.path("many");
     let own = ["--to", &to, "--out", &many];
+    for (fee, reason) in [
+        ("2000", "a Recovery of 1251 coins can take"),
+        ("1000000", "1250 of the 1251 coins are not worth the"),
+    ] {
+        let output = desk.rust("--backup", "plan", &[&own[..], &["--fee", fee]].concat());
+        refuses(&output, reason);
+        assert_eq!(pasted(&output), ["--coin", &next]);
+        let losses = String::from_utf8_lossy(&output.stdout).matches(": mature, not worth the").count();
+        assert_eq!(losses, if fee == "2000" { 0 } else { 1_250 });
+    }
+    // What the refusal names at one sat/vB is much dust, and within the limits.
     let output = desk.rust("--backup", "plan", &own);
-    refuses(&output, "a Recovery of 1250 coins can take");
+    refuses(&output, "a Recovery of 1251 coins can take");
     let paste = pasted(&output);
+    assert_eq!(paste[1], next);
     let paste: Vec<_> = paste.iter().map(String::as_str).collect();
     let says = format!("{} input(s)", paste.len() / 2);
     assert!(paste.len() > 1_000);

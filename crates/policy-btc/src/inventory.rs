@@ -53,6 +53,27 @@ pub struct Evidence {
     pub parents: BTreeMap<String, Rc<Vec<u8>>>,
 }
 
+/// The fee signals of `OPR-36`, in satoshis for 1,000 vB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fees {
+    /// The conservative six-block estimate, if the backend has one.
+    pub estimate: Option<u64>,
+    /// The higher of the two floors of the backend's mempool.
+    pub floor: u64,
+}
+
+impl Fees {
+    /// The highest of them in sat/vB, rounded up.
+    pub fn rate(&self) -> u64 {
+        self.estimate.unwrap_or(0).max(self.floor).div_ceil(1_000)
+    }
+
+    /// Whether a transaction of this size and fee is below what the backend's mempool takes.
+    pub fn refuse(&self, size: u64, fee: u64) -> bool {
+        u128::from(fee) * 1_000 < u128::from(self.floor) * u128::from(size)
+    }
+}
+
 /// Whether an interrupted command leaves a scan of its own running in the backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -211,17 +232,18 @@ impl<B: Backend> Reader<'_, B> {
         Ok(header)
     }
 
-    /// The rate of `OPR-36` in sat/vB: the conservative six-block estimate, if there is one, and
-    /// the two floors of the backend's mempool, each rounded up. Read after the inventory.
-    pub fn fee_rate(&mut self) -> Result<u64> {
-        let estimate = self.ask("estimatesmartfee", json!([6, "CONSERVATIVE"]))?;
-        let pool = self.ask("getmempoolinfo", json!([]))?;
+    /// The backend's fee quotes. Read after the inventory.
+    pub fn fees(&mut self) -> Result<Fees> {
         let quote = |value: &Value| sats(value).ok_or_else(|| bad("a fee quote is malformed"));
-        let mut rate = quote(&pool["incrementalrelayfee"])?.max(quote(&pool["mempoolminfee"])?);
-        if !estimate["feerate"].is_null() {
-            rate = rate.max(quote(&estimate["feerate"])?);
-        }
-        Ok(rate.div_ceil(1_000))
+        let estimate = match self.ask("estimatesmartfee", json!([6, "CONSERVATIVE"])) {
+            // A backend that estimates no fees refuses the call, such as one with -blocksonly.
+            Err(BtcError::Rpc { .. }) => Value::Null,
+            reply => reply?["feerate"].take(),
+        };
+        let estimate = (!estimate.is_null()).then(|| quote(&estimate)).transpose()?;
+        let pool = self.ask("getmempoolinfo", json!([]))?;
+        let floor = quote(&pool["incrementalrelayfee"])?.max(quote(&pool["mempoolminfee"])?);
+        Ok(Fees { estimate, floor })
     }
 
     /// Check the chain and return its tip.
