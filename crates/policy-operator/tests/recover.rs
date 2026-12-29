@@ -468,8 +468,7 @@ fn altered_artifacts_are_refused(desk: &mut Desk) {
     refused("1 valid recovery signatures of 1 present");
 }
 
-/// One Recovery of each program goes through the other. The reference plans without the previous
-/// transactions that `OPR-73` asks for, so its artifact is refused until they are there.
+/// One Recovery of each program goes through the other, and neither file is changed on the way.
 #[test]
 fn live_bitcoind_the_reference_operator_and_this_one_finish_each_others_recovery() {
     let Some(mut desk) = Desk::new("BTC_POLICY_LEAN_OPERATOR") else {
@@ -503,21 +502,18 @@ fn live_bitcoind_the_reference_operator_and_this_one_finish_each_others_recovery
     passes(&desk.recover(&lean, "--sealed", "finalize", &own), "broadcast");
     desk.confirm(2);
 
-    let coin = desk.deposit();
+    desk.deposit();
+    desk.deposit();
     desk.pass(4 * 512, 11);
     let [theirs, sent] = ["theirs", "theirs-sent"].map(|name| desk.path(name));
     let own = ["--to", &to, "--fee", "2000", "--out", &theirs];
-    passes(&desk.recover(&lean, "--sealed", "plan", &own), "1 input(s)");
+    passes(&desk.recover(&lean, "--sealed", "plan", &own), "2 input(s)");
+    let psbt = desk.psbt("theirs");
+    assert_eq!(psbt.inputs[0].sighash_type, Some(SIGHASH_ALL));
+    assert!(psbt.inputs.iter().all(|input| input.non_witness_utxo.is_some()));
     sign(&desk, &theirs, [1, 2]);
     let own = ["--psbt", &theirs, "--out", &sent, "--broadcast", "yes"];
-    refuses(&desk.rust("--sealed", "finalize", &own), "the previous transaction is missing");
-    let mut psbt = desk.psbt("theirs");
-    assert_eq!(psbt.inputs[0].sighash_type, Some(SIGHASH_ALL));
-    let (txid, _) = coin.split_once(':').unwrap();
-    let parent = text(&desk.call("gettransaction", json!([txid]))["hex"]);
-    psbt.inputs[0].non_witness_utxo = Some(hex::decode(parent).unwrap());
-    fs::write(&theirs, psbt.to_base64()).unwrap();
     passes(&desk.rust("--sealed", "finalize", &own), "sent:");
-    desk.confirm(1);
+    desk.confirm(2);
     desk.nobody_asked_a_guardian();
 }

@@ -185,6 +185,7 @@ With `--sealed`, a damaged `descriptor-backup.json` is only a warning if the man
 The exit status is 0 for success, 1 for a refusal and 2 for a wrong command line. `recover --help`
 repeats the short version of this section.
 
-A PSBT that the reference Operator plans can lack the previous transactions of its inputs.
-`finalize` refuses it and says so. Plan with this program instead: the reference Operator can
-finalize that file.
+The reference Operator can finalize a Recovery that this program plans, and this program can
+finalize one that the reference plans. An old build of the reference leaves out the previous
+transactions of the inputs. `finalize` refuses such a file and says so. Then plan again with this
+program or with a newer build of the reference, and have two holders sign the new file.

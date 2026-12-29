@@ -27,7 +27,7 @@ requirements:
       - recovery-lock-counted-from-the-coins-own-block
   - id: OPR-72
     status: verified
-    limits: the specification names no fee for a Recovery; the rate of OPR-36 is used, or the argument --fee
+    limits: without --fee the rate is that of OPR-36; --fee sets the whole fee
     implementation: crates/policy-operator/src/recover.rs
     tests:
       - crates/policy-operator/src/recover/tests.rs
