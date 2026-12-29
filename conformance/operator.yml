@@ -26,7 +26,7 @@ requirements:
       - recovery-lock-counted-from-the-coins-own-block
   - id: OPR-72
     status: verified
-    limits: the specification names no fee for a Recovery; the rate of OPR-36 is used
+    limits: the specification names no fee for a Recovery; the rate of OPR-36 is used, or the argument --fee
     implementation: crates/policy-operator/src/recover.rs
     tests:
       - crates/policy-operator/src/recover/tests.rs
@@ -40,6 +40,8 @@ requirements:
       - recovery-trusts-the-stated-amount
       - recovery-with-one-signature
       - recovery-counts-an-invalid-signature
+      - recovery-signatures-in-another-order
+      - recovery-fee-is-not-the-rate-times-the-size
       - recovery-pays-an-address-of-another-network
   - id: OPR-73
     status: verified

@@ -87,7 +87,8 @@ You need:
 - `descriptor-backup.json`. Give it with `--backup`. If you have the whole sealed folder, give
   that with `--sealed` instead.
 - Your own synchronized Bitcoin Core on the vault's network. It needs no wallet and no transaction
-  index, but it must hold the blocks of the vault's coins, so it cannot be pruned past them.
+  index, but it must hold the blocks of the vault's coins, so it cannot be pruned past them. The
+  program warns about a pruned one before the scan, and refuses if the block of a coin is missing.
 - A file with one `user:password` line that only you can read, such as Bitcoin Core's `.cookie`.
 - Two of the three recovery keys, each with its holder. **No key ever enters this program.**
 - An address that you control, for the coins.
@@ -109,11 +110,20 @@ The report has one line for each coin. The lock of each coin runs by itself, fro
 past of the block before the coin's own. "Median time past" is the clock of the chain, which is
 about an hour behind yours. A coin line says `mature`, or how much chain time is left.
 
-- If a coin that would be spent is immature, the program refuses and writes nothing. Wait, or
-  spend only the mature ones: name each with `--coin <TXID:VOUT>`, as the report writes it.
+- Without `--coin`, the plan is for every coin of the vault. The program refuses and writes nothing
+  if one of them is immature or not worth what spending it costs, or if they are too many for one
+  transaction: 100,000 vB, and 64 MiB of previous transactions in the file.
+- Such a refusal ends with the `--coin` arguments of the coins that can move now, the largest first.
+  Paste them behind the same command to spend only those. Nothing is chosen for you. Anybody can
+  send tiny coins to the vault's address, so expect this, and leave coins that are not worth it.
 - The payment takes everything that the spent coins hold, less the fee. The fee rate comes from
-  your Bitcoin Core: its six-block estimate or its mempool's floor, whichever is higher. The
-  report prints the fee in satoshis. Check it. No option changes it.
+  your Bitcoin Core: its six-block estimate or its mempool's floor, whichever is higher.
+  `--fee <SATOSHIS>` sets the whole fee instead.
+- The report shows the fee, its rate in sat/vB, its share of the coins, and whether Bitcoin Core had
+  an estimate. **Check it before anybody signs.** You get a warning, and no refusal, for a fee above a
+  tenth of the coins or a rate below what your Bitcoin Core relays now.
+- Bitcoin Core takes no request over 32 MiB. If a holder signs with it and the file is larger, name
+  fewer coins.
 - `--out` is always a new file. No file is replaced, so give a new name for each run.
 
 ### Step 2: two holders sign
@@ -132,7 +142,8 @@ A holder who sees anything else does not sign.
 The holder signs with a tool that knows the vault's script and signs `SIGHASH_ALL`. The tests of
 this repository use Bitcoin Core's `descriptorprocesspsbt`, which needs no wallet: its descriptor
 is that of the backup without the `#` and what follows, with the holder's own public key replaced
-by their private key in WIF, its signature type is `ALL`, and `finalize` is `false`. Whoever sees
+by their private key in WIF, its signature type is `ALL`, and `finalize` is `false`. A file that a
+signer finalized is refused in step 3. Whoever sees
 that descriptor holds the key, so use an offline machine and keep it out of the shell history.
 
 ### Step 3: finalize
@@ -149,19 +160,24 @@ the vault, an amount that is not the coin's, a missing previous transaction, or 
 valid recovery signatures on an input. Then it writes the final transaction and asks Bitcoin Core
 whether its mempool would take it.
 
-**Nothing is sent yet.** Compare the address, the amount and the fee in the report with what you
-planned. Then run the same command with a new `--out` and `--broadcast yes`. It sends the
+**Nothing is sent yet.** Compare the address, the amount, the fee, its rate and its share in the
+report with what you planned. Then run the same command with a new `--out` and `--broadcast yes`. It sends the
 transaction through your own Bitcoin Core, and no guardian is asked. You can also send the file
 `recovery.hex` from any other node with `sendrawtransaction`.
 
 If the program is interrupted or loses its connection while it sends, the transaction may be out.
-The file holds its exact bytes, and sending the same bytes again is safe. Look for its id first.
+The file holds its exact bytes, and sending the same bytes again is safe. Run the same command again
+with a new `--out`: it says so if the transaction is in the mempool or confirmed already, and exits
+with 0. If its payment was spent since, look for its id instead.
 
 ### Practise it
 
 Do this once with a small vault that has a short lock and on the machines that you would really
 use. The `nSequence` and the lock come from the descriptor, in units of 512 seconds, and you never
 type them.
+
+With `--sealed`, a damaged `descriptor-backup.json` is only a warning if the manifest and
+`descriptor.txt` agree. Replace that file from another copy.
 
 The exit status is 0 for success, 1 for a refusal and 2 for a wrong command line. `recover --help`
 repeats the short version of this section.
