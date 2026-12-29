@@ -118,7 +118,8 @@ about an hour behind yours. A coin line says `mature`, or how much chain time is
   send tiny coins to the vault's address, so expect this, and leave coins that are not worth it.
 - The payment takes everything that the spent coins hold, less the fee. The fee rate comes from
   your Bitcoin Core: its six-block estimate or its mempool's floor, whichever is higher.
-  `--fee <SATOSHIS>` sets the whole fee instead.
+  `--fee <SATOSHIS>` sets the whole fee instead. It also works when your Bitcoin Core gives no usable
+  quote. A warning then says that the floors of its mempool are unknown.
 - The report shows the fee, its rate in sat/vB, its share of the coins, and whether Bitcoin Core had
   an estimate. **Check it before anybody signs.** You get a warning, and no refusal, for a fee above a
   tenth of the coins or a rate below what your Bitcoin Core relays now.

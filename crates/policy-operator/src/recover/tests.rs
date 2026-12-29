@@ -597,6 +597,26 @@ fn the_earliest_maturity_is_by_time_and_shows_the_blocks_of_a_coinbase_output() 
 }
 
 #[test]
+fn a_strange_or_missing_fee_quote_stops_only_a_plan_that_needs_it() {
+    let desk = Desk::new(&[200]);
+    let refusal = json!({"error": {"code": -1, "message": "CHOSEN"}});
+    let quotes = [json!("CHOSEN"), json!(7), json!(true), json!(["CHOSEN"]), json!({"feerate": "CHOSEN"})];
+    let quotes = quotes.map(|quote| ("estimatesmartfee", json!({"result": quote})));
+    for (index, (method, reply)) in [("getmempoolinfo", refusal)].into_iter().chain(quotes).enumerate() {
+        for fee in [&[][..], &["--fee", "2000"]] {
+            desk.answers(method, vec![reply.clone()]);
+            let out = desk.path(&format!("plan-{index}"));
+            let (status, report, errors) = desk.run("plan", &[&["--to", TO, "--out", &out], fee].concat());
+            assert_eq!(status, u8::from(fee.is_empty()), "{errors}");
+            assert_eq!(report.matches("\ncoin ").count(), 2, "{report}");
+            assert_eq!(errors.contains("mempool are unknown"), !fee.is_empty(), "{errors}");
+            assert_eq!(report.contains("  fee from --fee\n"), !fee.is_empty(), "{report}");
+            assert!(!errors.contains("CHOSEN"), "{errors}");
+        }
+    }
+}
+
+#[test]
 fn the_search_for_a_sent_recovery_costs_no_scan_and_takes_only_its_own_payment() {
     let desk = Desk::new(&[200]);
     let mut psbt = desk.planned();

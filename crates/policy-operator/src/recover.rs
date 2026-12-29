@@ -542,7 +542,8 @@ struct Terms<'a> {
     vault: &'a Vault,
     to: &'a [u8],
     price: Price,
-    fees: Fees,
+    /// The backend's quotes. Only a whole fee can do without them.
+    fees: Option<Fees>,
 }
 
 impl Terms<'_> {
@@ -554,18 +555,26 @@ impl Terms<'_> {
     /// Whether so many coins that hold these funds make a payment that the backend relays now.
     fn carries(&self, coins: usize, funds: u64) -> bool {
         let payment = self.vault.recovery_payment(coins, funds, self.to, self.price);
-        payment.is_ok_and(|payment| !self.fees.refuse(payment.size, payment.fee))
+        payment.is_ok_and(|payment| self.relays(&payment) == Some(true))
+    }
+
+    /// Whether the backend's mempool takes this payment now, if its floors are known.
+    fn relays(&self, payment: &Payment) -> Option<bool> {
+        self.fees.map(|fees| !fees.refuse(payment.size, payment.fee))
     }
 
     /// Where the rate comes from.
     fn origin(&self) -> String {
-        let Fees { estimate, floor } = self.fees;
+        let Some(fees) = self.fees else {
+            return "  fee from --fee\n".into();
+        };
+        let Fees { estimate, floor } = fees;
         let source = match estimate {
             Some(estimate) if estimate >= floor => "its six-block estimate",
             Some(_) => "its mempool's floor, which is above its six-block estimate",
             None => "its mempool's floor only, because it has no estimate",
         };
-        let now = self.fees.rate();
+        let now = fees.rate();
         match self.price {
             Price::Rate(_) => format!("  rate from Bitcoin Core: {now} sat/vB, {source}\n"),
             Price::Whole(_) => {
@@ -576,7 +585,7 @@ impl Terms<'_> {
 
     fn warnings(&self, payment: &Payment) -> String {
         let mut text = large_fee(payment).to_owned();
-        if self.fees.refuse(payment.size, payment.fee) {
+        if self.relays(payment) == Some(false) {
             text += "warning: the rate is below the floor of Bitcoin Core's mempool. It would not relay \
                      this transaction now. --fee takes a higher whole fee\n";
         }
@@ -679,20 +688,30 @@ impl Shared {
             chosen.clone()
         };
         // The report comes before anything that can refuse the composition.
-        let fees = match fees {
-            Ok(fees) => fees,
-            Err(error) => {
+        let price = match (fee, &fees) {
+            (Some(fee), _) => Price::Whole(fee),
+            (None, Ok(fees)) => Price::Rate(fees.rate()),
+            (None, Err(error)) => {
                 say(out, &chain.report(&spent, None))?;
-                return Err(Stop::Refused(format!("the fee quotes: {error}")));
+                return Err(Stop::Refused(format!(
+                    "the fee quotes: {error}. --fee takes a whole fee and needs none"
+                )));
             }
         };
+        let unknown = fees.as_ref().err().map(|error| {
+            format!(
+                "warning: the fee quotes: {error}. The floors of Bitcoin Core's mempool are unknown, so it \
+                 may not relay this transaction\n"
+            )
+        });
         let terms = Terms {
             vault: &cold.vault,
             to: &script,
-            price: fee.map_or(Price::Rate(fees.rate()), Price::Whole),
-            fees,
+            price,
+            fees: fees.ok(),
         };
         say(out, &chain.report(&spent, Some(terms.cost(spent.len()))))?;
+        say(err, &unknown.unwrap_or_default())?;
         if spent.is_empty() {
             return Err("the vault holds no confirmed coin".into());
         }
