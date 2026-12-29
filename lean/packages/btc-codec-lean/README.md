@@ -1,6 +1,6 @@
 # btc-codec-lean
 
-A shared Bitcoin wire codec for Lean 4.30.0. The library uses only the Lean
+A shared Bitcoin wire codec for Lean 4.37.1. The library uses only the Lean
 distribution, with no Mathlib, external Lake packages or foreign code. It
 provides canonical framing, transaction parsing, BIP-143 signing bytes,
 pure Lean SHA-256 and script-specific dust policy.

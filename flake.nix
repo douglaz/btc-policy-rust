@@ -1,19 +1,25 @@
 {
   description = "Greenfield Rust + Lean 4 verified Bitcoin policy soft vault proof of concept";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/aff8a0b28396750446e5537a96461bc4facdb287";
+  inputs.nixpkgs-lean.url = "github:NixOS/nixpkgs/08188e72276848880a783b2a36619fe3766f3173";
 
-  outputs = { nixpkgs, ... }:
-    let pkgs = nixpkgs.legacyPackages.x86_64-linux;
+  outputs = { nixpkgs, nixpkgs-lean, ... }:
+    let
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      # The programs link libleanshared, which needs the C and C++ libraries that Lean was built
+      # with (glibc 2.44, GLIBCXX_3.4.35). So the C compiler comes from the same revision as Lean.
+      inherit (nixpkgs-lean.legacyPackages.x86_64-linux) lean4 gcc;
+      mkShell = pkgs.mkShell.override { stdenv = pkgs.overrideCC pkgs.stdenv gcc; };
     in {
-      devShells.x86_64-linux.default = pkgs.mkShell {
-        LEAN_TOOLCHAIN_STORE = "${pkgs.lean4}";
-        LEAN_PINNED_TOOLCHAIN = "leanprover/lean4:v4.30.0";
+      devShells.x86_64-linux.default = mkShell {
+        LEAN_TOOLCHAIN_STORE = "${lean4}";
+        LEAN_PINNED_TOOLCHAIN = "leanprover/lean4:v4.37.1";
         LEAN_ABORT_ON_PANIC = "1";
         packages = [
-          pkgs.lean4
+          lean4
+          gcc
           pkgs.rustc
           pkgs.cargo
-          pkgs.gcc
           pkgs.git
           pkgs.python3
         ];
