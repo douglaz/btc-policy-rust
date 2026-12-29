@@ -7,7 +7,11 @@ The verified policy kernel lives under `lean/` with zero Mathlib dependencies:
 
 ## Audited Theorem Inventory (46 Required Theorems)
 
-`lake exe policy-audit` enforces that all 46 required theorems are present and depend strictly on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound` — zero `sorryAx`, zero `Lean.ofReduceBool`), and `lake env leanchecker --fresh` independently replays `PolicyProofs` and `PolicyFfi`:
+`lake exe policy-audit` enforces that all 46 required theorems are present and depend strictly on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound` — zero `sorryAx`, zero `Lean.ofReduceBool`), and `lake env leanchecker --fresh` independently replays `PolicyProofs` and `PolicyFfi`.
+
+The audit also refuses what would let the programs run something else than the term that the kernel checked, in every module of the core, the codec, the proofs and the bridge: an `implemented_by`, `extern`, `init` or `csimp` attribute, an `unsafe`, `partial` or `opaque` declaration, and a definition with the name of another function's compiled body. It accepts two forms that Lean writes itself, a type's constructor number and the body of a structural recursion, after comparing them with the checked definition. A local `csimp` attribute leaves no trace in the compiled file, so no Lean source except the audit may contain that word. The audit does not see a program that runs while a module is compiled and puts the word together.
+
+The required theorems are:
 
 - **Codec:** `dust_*_exact` (5 script types), `dust_op_return_zero`, `bip143_all_signed_fields`, `parseTx_serializeSegwit` and `parseCompactSize_encodeCompactSize`.
 - **Guardian:** 36 theorems named `revision5_*`, described below, and `exhibit_repeated_decisions_keep_no_old_row`.

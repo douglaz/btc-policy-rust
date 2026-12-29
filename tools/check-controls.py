@@ -23,8 +23,9 @@ def run_control(
     old: str,
     new: str,
     cmd: list[str],
-    expected_substr: str,
+    expected: str,
 ) -> None:
+    """Plant one fault and run a command that must fail and print every expected line."""
     with tempfile.TemporaryDirectory(prefix=f"ctrl-{name}-") as td:
         work = Path(td) / "lean"
         shutil.copytree(LEAN_DIR, work, symlinks=True)
@@ -44,10 +45,11 @@ def run_control(
             raise RuntimeError(
                 f"[{name}] NEGATIVE CONTROL FAILED: mutated code passed!\n{res.stdout}"
             )
-        if expected_substr not in res.stdout:
-            raise RuntimeError(
-                f"[{name}] failed with unexpected error (expected {expected_substr!r}):\n{res.stdout}"
-            )
+        for line in expected.splitlines():
+            if line not in res.stdout:
+                raise RuntimeError(
+                    f"[{name}] failed with unexpected error (expected {line!r}):\n{res.stdout}"
+                )
         print(f"CONTROL PASS (rejected as expected): {name}")
 
 
@@ -917,6 +919,38 @@ def plant_faults(crate: str, build: Path) -> list[str]:
     return passed
 
 
+# One declaration of each kind that makes a program run something else than what the kernel checked.
+COMPILED_OVERRIDES = """
+def Planted.other (n : Nat) : Nat := n + 1
+@[implemented_by Planted.other] def Planted.replaced (n : Nat) : Nat := n
+@[extern c inline "#1"] def Planted.foreign (n : Nat) : Nat := n
+def Planted.start : IO Nat := pure 1
+@[init Planted.start] def Planted.begun : Nat := 0
+unsafe def Planted.loose : Nat := 0
+partial def Planted.endless (n : Nat) : Nat := Planted.endless (n + 1)
+opaque Planted.hidden : Nat
+noncomputable def Planted.named._unsafe_rec (n : Nat) : Nat := n + 1
+def Planted.named (n : Nat) : Nat := n
+def Planted.twin (n : Nat) : Nat := n
+@[csimp] theorem Planted.same : @Planted.named = @Planted.twin := rfl
+set_option genCtorIdx false in
+inductive Planted.Two | first | second
+unsafe def Planted.Two.ctorIdx._impl (_ : Planted.Two) : Nat := 1
+@[implemented_by Planted.Two.ctorIdx._impl] def Planted.Two.ctorIdx (two : Planted.Two) : Nat :=
+  Planted.Two.casesOn two 0 1
+"""
+COMPILED_OVERRIDE_REFUSALS = """FAIL: Planted.replaced has an implemented_by attribute
+FAIL: Planted.foreign has an extern attribute
+FAIL: Planted.begun has an init attribute
+FAIL: Planted.loose is unsafe
+FAIL: Planted.endless is opaque
+FAIL: Planted.hidden is opaque
+FAIL: Planted.named._unsafe_rec has the name of another function's compiled body
+FAIL: Planted.same has a csimp attribute
+FAIL: Planted.Two.ctorIdx has an implemented_by attribute
+FAIL: ./PolicyFfi.lean names csimp"""
+
+
 def main() -> int:
     controls = [
         (
@@ -1041,6 +1075,14 @@ def main() -> int:
             "    (s.advance now).locked = true := by\n  sorry\n",
             ["bash", "-c", "lake build PolicyProofs PolicyAudit && lake exe policy-audit"],
             "forbidden axiom",
+        ),
+        (
+            "compiled-code-replaced",
+            "PolicyFfi.lean",
+            "namespace PolicyFfi\n",
+            COMPILED_OVERRIDES + "\nnamespace PolicyFfi\n",
+            ["bash", "-c", "lake build PolicyFfi policy-audit && lake exe policy-audit"],
+            COMPILED_OVERRIDE_REFUSALS,
         ),
     ]
     for name, rel_file, old, new, cmd, expected in controls:

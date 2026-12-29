@@ -57,7 +57,80 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.exhibit_repeated_decisions_keep_no_old_row
   ]
 
+private def underLambdas : Expr → Expr
+  | .lam _ _ body _ => underLambdas body
+  | e => e
+
+/-- Whether `impl` is the override that Lean itself writes for `T.ctorIdx`, the constructor number of
+an inductive type `T`. A source can declare the pair under the same names, so the bodies are read:
+the kernel's must be `T.casesOn` of the last argument, giving each constructor its own number, and
+the compiled one `getObjTagNat` of the last argument. Lean writes none for a single constructor. -/
+private def isGeneratedCtorIdx (env : Environment) (n impl : Name) : Bool := Id.run do
+  let .str t "ctorIdx" := n | return false
+  let some (.inductInfo type) := env.find? t | return false
+  let some (.defnInfo proved) := env.find? n | return false
+  let some (.defnInfo compiled) := env.find? impl | return false
+  let cases := underLambdas proved.value
+  let args := cases.getAppArgs
+  let major := type.numParams + 1 + type.numIndices
+  let numbers := args.extract (major + 1) args.size |>.map underLambdas
+  let tag := underLambdas compiled.value
+  return impl == .str n "_impl" && env.getModuleIdxFor? t == env.getModuleIdxFor? n
+    && type.numCtors != 1
+    && cases.getAppFn.isConstOf (.str t "casesOn") && isCasesOnRecursor env (.str t "casesOn")
+    && args[major]? == some (.bvar 0)
+    && numbers == (Array.range type.numCtors).map mkRawNatLit
+    && compiled.type == proved.type
+    && proved.value.getNumHeadLambdas == major && compiled.value.getNumHeadLambdas == major
+    && tag.isAppOfArity ``getObjTagNat 2 && tag.appArg! == .bvar 0
+
+/-- Whether `n` is the body that Lean compiles for a structurally recursive function `f`: its equation
+as written, with each recursive call renamed. The compiler takes `f._unsafe_rec` for any `f` that has
+one, so the name alone proves nothing. -/
+private def isGeneratedRec (env : Environment) (n : Name) : Bool := Id.run do
+  let some f := Compiler.isUnsafeRecName? n | return false
+  let some (.defnInfo proved) := env.find? f | return false
+  let some (.defnInfo compiled) := env.find? n | return false
+  let some written := Elab.Structural.eqnInfoExt.find? env f | return false
+  return proved.safety == DefinitionSafety.safe && compiled.type == proved.type
+    && compiled.value == written.value.replace fun
+      | .const g us =>
+        if written.declNames.contains g then some (.const (Compiler.mkUnsafeRecName g) us) else none
+      | _ => none
+
+/-- What makes the compiler run something else for `n` than the term that the kernel checked. -/
+private def override? (env : Environment) (generated : NameSet) (n : Name) (info : ConstantInfo) :
+    Option String := do
+  if let some impl := Compiler.implementedByAttr.getParam? env n then
+    if !isGeneratedCtorIdx env n impl then return "has an implemented_by attribute"
+  if (getExternAttrData? env n).isSome then return "has an extern attribute"
+  if (regularInitAttr.getParam? env n).isSome || (builtinInitAttr.getParam? env n).isSome then
+    return "has an init attribute"
+  if (Compiler.isUnsafeRecName? n).isSome then
+    if isGeneratedRec env n then none else return "has the name of another function's compiled body"
+  if generated.contains n then none
+  match info with
+  | .opaqueInfo _ => return "is opaque"
+  | .defnInfo d => match d.safety with
+    | .safe => none
+    | .unsafe => return "is unsafe"
+    | .partial => return "is partial"
+  | _ => if info.isUnsafe then return "is unsafe" else none
+
+/-- The sources that name `csimp`. A local one replaces what its own module compiles and is gone from
+the compiled file, so the word itself is refused, everywhere but here. -/
+private def sourcesNamingCsimp : IO (Array System.FilePath) := do
+  let files ← System.FilePath.walkDir "." fun path => return path.fileName != some ".lake"
+  if !files.contains ("." / "PolicyCore.lean") then
+    throw <| IO.userError "policy-audit reads the Lean sources from the folder it runs in"
+  files.filterM fun path => do
+    if path.extension != some "lean" || path == "." / "PolicyAudit.lean" then return false
+    return ((← IO.FS.readFile path).toLower.splitOn "csimp").length > 1
+
 def main : IO UInt32 := do
+  let naming ← sourcesNamingCsimp
+  for path in naming do
+    IO.eprintln s!"FAIL: {path} names csimp"
   initSearchPath (← findSysroot)
   let env ← importModules #[{ module := `PolicyProofs }, { module := `PolicyFfi }] {}
   let ctx : Core.Context := { fileName := "<policy-audit>", fileMap := default }
@@ -81,12 +154,21 @@ def main : IO UInt32 := do
           IO.eprintln s!"FAIL: required declaration is not a theorem {nm}"
           failed := true
     let mut checkedDecls : Nat := 0
-    for mod in env.header.modules, data in env.header.moduleData do
+    for mod in env.header.modules, data in env.header.moduleData, idx in [0:env.header.modules.size] do
       let m := mod.module
       let inScope :=
         (`PolicyCore).isPrefixOf m || (`PolicyProofs).isPrefixOf m ||
         (`PolicyFfi).isPrefixOf m || (`BtcCodec).isPrefixOf m
       if !inScope then continue
+      -- A `csimp` lemma is proved, but it replaces a function of any library in what the compiler runs.
+      for entry in Compiler.CSimp.ext.ext.getModuleEntries env idx do
+        let lemma := match entry with | .global e | .scoped _ e => e.thmName
+        IO.eprintln s!"FAIL: {lemma} has a csimp attribute"
+        failed := true
+      let mut generated : NameSet := {}
+      for nm in data.constNames do
+        if let some impl := Compiler.implementedByAttr.getParam? env nm then
+          if isGeneratedCtorIdx env nm impl then generated := generated.insert impl
       for nm in data.constNames do
         checkedDecls := checkedDecls + 1
         let axioms ← collectAxioms nm
@@ -94,9 +176,12 @@ def main : IO UInt32 := do
           if !allowedAxioms.contains ax then
             IO.eprintln s!"FAIL: forbidden axiom {ax} in {nm}"
             failed := true
+        if let some reason := (env.find? nm).bind (override? env generated nm) then
+          IO.eprintln s!"FAIL: {nm} {reason}"
+          failed := true
     return (failed, checkedReq, checkedDecls)
   let ((failed, checkedReq, checkedDecls), _) ← auditAction.toIO ctx st
-  if failed then
+  if failed || !naming.isEmpty then
     return 1
-  IO.println s!"policy-audit: PASS ({checkedReq} required theorems, {checkedDecls} scoped declarations, standard axioms only)"
+  IO.println s!"policy-audit: PASS ({checkedReq} required theorems, {checkedDecls} scoped declarations, standard axioms and no compiled override)"
   return 0
