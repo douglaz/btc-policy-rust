@@ -7,13 +7,14 @@
 use crate::rev5::{create_file, Backup};
 use policy_btc::address::{address_of, script_of};
 use policy_btc::inventory::{split_outpoint, Evidence, Inventory, Reader, Stage, RETAINED};
-use policy_btc::recovery::Funds;
+use policy_btc::recovery::{Funds, LARGEST};
 use policy_btc::rev5::Vault;
 use policy_btc::scan::Limits;
 use policy_btc::{BitcoinRpcClient, BtcError};
 use policy_crypto::sha256;
 use policy_fed::rev5::{artifact_json, read_public_bytes, read_public_file, trimmed, MAX_BODY, REVISION};
 use serde_json::{json, Map, Value};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
@@ -388,27 +389,109 @@ impl Chain {
         text
     }
 
-    /// Refuse an attempt that the network would reject as premature (`OPR-72`).
-    fn refuse_immature(&self, spent: &BTreeSet<String>) -> Result<(), Stop> {
+    /// Why the network would reject the attempt as premature, if it would (`OPR-72`).
+    fn immature(&self, spent: &BTreeSet<String>) -> Option<String> {
         let waiting: Vec<_> = spent
             .iter()
             .map(|point| self.maturity(point))
             .filter(|maturity| !maturity.ready())
             .collect();
-        let Some(last) = waiting.iter().map(|maturity| maturity.wait).max() else {
-            return Ok(());
-        };
+        let last = waiting.iter().map(|maturity| maturity.wait).max()?;
         let when = if last > 0 {
             format!("the last of them matures in {} of chain time", duration(last))
         } else {
             "a coinbase output needs 100 confirmations".into()
         };
-        Err(Stop::Refused(format!(
-            "{} of the {} coins to spend are immature, and {when}. Nothing was written. Wait, or spend \
-             only mature coins of the report above: name each one with --coin",
+        Some(format!(
+            "{} of the {} coins to spend are immature, and {when}",
             waiting.len(),
             spent.len()
-        )))
+        ))
+    }
+
+    /// Why these coins cannot leave in one Recovery, if they cannot. `whole` says that nobody named
+    /// them, and then a coin that is not worth its own input is a reason too.
+    fn obstacle(
+        &self,
+        spent: &BTreeSet<String>,
+        whole: bool,
+        vault: &Vault,
+        to: &[u8],
+        rate: u64,
+    ) -> Option<String> {
+        let cost = vault.recovery_input_cost(rate);
+        let coins = &self.inventory.coins;
+        let losing = spent.iter().filter(|point| coins[*point].amount <= cost).count();
+        let size = vault.recovery_size(spent.len(), to);
+        let bytes: usize = spent.iter().map(|point| self.evidence.proofs[point].size).sum();
+        let count = spent.len();
+        self.immature(spent).or_else(|| {
+            if whole && losing > 0 {
+                Some(format!(
+                    "{losing} of the {count} coins hold no more than the {cost} sat that spending each costs"
+                ))
+            } else if size > LARGEST {
+                Some(format!(
+                    "a Recovery of {count} coins can take {size} vB, and the network relays {LARGEST} at most"
+                ))
+            } else if bytes > RETAINED {
+                Some(format!(
+                    "the creating transactions of the {count} coins take {bytes} bytes in the PSBT, and \
+                     {RETAINED} is the most"
+                ))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The coins that one Recovery can move now, the largest first: mature, worth more than their own
+    /// inputs cost, and within the limits of `obstacle`.
+    fn movable(&self, vault: &Vault, to: &[u8], rate: u64) -> Vec<&str> {
+        let cost = vault.recovery_input_cost(rate);
+        let coins = self.inventory.coins.iter();
+        let mut coins: Vec<_> = coins
+            .filter(|(point, coin)| self.maturity(point).ready() && coin.amount > cost)
+            .collect();
+        coins.sort_by_key(|(_, coin)| Reverse(coin.amount));
+        let (mut chosen, mut funds, mut bytes) = (Vec::new(), 0, 0);
+        for (point, coin) in coins {
+            let size = self.evidence.proofs[point].size;
+            if vault.recovery_size(chosen.len() + 1, to) > LARGEST {
+                break;
+            }
+            if bytes + size <= RETAINED {
+                chosen.push(point.as_str());
+                (funds, bytes) = (funds + coin.amount, bytes + size);
+            }
+        }
+        if vault.recovery_payment(chosen.len(), funds, to, rate).is_err() {
+            chosen.clear();
+        }
+        chosen
+    }
+
+    /// The end of a refusal to spend every coin. It only names what the owner can choose.
+    fn way_out(&self, vault: &Vault, to: &[u8], rate: u64) -> String {
+        let movable = self.movable(vault, to, rate);
+        if movable.is_empty() {
+            let mature = self.inventory.coins.keys().any(|point| self.maturity(point).ready());
+            return if mature {
+                "No mature coin is worth moving at this fee"
+            } else {
+                "No coin can move now. Wait"
+            }
+            .into();
+        }
+        let sum: u64 = movable.iter().map(|point| self.inventory.coins[*point].amount).sum();
+        let mut text = format!(
+            "{} of the {} coins can move now and hold {sum} sat. To spend only them, add these arguments:\n",
+            movable.len(),
+            self.inventory.coins.len()
+        );
+        let arguments: Vec<_> = movable.iter().map(|point| format!("--coin {point}")).collect();
+        text += &arguments.join(" ");
+        text
     }
 }
 
@@ -496,14 +579,14 @@ impl Shared {
                 "--coin {point} is not an unspent confirmed coin of this vault"
             )));
         }
-        chain.refuse_immature(&spent)?;
-        let bytes: usize = spent.iter().map(|point| chain.evidence.proofs[point].size).sum();
-        if bytes > RETAINED {
-            return Err(Stop::Refused(format!(
-                "the creating transactions of {} coins take {bytes} bytes in the PSBT, and \
-                 {RETAINED} is the most. Choose other coins with --coin",
-                spent.len()
-            )));
+        let whole = chosen.is_empty();
+        if let Some(reason) = chain.obstacle(&spent, whole, &cold.vault, &script, rate) {
+            let next = if whole {
+                chain.way_out(&cold.vault, &script, rate)
+            } else {
+                "Name other coins of the report above with --coin".into()
+            };
+            return Err(Stop::Refused(format!("{reason}. Nothing was written. {next}")));
         }
         let mut coins: Vec<_> = spent
             .iter()
@@ -520,8 +603,7 @@ impl Shared {
         coins.sort_by(|a, b| split_outpoint(&a.point).cmp(&split_outpoint(&b.point)));
         let (psbt, tx, fee) = cold
             .vault
-            .compose_recovery(&coins, &script, rate)
-            .map_err(|reason| format!("{reason}. Choose other coins with --coin"))?;
+            .compose_recovery(&coins, &script, rate)?;
         at(At::Writing);
         self.write(&(psbt.to_base64() + "\n"))?;
         say(
@@ -567,7 +649,9 @@ impl Shared {
         }
         let spent = coins.into_keys().collect();
         say(out, &chain.report(&spent))?;
-        chain.refuse_immature(&spent)?;
+        if let Some(reason) = chain.immature(&spent) {
+            return Err(Stop::Refused(format!("{reason}. Nothing was written")));
+        }
         at(At::Writing);
         let raw = hex::encode(signed.tx.serialize_wire());
         // On disk first, so that the exact bytes outlive a broadcast whose answer is lost.

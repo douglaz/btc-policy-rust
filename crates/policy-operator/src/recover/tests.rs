@@ -267,17 +267,17 @@ fn a_plan_spends_only_mature_coins() {
     assert!(errors.contains("512 s"), "{errors}");
     assert!(!Path::new(&out).exists());
     let young = desk.deposits[3].point();
-    assert!(!errors.contains(&young[..64]), "a refusal names no outpoint");
+    assert!(!errors.contains(&young[..64]), "a refusal does not name a coin that cannot move");
     let line = report.lines().find(|line| line.contains(&young)).unwrap();
     assert!(line.contains(&format!("due at median time past {}", 512 * 301)), "{line}");
     let first = format!("earliest maturity: median time past {}, reached", 512 * 203);
     assert!(report.contains(&first), "{report}");
 
     let points: Vec<_> = desk.deposits[..3].iter().map(Deposit::point).collect();
-    let mut own = vec!["--to", TO, "--out", &out];
-    for point in &points {
-        own.extend(["--coin", point]);
-    }
+    // The refusal ends with the coins that can move, the largest first. They are pasted as they are.
+    let last = errors.lines().last().unwrap();
+    assert_eq!(last, format!("--coin {} --coin {} --coin {}", points[1], points[2], points[0]));
+    let own: Vec<_> = ["--to", TO, "--out", &out].into_iter().chain(last.split(' ')).collect();
     let (status, report, errors) = desk.run("plan", &own);
     assert_eq!(status, 0, "{errors}");
     let psbt = decode(&out);

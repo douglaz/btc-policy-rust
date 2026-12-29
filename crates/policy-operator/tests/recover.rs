@@ -4,6 +4,7 @@
 //! Operator of the reference implementation to pass artifacts between the two programs.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use policy_btc::address::script_of;
 use policy_btc::descriptor::base58check_encode;
 use policy_btc::psbt::PsbtV0;
 use policy_btc::tx::{BitcoinTx, TxInput, SIGHASH_ALL};
@@ -303,6 +304,69 @@ fn live_bitcoind_a_vault_is_recovered_with_every_guardian_gone() {
     refuses(&output, "the vault holds no confirmed coin");
     assert!(output.stdout.starts_with(b"tip: height "), "an empty vault still reports the tip");
     desk.nobody_asked_a_guardian();
+}
+
+/// Anybody can pay the vault. The report still comes, and the refusal gives the arguments that move
+/// what can move.
+#[test]
+fn live_bitcoind_a_vault_that_a_stranger_filled_with_dust_is_recovered() {
+    let Some(mut desk) = Desk::new("BTC_POLICY_REGTEST_BITCOIND") else {
+        return;
+    };
+    let old = desk.deposit();
+    desk.pass(4 * 512, 11);
+    // One transaction with 1,250 outputs. Counted once for each coin it passes 64 MiB.
+    let unspent = desk.call("listunspent", json!([1, 9_999_999, [], true, {"minimumAmount": 1}]));
+    let vout = unspent[0]["vout"].as_u64().unwrap() as u32;
+    let input = TxInput::from_display_txid_hex(unspent[0]["txid"].as_str().unwrap(), vout, u32::MAX);
+    let dust = TxOut {
+        amount: 330,
+        script_pubkey: script_of(&desk.vault, "regtest").unwrap(),
+    };
+    let held = (unspent[0]["amount"].as_f64().unwrap() * 1e8).round() as u64;
+    let change = TxOut {
+        amount: held - 1_250 * dust.amount - 100_000,
+        script_pubkey: script_of(&desk.to, "regtest").unwrap(),
+    };
+    let outputs = [vec![change], vec![dust; 1_250]].concat();
+    let raw = BitcoinTx::new_v2(vec![input.unwrap()], outputs, 0).serialize_legacy();
+    let signed = desk.call("signrawtransactionwithwallet", json!([hex::encode(raw)]));
+    desk.call("sendrawtransaction", json!([signed["hex"]]));
+    desk.pass(0, 1);
+
+    let to = desk.to.clone();
+    let [plan, signed, sent] = ["dust", "dust-signed", "dust-sent"].map(|name| desk.path(name));
+    let own = ["--to", &to, "--out", &plan];
+    let output = desk.rust("--backup", "plan", &own);
+    refuses(&output, "1250 of the 1251 coins to spend are immature");
+    let report = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(report.starts_with("tip: height ") && report.matches("\ncoin ").count() == 1_251);
+    let paste = pasted(&output);
+    assert_eq!(paste, ["--coin", &old]);
+    let paste: Vec<_> = paste.iter().map(String::as_str).collect();
+    passes(&desk.rust("--backup", "plan", &[&own[..], &paste].concat()), "1 input(s)");
+    desk.sign("dust", "dust-signed", &[0, 1]);
+    let own = ["--psbt", &signed, "--out", &sent, "--broadcast", "yes"];
+    passes(&desk.rust("--backup", "finalize", &own), "sent:");
+    desk.confirm(1);
+
+    // Mature dust passes the limits of one Recovery. What the refusal names is within them.
+    desk.pass(4 * 512, 11);
+    let many = desk.path("many");
+    let own = ["--to", &to, "--out", &many];
+    let output = desk.rust("--backup", "plan", &own);
+    refuses(&output, "a Recovery of 1250 coins can take");
+    let paste = pasted(&output);
+    let paste: Vec<_> = paste.iter().map(String::as_str).collect();
+    let says = format!("{} input(s)", paste.len() / 2);
+    assert!(paste.len() > 1_000);
+    passes(&desk.rust("--backup", "plan", &[&own[..], &paste].concat()), &says);
+}
+
+/// The arguments that a refusal ends with.
+fn pasted(output: &Output) -> Vec<String> {
+    let err = String::from_utf8_lossy(&output.stderr);
+    err.lines().last().unwrap().split(' ').map(str::to_owned).collect()
 }
 
 fn altered_artifacts_are_refused(desk: &mut Desk) {

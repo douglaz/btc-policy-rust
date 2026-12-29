@@ -4,7 +4,7 @@
 use crate::inventory::{created_output, split_outpoint};
 use crate::psbt::PsbtV0;
 use crate::rev5::{display_prev, Vault};
-use crate::tx::{BitcoinTx, TxInput, SIGHASH_ALL};
+use crate::tx::{push_compact_size, BitcoinTx, TxInput, SIGHASH_ALL};
 use crate::BtcError;
 use policy_crypto::rev5::verify;
 use policy_ffi::TxOut;
@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// The largest transaction that Bitcoin Core relays, in virtual bytes.
-const LARGEST: u64 = 100_000;
+pub const LARGEST: u64 = 100_000;
 
 /// One coin to recover, with its whole creating transaction.
 pub struct Funds {
@@ -27,11 +27,57 @@ impl Vault {
         u64::from(self.recovery_lock & 0xffff) * 512
     }
 
-    /// The largest size after signing. This is `CHN-34`'s formula with the witness of the Recovery
-    /// branch: the count, the dummy, two signatures, the empty selector and the script.
-    fn recovery_vsize(&self, tx: &BitcoinTx) -> u64 {
-        let witness = 1 + 1 + 2 * 73 + 1 + 3 + self.script.witness_script.len();
-        (4 * tx.serialize_legacy().len() + 2 + tx.inputs.len() * witness + 3) as u64 / 4
+    /// The most weight of one input's witness: the count, the dummy, two signatures, the empty
+    /// selector and the script.
+    fn recovery_witness(&self) -> usize {
+        1 + 1 + 2 * 73 + 1 + 3 + self.script.witness_script.len()
+    }
+
+    /// The largest virtual size, after signing, of a payment from so many coins to this script. This
+    /// is `CHN-34`'s formula with the witness of the Recovery branch.
+    pub fn recovery_size(&self, coins: usize, to: &[u8]) -> u64 {
+        let compact = |count: usize| {
+            let mut bytes = Vec::new();
+            push_compact_size(&mut bytes, count as u64);
+            bytes.len()
+        };
+        let input = 32 + 4 + 1 + 4;
+        let output = 8 + compact(to.len()) + to.len();
+        let legacy = 4 + compact(coins) + coins * input + 1 + output + 4;
+        (4 * legacy + 2 + coins * self.recovery_witness() + 3) as u64 / 4
+    }
+
+    /// What one input costs at this rate, rounded up.
+    pub fn recovery_input_cost(&self, rate: u64) -> u64 {
+        let weight = 4 * (32 + 4 + 1 + 4) + self.recovery_witness();
+        rate.saturating_mul(weight as u64).div_ceil(4)
+    }
+
+    /// What so many coins that hold these funds pay to this script, and the fee.
+    pub fn recovery_payment(
+        &self,
+        coins: usize,
+        funds: u64,
+        to: &[u8],
+        rate: u64,
+    ) -> Result<(TxOut, u64), String> {
+        let size = self.recovery_size(coins, to);
+        if size > LARGEST {
+            return Err(format!(
+                "a Recovery of {coins} coins can take {size} vB, and the network relays {LARGEST} at most"
+            ));
+        }
+        let fee = rate.checked_mul(size).ok_or("the fee overflows")?;
+        let payment = TxOut {
+            amount: funds.saturating_sub(fee),
+            script_pubkey: to.to_vec(),
+        };
+        if !above_dust(&payment)? {
+            return Err(format!(
+                "the coins hold {funds} sat: too little for a fee of {fee} sat and a payment above dust"
+            ));
+        }
+        Ok((payment, fee))
     }
 
     /// One payment of everything these coins hold, less a fee at this rate. Returns the unsigned
@@ -50,25 +96,8 @@ impl Vault {
             inputs.push(input.map_err(|err| err.to_string())?);
             funds = funds.checked_add(coin.amount).ok_or("the coins overflow")?;
         }
-        let payment = TxOut {
-            amount: 0,
-            script_pubkey: to.to_vec(),
-        };
-        let mut tx = BitcoinTx::new_v2(inputs, vec![payment], 0);
-        let size = self.recovery_vsize(&tx);
-        if size > LARGEST {
-            return Err(format!(
-                "a Recovery of {} coins can take {size} vB, and the network relays {LARGEST} at most",
-                coins.len()
-            ));
-        }
-        let fee = rate.checked_mul(size).ok_or("the fee overflows")?;
-        tx.outputs[0].amount = funds.saturating_sub(fee);
-        if !above_dust(&tx)? {
-            return Err(format!(
-                "the coins hold {funds} sat: too little for a fee of {fee} sat and a payment above dust"
-            ));
-        }
+        let (payment, fee) = self.recovery_payment(coins.len(), funds, to, rate)?;
+        let tx = BitcoinTx::new_v2(inputs, vec![payment], 0);
         let mut psbt = PsbtV0::from_unsigned_tx(&tx);
         for (input, coin) in psbt.inputs.iter_mut().zip(coins) {
             input.non_witness_utxo = Some(coin.parent.to_vec());
@@ -95,10 +124,10 @@ impl Vault {
         if tx.outputs.len() != 1 {
             return Err("a Recovery makes one payment and nothing else".into());
         }
-        if self.recovery_vsize(&tx) > LARGEST {
+        if self.recovery_size(tx.inputs.len(), &tx.outputs[0].script_pubkey) > LARGEST {
             return Err("the transaction is too large for the network to relay".into());
         }
-        if !above_dust(&tx)? {
+        if !above_dust(&tx.outputs[0])? {
             return Err("the payment is below its dust threshold".into());
         }
         let (mut coins, mut seen, mut funds) = (Vec::new(), BTreeSet::new(), 0u64);
@@ -173,8 +202,8 @@ impl Vault {
 }
 
 /// `CHN-19`. A check that cannot run is not a payment that is too small.
-fn above_dust(tx: &BitcoinTx) -> Result<bool, String> {
-    match tx.validate_outputs_above_dust() {
+fn above_dust(payment: &TxOut) -> Result<bool, String> {
+    match BitcoinTx::new_v2(vec![], vec![payment.clone()], 0).validate_outputs_above_dust() {
         Err(BtcError::Ffi(reason)) => Err(format!("the dust check cannot run: {reason}")),
         checked => Ok(checked.is_ok()),
     }
