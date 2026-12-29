@@ -43,6 +43,7 @@ requirements:
       - recovery-counts-an-invalid-signature
       - recovery-takes-a-high-s-signature
       - recovery-signatures-in-another-order
+      - recovery-names-a-set-that-does-not-compose
       - recovery-fee-is-not-the-rate-times-the-size
       - recovery-pays-an-address-of-another-network
   - id: OPR-73

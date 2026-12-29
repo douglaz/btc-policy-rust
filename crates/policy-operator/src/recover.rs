@@ -45,7 +45,7 @@ those keys and your own Bitcoin Core: no guardian, no coordinator and no PIN.
 `plan` reads the vault's confirmed coins, reports when each one matures, and writes one payment of
 them to --to as an unsigned PSBT. It refuses if a coin that it would spend is immature. --coin names
 the coins to spend. Without it, `plan` spends all of them. If it cannot, the refusal ends with the
---coin arguments of the coins that can move now.
+--coin arguments of coins that one Recovery can move now, or says that there are none.
 
 The fee is what your Bitcoin Core asks for now, or the whole fee in satoshis that you give with --fee.
 The report shows the fee, its rate and its share of the coins. A low fee can keep the transaction
@@ -487,50 +487,64 @@ impl Chain {
     }
 
     /// The coins that one Recovery can move now, the largest first: mature, worth more than their own
-    /// inputs cost, and within the limits of `obstacle`.
-    fn movable(&self, terms: &Terms<'_>) -> Vec<&str> {
+    /// inputs cost, and within the limits of `obstacle`. Each set is judged as a whole, because a whole
+    /// fee is shared: one coin can be worth too little for it where twenty are not. More coins thin its
+    /// rate, so this is the largest set that the mempool is known to take, or else the smallest one.
+    /// Also whether a coin was left out for the bytes of its creating transaction.
+    fn movable(&self, terms: &Terms<'_>) -> (Vec<&str>, bool) {
         let coins = self.inventory.coins.iter();
         let mut coins: Vec<_> = coins.filter(|(point, _)| self.maturity(point).ready()).collect();
         coins.sort_by_key(|(_, coin)| Reverse(coin.amount));
-        let (mut chosen, mut good) = (Vec::new(), 0);
-        let (mut funds, mut bytes) = (0, 0);
+        let (mut chosen, mut smallest, mut relayed) = (Vec::new(), None, None);
+        let (mut funds, mut bytes, mut left) = (0u64, 0, false);
         for (point, coin) in coins {
             let size = self.evidence.proofs[point].size;
             if bytes + size > RETAINED {
+                left = true;
                 continue;
             }
             chosen.push(point.as_str());
-            (funds, bytes) = (funds + coin.amount, bytes + size);
-            // A whole fee is shared. One coin can be worth too little for it where two are not, and
-            // from there on more coins only thin the rate, down to what the mempool still takes.
-            if coin.amount > terms.cost(chosen.len()) && terms.carries(chosen.len(), funds) {
-                good = chosen.len();
-            } else if good > 0 {
+            (funds, bytes) = (funds.saturating_add(coin.amount), bytes + size);
+            let count = chosen.len();
+            if terms.vault.recovery_size(count, terms.to) > LARGEST {
                 break;
             }
+            let payment = terms.vault.recovery_payment(count, funds, terms.to, terms.price);
+            if let Some(payment) = payment.ok().filter(|_| coin.amount > terms.cost(count)) {
+                smallest = smallest.or(Some(count));
+                if terms.relays(&payment) == Some(true) {
+                    relayed = Some(count);
+                }
+            }
         }
-        chosen.truncate(good);
-        chosen
+        chosen.truncate(relayed.or(smallest).unwrap_or(0));
+        (chosen, left)
     }
 
     /// The end of a refusal to spend every coin. It only names what the owner can choose.
     fn way_out(&self, terms: &Terms<'_>) -> String {
-        let movable = self.movable(terms);
+        let (movable, left) = self.movable(terms);
         if movable.is_empty() {
-            let mature = self.inventory.coins.keys().any(|point| self.maturity(point).ready());
-            return if mature {
-                "No mature coin can move at this fee. --fee takes another whole fee"
-            } else {
-                "No coin can move now. Wait"
+            if !self.inventory.coins.keys().any(|point| self.maturity(point).ready()) {
+                return "No coin can move now. Wait".into();
             }
-            .into();
+            let none = if left { "This program found" } else { "There is" };
+            return format!(
+                "{none} no set of mature coins that are each worth their input, pay this fee together and \
+                 leave a payment above dust. --fee takes another whole fee"
+            );
         }
         let sum: u64 = movable.iter().map(|point| self.inventory.coins[*point].amount).sum();
         let mut text = format!(
-            "{} of the {} coins can move now and hold {sum} sat. To spend only them, add these arguments:\n",
+            "One Recovery at this fee can spend the {} of the {} coins that are named here. They hold {sum} \
+             sat. To spend only them, add these arguments:\n",
             movable.len(),
             self.inventory.coins.len()
         );
+        let payment = terms.vault.recovery_payment(movable.len(), sum, terms.to, terms.price);
+        if payment.is_ok_and(|payment| terms.relays(&payment) == Some(false)) {
+            text.insert_str(0, "The fee is below the floor of Bitcoin Core's mempool, which would not relay it now. ");
+        }
         let arguments: Vec<_> = movable.iter().map(|point| format!("--coin {point}")).collect();
         text += &arguments.join(" ");
         text
@@ -550,12 +564,6 @@ impl Terms<'_> {
     /// What each of so many inputs costs.
     fn cost(&self, coins: usize) -> u64 {
         self.vault.recovery_input_cost(coins, self.to, self.price)
-    }
-
-    /// Whether so many coins that hold these funds make a payment that the backend relays now.
-    fn carries(&self, coins: usize, funds: u64) -> bool {
-        let payment = self.vault.recovery_payment(coins, funds, self.to, self.price);
-        payment.is_ok_and(|payment| self.relays(&payment) == Some(true))
     }
 
     /// Whether the backend's mempool takes this payment now, if its floors are known.

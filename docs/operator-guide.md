@@ -113,8 +113,9 @@ about an hour behind yours. A coin line says `mature`, or how much chain time is
 - Without `--coin`, the plan is for every coin of the vault. The program refuses and writes nothing
   if one of them is immature or not worth what spending it costs, or if they are too many for one
   transaction: 100,000 vB, and 64 MiB of previous transactions in the file.
-- Such a refusal ends with the `--coin` arguments of the coins that can move now, the largest first.
-  Paste them behind the same command to spend only those. Nothing is chosen for you. Anybody can
+- Such a refusal ends with the `--coin` arguments of coins that one Recovery can move now, the
+  largest first, or says that there are none. Paste them behind the same command, with the same
+  `--to` and `--fee`, to spend only those. They are one choice: you can name others. Anybody can
   send tiny coins to the vault's address, so expect this, and leave coins that are not worth it.
 - The payment takes everything that the spent coins hold, less the fee. The fee rate comes from
   your Bitcoin Core: its six-block estimate or its mempool's floor, whichever is higher.

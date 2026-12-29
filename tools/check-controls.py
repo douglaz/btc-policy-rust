@@ -704,6 +704,14 @@ RUST_CONTROLS = [
         "recover::tests::the_search_for_a_sent_recovery_costs_no_scan_and_takes_only_its_own_payment",
     ),
     (
+        "recovery-names-a-set-that-does-not-compose",
+        "policy-operator",
+        "policy-operator/src/recover.rs",
+        "payment.ok().filter(|_| coin.amount > terms.cost(count))",
+        "payment.ok().or(Some(Payment { output: TxOut { amount: 0, script_pubkey: vec![] }, funds, fee: 0, size: 1 }))",
+        "recover::tests::a_refused_plan_names_a_set_that_passes_or_says_that_there_is_none",
+    ),
+    (
         "recovery-fee-is-not-the-rate-times-the-size",
         "policy-operator",
         "policy-btc/src/recovery.rs",

@@ -597,6 +597,31 @@ fn the_earliest_maturity_is_by_time_and_shows_the_blocks_of_a_coinbase_output() 
 }
 
 #[test]
+fn a_refused_plan_names_a_set_that_passes_or_says_that_there_is_none() {
+    // Two coins that are immature, and one of 50,002 sat.
+    let desk = Desk::new(&[298, 200]);
+    let old = desk.deposits[2].point();
+    let out = desk.path("plan");
+    let plan = |fee: &str, more: &[&str]| {
+        let _ = std::fs::remove_file(&out);
+        let (status, _, errors) =
+            desk.run("plan", &[&["--to", TO, "--out", &out, "--fee", fee], more].concat());
+        (status, errors)
+    };
+    // The coin is worth more than its input, and not more than the fee and a payment above dust.
+    for (fee, sets) in [("49800", false), ("49700", true), ("1", true)] {
+        let (status, errors) = plan(fee, &[]);
+        assert!(status == 1 && errors.contains("2 of the 3 coins to spend are immature"), "{errors}");
+        assert_eq!(errors.contains("There is no set of mature coins"), !sets, "{errors}");
+        assert_eq!(errors.ends_with(&format!("arguments:\n--coin {old}\n")), sets, "{errors}");
+        assert_eq!(errors.contains("would not relay it now"), fee == "1", "{errors}");
+        assert_eq!(plan(fee, &["--coin", &old]).0, u8::from(!sets));
+    }
+    let (_, _, errors) = Desk::new(&[298]).run("plan", &["--to", TO, "--out", &desk.path("young")]);
+    assert!(errors.ends_with("No coin can move now. Wait\n"), "{errors}");
+}
+
+#[test]
 fn a_strange_or_missing_fee_quote_stops_only_a_plan_that_needs_it() {
     let desk = Desk::new(&[200]);
     let refusal = json!({"error": {"code": -1, "message": "CHOSEN"}});
