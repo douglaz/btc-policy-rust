@@ -243,17 +243,20 @@ yourself. Do not read it from the coordinator's display.
 Each holder uses their own machine, their own copy of `descriptor-backup.json` and their own Bitcoin Core. No guardian
 takes part in a Recovery, so nobody else finds a wrong file. The holder reads it before the key signs:
 
+If the file came back from the first holder's device in binary form, turn it into text first:
+`base64 -w0 < returned.psbt > recovery.psbt`.
+
 ```bash
 bitcoin-cli -stdin decodepsbt < recovery.psbt > recovery.json
 jq -c '.tx.vout[] | [.value, .scriptPubKey.address]' recovery.json
 jq -r '.tx.vin[] | "\(.txid) \(.vout)"' recovery.json | while read -r txid vout; do
-  bitcoin-cli gettxout "$txid" "$vout" | jq -c '[.value, .scriptPubKey.address]'
+  echo "$txid:$vout $(bitcoin-cli gettxout "$txid" "$vout" | jq -c '[.value, .scriptPubKey.address]')"
 done
 ```
 
 1. The first list has the outputs. There is **one**, and it pays the address that you told them.
 2. The second list has one line for each input, from the holder's own chain. Each names the vault's address, which
-   `deriveaddresses` gives for the backup's descriptor. An empty line is a coin that does not exist.
+   `deriveaddresses` gives for the backup's descriptor. A line with nothing after the coin is a coin that does not exist.
 3. The fee is the sum of the second list less the output. It is not above the highest fee that you named.
 
 A holder who sees anything else does not sign, and neither does one who was told no address or no highest fee. The file may

@@ -352,6 +352,7 @@ requirements:
       - crates/policy-operator/tests/ceremony.rs
     controls:
       - half-given-option-taken
+      - pasted-text-of-the-input-repeated
   - id: MAN-48
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified
@@ -360,6 +361,7 @@ requirements:
       - crates/policy-operator/tests/ceremony.rs
     controls:
       - wallet-policy-in-another-key-order
+      - lost-wallet-policy-read-as-none
   - id: WIR-44
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: partial

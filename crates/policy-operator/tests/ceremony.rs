@@ -2,9 +2,10 @@
 
 use policy_btc::descriptor::{base58check_decode, base58check_encode};
 use policy_btc::account::Account;
+use policy_btc::rev5::Vault;
 use policy_crypto::rev5::{child_mac, public_child, random, Key};
 use policy_crypto::sha256;
-use policy_fed::rev5::{read_ceremony, verify_policy, GuardianConfig, Manifest, WALLET_POLICY};
+use policy_fed::rev5::{read_ceremony, read_policy, verify_policy, GuardianConfig, Manifest, WALLET_POLICY};
 use policy_operator::funding::deposit_address;
 use policy_operator::rev5::{assemble, check_backup, seal};
 use serde_json::{json, Value};
@@ -354,6 +355,17 @@ fn altered(text: &str, change: impl Fn(&mut Vec<u8>)) -> String {
     format!("{origin}]{}", base58check_encode(&bytes))
 }
 
+/// The JSON pointer of every value in the ceremony input.
+fn places(value: &Value, at: &str) -> Vec<String> {
+    let below: Vec<(String, &Value)> = match value {
+        Value::Object(members) => members.iter().map(|(name, value)| (name.clone(), value)).collect(),
+        Value::Array(items) => items.iter().enumerate().map(|(index, value)| (index.to_string(), value)).collect(),
+        _ => Vec::new(),
+    };
+    let below = below.into_iter().flat_map(|(name, value)| places(value, &format!("{at}/{name}")));
+    std::iter::once(at.to_owned()).chain(below).collect()
+}
+
 /// `CNF-186` and `CNF-188`: what the ceremony refuses with the option, each alone.
 #[test]
 fn a_half_given_option_and_a_key_out_of_place_are_refused() {
@@ -369,7 +381,7 @@ fn a_half_given_option_and_a_key_out_of_place_are_refused() {
     ceremony.refuses_change(|spec| spec["user_pubkey"] = vector["user"]["pubkey"].clone(), "true refuses user_pubkey");
     ceremony.refuses_change(|spec| spec["recovery_pubkeys"] = json!([]), "true refuses recovery_pubkeys");
     ceremony.refuses_change(|spec| remove(spec, "wallet_policy"), "wallet_policy false refuses user_xpub");
-    ceremony.refuses_change(|spec| spec["wallet_policy"] = json!(null), "invalid type: null");
+    ceremony.refuses_change(|spec| spec["wallet_policy"] = json!(null), "expected a boolean");
     ceremony.refuses_change(
         |spec| spec["guardians"][0]["parent_pubkey"] = vector["guardians"][1]["parent_pubkey"].clone(),
         "its /0/0 child is not the signing_pubkey",
@@ -393,6 +405,18 @@ fn a_half_given_option_and_a_key_out_of_place_are_refused() {
         ceremony.refuses_change(|spec| spec["user_xpub"] = json!(text), &format!("user_xpub: {reason}"));
         ceremony.refuses_change(|spec| spec["recovery_xpubs"][2] = json!(text), &format!("recovery_xpubs 2: {reason}"));
     }
+    // A private key that is pasted in the place of any member, or as a member's name, is not repeated.
+    let private = altered(xpub, |key| key[..4].copy_from_slice(&[0x04, 0x88, 0xad, 0xe4]));
+    for place in places(&ceremony.spec, "") {
+        let mut spec = ceremony.spec.clone();
+        *spec.pointer_mut(&place).unwrap() = json!(private);
+        let refused = ceremony.assemble(&spec.to_string(), "pasted").map_or_else(|reason| reason, |_| String::new());
+        assert!(!refused.contains("prv"), "{place}: {refused}");
+    }
+    let mut spec = ceremony.spec.clone();
+    spec[&private] = json!(1);
+    let refused = ceremony.assemble(&spec.to_string(), "pasted").unwrap_err();
+    assert!(refused.contains("expected one of") && !refused.contains("prv"), "{refused}");
     // Another spelling of the origin is the same key.
     let respelled = xpub.replace('\'', "h").replace("3442193e", "3442193E");
     ceremony.accepts_change(|spec| spec["user_xpub"] = json!(respelled));
@@ -495,7 +519,18 @@ fn a_changed_wallet_policy_is_refused_and_binds_no_other_command() {
     assert!(says("wallet policy file: yes"));
     fs::remove_file(sealed.join(WALLET_POLICY)).unwrap();
     assert!(!says("wallet-policy.json: No such file"));
+    let lost = |cold| {
+        let manifest = read_ceremony(&sealed).unwrap();
+        let vault = Vault::parse(&manifest.vault_descriptor).unwrap();
+        read_policy(&sealed, &vault, manifest.network == "bitcoin", cold).map(|accounts| accounts.is_some())
+    };
+    assert!([false, true].map(lost).into_iter().all(|read| read.unwrap_err().contains("missing from the sealed set")));
     let path = sealed.join("backup-index.json");
+    let whole = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{whole:<16385}")).unwrap();
+    assert!(lost(false).unwrap_err().contains("backup-index.json: artifact exceeds"));
+    assert_eq!(lost(true), Ok(false));
+    fs::write(&path, whole).unwrap();
     let mut index: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     index["files"].as_object_mut().unwrap().remove(WALLET_POLICY).unwrap();
     fs::write(&path, index.to_string()).unwrap();
@@ -970,7 +1005,7 @@ fn ceremony_json_follows_the_strict_profile() {
     seal(&assembled, false).unwrap();
     let manifest = fs::read_to_string(assembled.join("sealed/manifest.json")).unwrap();
     assert!(manifest.contains("\"max_derivation_index\": 0"));
-    ceremony.refuses_change(|spec| spec["policy"]["note"] = json!(1), "unknown field");
+    ceremony.refuses_change(|spec| spec["policy"]["note"] = json!(1), "expected one of");
     let input = ceremony.root.join("bytes.json");
     fs::write(&input, [b"{\"network\":\"", &[0xff][..], b"\"}"].concat()).unwrap();
     let refused = assemble(&input, &ceremony.root.join("bytes"), false, |_| Ok(())).unwrap_err();

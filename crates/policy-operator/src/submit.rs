@@ -65,7 +65,7 @@ impl Live {
     /// The user key's account for a device, if the set has a wallet policy file. Only a command that
     /// plans reads it, and a file that fails its check ends that command (`OPR-94`).
     pub(crate) fn signer(&self) -> Result<Option<Account>, String> {
-        let accounts = read_policy(&self.folder, &self.checked.vault, self.manifest.network == "bitcoin")?;
+        let accounts = read_policy(&self.folder, &self.checked.vault, self.manifest.network == "bitcoin", false)?;
         Ok(accounts.map(|mut accounts| accounts.swap_remove(0)))
     }
 

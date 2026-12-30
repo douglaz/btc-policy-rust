@@ -154,6 +154,22 @@ RUST_CONTROLS = [
         "ceremony.rs::a_changed_wallet_policy_is_refused_and_binds_no_other_command",
     ),
     (
+        "lost-wallet-policy-read-as-none",
+        "policy-operator",
+        "policy-fed/src/rev5/wallet_policy.rs",
+        "            return if lost {",
+        "            return if lost && false {",
+        "ceremony.rs::a_changed_wallet_policy_is_refused_and_binds_no_other_command",
+    ),
+    (
+        "pasted-text-of-the-input-repeated",
+        "policy-operator",
+        "policy-operator/src/rev5.rs",
+        "artifact_json(text).map_err(without_input)?",
+        "artifact_json(text)?",
+        "ceremony.rs::a_half_given_option_and_a_key_out_of_place_are_refused",
+    ),
+    (
         "half-given-option-taken",
         "policy-operator",
         "policy-operator/src/rev5.rs",

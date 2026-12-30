@@ -330,7 +330,7 @@ impl Source {
     fn signers(&self, cold: &Cold, given: Option<&Path>) -> Result<Vec<Account>, String> {
         let mainnet = cold.network == "bitcoin";
         let accounts = match (self, given) {
-            (Self::Sealed(folder), _) => read_policy(folder, &cold.vault, mainnet)?,
+            (Self::Sealed(folder), _) => read_policy(folder, &cold.vault, mainnet, true)?,
             (Self::Backup(_), None) => None,
             (Self::Backup(_), Some(file)) => {
                 let limit = size_limit(WALLET_POLICY).unwrap_or(MAX_BODY);

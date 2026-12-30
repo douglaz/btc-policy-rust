@@ -83,8 +83,8 @@ impl Drop for Permit {
     }
 }
 
-/// The addresses that another member connects from, by the endpoint that gave them: a pinned address,
-/// or what a host name gave the last time it was resolved.
+/// The addresses that another member connects from, by the host of the endpoint that gave them: a pinned
+/// address, or what a host name gave the last time it was resolved, whatever the port.
 struct Share {
     places: Arc<Permits>,
     known: Mutex<BTreeMap<String, Vec<IpAddr>>>,
@@ -117,7 +117,7 @@ impl Places {
                 let known = endpoints.iter().map(|endpoint| {
                     let literal = endpoint.parse::<SocketAddr>().ok();
                     let address = literal.map(|addr| canonical(addr).ip());
-                    (endpoint.clone(), Vec::from_iter(address))
+                    (host(endpoint).to_owned(), Vec::from_iter(address))
                 });
                 let known = Mutex::new(known.collect());
                 (id, Share { places: Permits::new(0), known })
@@ -140,7 +140,7 @@ impl Places {
         };
         let found = found.iter().map(|addr| canonical(*addr).ip()).collect();
         let mut known = share.known.lock().expect("member addresses");
-        known.insert(endpoint.to_owned(), found);
+        known.insert(host(endpoint).to_owned(), found);
     }
 
     /// The place of an arrival, or none if it must be closed. It reads what earlier lookups left and
@@ -157,6 +157,11 @@ impl Places {
                 .find_map(|share| share.places.try_take())
         })
     }
+}
+
+/// An endpoint without its port.
+fn host(endpoint: &str) -> &str {
+    endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host)
 }
 
 pub fn canonical(addr: SocketAddr) -> SocketAddr {
@@ -185,7 +190,7 @@ mod tests {
         let (first, second, third) = (
             endpoints(&["10.0.0.1:9000", "[::ffff:10.0.0.9]:9000"]),
             endpoints(&["10.0.0.2:9000", "guardian.example:9000", "10.0.0.9:7"]),
-            endpoints(&["guardian.example:7"]),
+            endpoints(&["guardian.example:7", "guardian.example:8"]),
         );
         let places = Places::routable([(0, &first[..]), (2, &second), (3, &third)]);
         let take = |source: &str| places.assign(source.parse().unwrap());
@@ -199,6 +204,7 @@ mod tests {
         drop((own, shared));
         assert!(take("10.0.0.3").is_none());
         let found = |text: &str| [text.parse::<SocketAddr>().unwrap()];
+        places.learn(3, "guardian.example:8", &found("10.0.0.3:8"));
         places.learn(3, "guardian.example:7", &found("10.0.0.3:7"));
         assert!(take("10.0.0.3").is_some());
         // A lookup that gives nothing changes nothing, and the next address takes the place of the last.

@@ -50,9 +50,9 @@ An account is an `xpub` on mainnet and a `tpub` on the test networks, with nothi
 hardened, for example `48'/0'/0'/2'`. Make each on a device of its own, and use the account for nothing else. The vault's
 key is the account's child `/0/0`.
 
-`assemble` then compares more: the parent and both children of each vault key with every other key of the ceremony, and
-the fingerprints of the vault's devices with each other and with the escape wallet's. A recovery key's device may not hold
-the Hot wallet either. The user's device may, in another account, and `independence.txt` records that.
+`assemble` then compares more: the parent and both children of each vault key with each other, with the coordinator's key
+and with the keys of the Hot wallets and the escape wallet, and the fingerprints of the vault's devices with each other
+and with the escape wallet's. A recovery key's device may not hold the Hot wallet either. The user's device may, in another account, and `independence.txt` records that.
 
 `seal` adds `wallet-policy.json`, the file that the devices register. It is public. No endorsement covers it, because the
 descriptor does: a file passes only if the `/0/0` child of each of its keys is the descriptor's key at that place and its

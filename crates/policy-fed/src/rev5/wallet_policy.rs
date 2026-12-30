@@ -133,10 +133,33 @@ pub fn compare_accounts(manifest: &Manifest, accounts: &[Account]) -> Result<Str
     Ok(report)
 }
 
-/// The file of a sealed set, checked against the set's descriptor. Nothing if the set has none.
-pub fn read_policy(directory: &Path, vault: &Vault, mainnet: bool) -> Result<Option<Vec<Account>>, String> {
+/// Whether the set's index names the file. A set without an index names nothing.
+fn indexed(directory: &Path) -> Result<bool, String> {
+    #[derive(Deserialize)]
+    struct Index {
+        files: BTreeMap<String, String>,
+    }
+    let name = "backup-index.json";
+    if directory.join(name).symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+        return Ok(false);
+    }
+    let index: Index = artifact_json(&read_artifact(directory, name)?).map_err(|reason| format!("{name}: {reason}"))?;
+    Ok(index.files.contains_key(WALLET_POLICY))
+}
+
+/// The file of a sealed set, checked against the set's descriptor. Nothing if the set has none. A set whose index
+/// names a file that is not there has lost it (`CNF-187`). `cold` is Recovery's reader, which an index that cannot
+/// be read does not stop.
+pub fn read_policy(directory: &Path, vault: &Vault, mainnet: bool, cold: bool) -> Result<Option<Vec<Account>>, String> {
     match directory.join(WALLET_POLICY).symlink_metadata() {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let lost = indexed(directory).or_else(|reason| if cold { Ok(false) } else { Err(reason) })?;
+            return if lost {
+                Err(format!("{WALLET_POLICY}: missing from the sealed set. Restore it from another copy of the set"))
+            } else {
+                Ok(None)
+            };
+        }
         _ => (),
     }
     let accounts = check_policy(&read_artifact(directory, WALLET_POLICY)?, vault, mainnet);
@@ -146,7 +169,7 @@ pub fn read_policy(directory: &Path, vault: &Vault, mainnet: bool) -> Result<Opt
 /// The whole check of a set's file: `MAN-48`'s, and `MAN-28`'s comparisons.
 pub fn verify_policy(directory: &Path, manifest: &Manifest) -> Result<(), String> {
     let vault = Vault::parse(&manifest.vault_descriptor)?;
-    if let Some(accounts) = read_policy(directory, &vault, manifest.network == "bitcoin")? {
+    if let Some(accounts) = read_policy(directory, &vault, manifest.network == "bitcoin", false)? {
         compare_accounts(manifest, &accounts).map_err(|reason| format!("{WALLET_POLICY}: {reason}"))?;
     }
     Ok(())

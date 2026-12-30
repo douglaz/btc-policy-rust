@@ -80,6 +80,9 @@ struct SpecPolicy {
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Guardian {
+    /// The place in the ceremony input, by which a refusal names it.
+    #[serde(skip)]
+    place: usize,
     signing_pubkey: String,
     #[serde(default, deserialize_with = "present")]
     parent_pubkey: Option<String>,
@@ -161,9 +164,21 @@ pub fn key_new(path: &Path) -> Result<(), String> {
     tell(std::io::stdout(), &line).map_err(|error| format!("{error}. The key file was written"))
 }
 
+/// What the decoder wanted, without the text that it found. A person can paste a private key anywhere in the
+/// ceremony input, and no refusal may repeat it.
+fn without_input(reason: String) -> String {
+    match reason.rsplit_once(", expected ") {
+        Some((_, wanted)) => format!("expected {wanted}"),
+        None => reason,
+    }
+}
+
 impl Spec {
     fn read(text: &str) -> Result<Self, String> {
-        let mut spec: Self = artifact_json(text)?;
+        let mut spec: Self = artifact_json(text).map_err(without_input)?;
+        for (place, guardian) in spec.guardians.iter_mut().enumerate() {
+            guardian.place = place;
+        }
         spec.guardians
             .sort_by(|first, second| first.signing_pubkey.cmp(&second.signing_pubkey));
         let canonical = |text: &str| canonical_destination(text, spec.network == "bitcoin");
@@ -215,7 +230,7 @@ impl Spec {
         self.recovery_pubkeys = Some(recovery.iter().map(|key| hex::encode(key.definite())).collect());
         self.accounts.push(user);
         for member in &self.guardians {
-            let named = |reason: String| format!("guardian {}: parent_pubkey: {reason}", member.signing_pubkey);
+            let named = |reason: String| format!("guardians {}: parent_pubkey: {reason}", member.place);
             let parent = pubkey(member.parent_pubkey.as_deref().unwrap_or_default()).map_err(named)?;
             let account = Account::guardian(parent, mainnet).map_err(named)?;
             if hex::encode(account.definite()) != member.signing_pubkey {
