@@ -285,7 +285,10 @@ impl ChainSync {
 
     pub fn unpack(word: u32) -> Self {
         Self {
-            state: SyncState::ALL[(word & 0xff) as usize],
+            state: SyncState::ALL
+                .get((word & 0xff) as usize)
+                .copied()
+                .unwrap_or_default(),
             percent: ((word >> 8) as u8).checked_sub(1),
         }
     }

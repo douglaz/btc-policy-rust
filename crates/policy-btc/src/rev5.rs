@@ -489,7 +489,7 @@ impl Spend {
     pub fn user_hash(&self) -> [u8; 32] {
         let mut data = Vec::new();
         for signature in &self.user_signatures {
-            data.extend(((signature.len() - 1) as u32).to_le_bytes());
+            data.extend((signature.len().saturating_sub(1) as u32).to_le_bytes());
             data.extend_from_slice(signature);
         }
         tagged_hash("btc-policy/user-sig-hash/v0", &data)

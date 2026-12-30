@@ -194,6 +194,9 @@ pub(super) fn invoke(
             &mut length,
         );
         if code != 0 || next.is_null() || raw.is_null() {
+            // Either may be null here, which both of these accept.
+            policy_session_free(next);
+            policy_bytes_free(raw);
             return Err(FfiError::Malformed(code));
         }
         let result = serde_json::from_slice(std::slice::from_raw_parts(raw, length));
