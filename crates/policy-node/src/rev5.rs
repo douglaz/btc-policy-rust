@@ -8,7 +8,7 @@ use policy_fed::rev5::{read_public_file, GuardianConfig, CONFIG_LIMIT, MAX_BODY}
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -199,11 +199,15 @@ fn read_pins(weak: bool) -> Result<Pins> {
     Pins::enroll(&normal, &duress, weak).map_err(|err| fail(128, err))
 }
 
-struct CeremonySocket(PathBuf);
+/// The socket, and the open folder that its path leads through.
+struct CeremonySocket {
+    path: PathBuf,
+    _folder: File,
+}
 
 impl Drop for CeremonySocket {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -232,8 +236,15 @@ fn publish(folder: &Path, bundle: &str) -> io::Result<()> {
 fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
         .map_err(|_| fail(103, "process hardening failed"))?;
-    // `MAN-43`: not a symbolic link, and this user's own.
-    let found = folder.symlink_metadata().map_err(|err| fail(139, err))?;
+    // `MAN-43`: not a symbolic link, and this user's own. The components leave out what follows the
+    // folder's name, because a slash there would follow a link.
+    let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW;
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(folder.components().collect::<PathBuf>())
+        .map_err(|err| fail(139, err))?;
+    let found = opened.metadata().map_err(|err| fail(139, err))?;
     if !found.is_dir()
         || found.mode() & 0o7777 != 0o700
         || found.uid() != rustix::process::geteuid().as_raw()
@@ -244,15 +255,20 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
         ));
     }
     if !allow_durable {
-        let facts = rustix::fs::statfs(folder).map_err(|err| fail(139, err))?;
+        let facts = rustix::fs::fstatfs(&opened).map_err(|err| fail(139, err))?;
         if !volatile(facts.f_type as u64) {
             return Err(fail(102, "configuration filesystem must be tmpfs or ramfs"));
         }
     }
+    // From here on the opened folder, whatever its path names later.
+    let folder = Path::new("/proc/self/fd").join(opened.as_raw_fd().to_string());
     let path = folder.join("ceremony.sock");
     let listener = UnixListener::bind(&path).map_err(|err| fail(140, err))?;
-    let socket = CeremonySocket(path);
-    fs::set_permissions(&socket.0, fs::Permissions::from_mode(0o600))
+    let socket = CeremonySocket {
+        path,
+        _folder: opened,
+    };
+    fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))
         .map_err(|err| fail(140, err))?;
     if weak {
         log::ERR.say("WARNING: weak PIN digest cost (--allow-weak-kdf or BTC_POLICY_ALLOW_WEAK_KDF=1): test guardians only".into());
@@ -274,7 +290,7 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
         hex::encode(held.signing.public_key()),
         hex::encode(held.channel.public_key())
     );
-    publish(folder, &bundle).map_err(|err| fail(128, err))?;
+    publish(&folder, &bundle).map_err(|err| fail(128, err))?;
     writeln!(io::stdout(), "{bundle}")
         .and_then(|()| io::stdout().flush())
         .map_err(|err| fail(128, err))?;

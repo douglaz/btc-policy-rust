@@ -122,6 +122,22 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::an_escape_is_kept_until_the_last_window_it_can_have",
     ),
     (
+        "ceremony-folder-through-a-link",
+        "policy-node",
+        "policy-node/src/rev5.rs",
+        ".open(folder.components().collect::<PathBuf>())",
+        ".open(folder)",
+        "guardian_start.rs::a_folder_that_is_not_this_users_alone_starts_nothing",
+    ),
+    (
+        "ceremony-folder-found-again-by-its-path",
+        "policy-node",
+        "policy-node/src/rev5.rs",
+        "    let folder = Path::new(\"/proc/self/fd\").join(opened.as_raw_fd().to_string());\n",
+        "    let _ = opened.as_raw_fd();\n    let folder = folder.to_path_buf();\n",
+        "guardian_start.rs::a_folder_that_is_not_this_users_alone_starts_nothing",
+    ),
+    (
         "lost-worker-keeps-its-marker",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",

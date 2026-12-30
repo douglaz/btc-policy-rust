@@ -485,23 +485,51 @@ fn a_folder_that_is_not_this_users_alone_starts_nothing() {
     let (real, link) = (root.0.join("real"), root.0.join("link"));
     fs::create_dir(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
+    let ceremony = |folder: &Path, input: Stdio| {
+        Command::new(BIN)
+            .args(["--v2", "--ceremony"])
+            .arg(folder)
+            .args(["--allow-weak-kdf", "--allow-durable-config"])
+            .stdin(input)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
     for (folder, mode) in [
         (&link, 0o700),
+        (&link.join(""), 0o700),
+        (&link.join("."), 0o700),
         (&real, 0o750),
         (&real, 0o500),
         (&real, 0o1700),
     ] {
         fs::set_permissions(&real, Permissions::from_mode(mode)).unwrap();
-        let output = Command::new(BIN)
-            .args(["--v2", "--ceremony"])
-            .arg(folder)
-            .args(["--allow-weak-kdf", "--allow-durable-config"])
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(139), "{folder:?} {mode:o}");
+        let status = ceremony(folder, Stdio::null()).wait().unwrap();
+        assert_eq!(status.code(), Some(139), "{folder:?} {mode:o}");
     }
     fs::set_permissions(&real, Permissions::from_mode(0o700)).unwrap();
+
+    // The folder that was checked is the one that is used, whatever stands at its path later.
+    let waits = |file: PathBuf| {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !file.exists() {
+            assert!(Instant::now() < until, "no {}", file.display());
+            sleep(Duration::from_millis(20));
+        }
+    };
+    let mut guardian = Guardian {
+        process: ceremony(&real.join(""), Stdio::piped()),
+        folder: root.0.join("moved"),
+        bundle: Value::Null,
+    };
+    waits(real.join("ceremony.sock"));
+    fs::rename(&real, &guardian.folder).unwrap();
+    fs::create_dir(&real).unwrap();
+    let mut input = guardian.process.stdin.take().unwrap();
+    input.write_all(b"1111\n2222\n").unwrap();
+    waits(guardian.folder.join("bundle.json"));
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
 }
 
 /// Only `--v2` starts a guardian. Anything else starts nothing and names it.
