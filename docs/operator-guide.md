@@ -98,22 +98,24 @@ network. It needs no blocks and no wallet. `-chain` is `main`, `signet` or `regt
 
 ```bash
 btc-policy-operator-rs backup-verify-v2 sealed
-btc-policy-operator-rs receive --sealed sealed > address.txt
+address=$(btc-policy-operator-rs receive --sealed sealed)
 
 mkdir core
 bitcoind -chain=main -datadir="$PWD/core" -networkactive=0 -connect=0 -listen=0 -disablewallet -daemonwait
 core() { bitcoin-cli -chain=main -datadir="$PWD/core" "$@"; }
 core getdescriptorinfo "$(cat sealed/descriptor.txt)"
-core deriveaddresses "$(cat sealed/descriptor.txt)" | tr -d '[]" \n' > core-address.txt
-echo >> core-address.txt
-cmp address.txt core-address.txt && echo same
+core_address=$(core deriveaddresses "$(cat sealed/descriptor.txt)" | tr -d '[]" \n')
+printf '%s\n' "$address" "$core_address"
+[ -n "$address" ] && [ "$address" = "$core_address" ] && echo same
 core stop
 ```
 
-1. `cmp` must find no difference. Otherwise send nothing, and keep both files.
+1. The comparison must print `same`. Otherwise send nothing, and keep the whole output. Look also at
+   the two addresses: they must be equal, and begin with `bc1` on mainnet.
 2. In the output of `getdescriptorinfo`, `older(N)` is the lock of the recovery keys. It lasts
    `(N - 4194304) * 512` seconds: 4224679 is 180 days. It must be the lock that you chose.
-3. Keep `address.txt` with the backup, and compare each later output of `receive` with it.
+3. Write the address down with the backup, but not inside the sealed folder: `backup-verify-v2` refuses
+   an extra file there. Compare each later output of `receive` with it.
 
 | Property | Oracle | Its library | What it finds | What it cannot find |
 | --- | --- | --- | --- | --- |
@@ -145,7 +147,8 @@ The last line is a **confirmed-chain total, not what you can spend now**. A depo
 confirmed. A confirmed coin whose spend is in the mempool keeps counting until that spend confirms.
 
 `--backup descriptor-backup.json` takes the place of `--sealed`, also for a vault of an older revision.
-`--sealed` refuses a folder that fails any check of a sealed set.
+`--sealed` checks the manifest and the four files beside it that say which vault this is, as `receive`
+does. Only `backup-verify-v2` checks every file of the folder.
 
 ## 4. Recovery without guardians
 

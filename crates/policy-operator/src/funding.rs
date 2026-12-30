@@ -43,6 +43,8 @@ recovery keys can spend it, and their total. It asks your own Bitcoin Core and n
 The total is a confirmed-chain total, not what you can spend now. A deposit counts once it is
 confirmed. A confirmed coin whose spend is in the mempool keeps counting until that spend confirms.
 
+--sealed takes a vault of this revision only. --backup also takes one of an older revision.
+
 --core-auth is a file with one user:password line, such as Bitcoin Core's .cookie, that only you can
 read. The scan of a public chain can take long. You can stop it at any time.
 ";

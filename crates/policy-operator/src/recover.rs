@@ -408,7 +408,10 @@ impl Chain {
         );
         for (point, coin) in &self.inventory.coins {
             let maturity = self.maturity(point);
-            let state = if maturity.wait > 0 {
+            let state = if maturity.wait > 0 && maturity.blocks > 0 {
+                let wait = duration(maturity.wait);
+                format!("matures in {wait}, but a coinbase output also needs {} more blocks", maturity.blocks)
+            } else if maturity.wait > 0 {
                 format!("matures in {}", duration(maturity.wait))
             } else if maturity.blocks > 0 {
                 format!("a coinbase output, {} blocks too young", maturity.blocks)

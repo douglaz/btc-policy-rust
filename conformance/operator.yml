@@ -4,7 +4,7 @@ target: btc-policy-operator-rs
 requirements:
   - id: OPR-50
     status: partial
-    limits: backend exchanges only; the full UTXO-set scan of watch and recover is the only long call
+    limits: backend exchanges only; the full UTXO-set scan of watch, balance and recover is the only long call
     implementation: crates/policy-btc/src/lib.rs
     tests:
       - crates/policy-btc/src/lib.rs
@@ -88,6 +88,7 @@ requirements:
     controls:
       - deposit-address-of-another-network
       - deposit-address-of-an-unchecked-set
+      - lost-output-is-a-success
       - manifest-fields-judged-before-the-revision
   - id: OPR-57
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f

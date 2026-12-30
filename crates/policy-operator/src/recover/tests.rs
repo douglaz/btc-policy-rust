@@ -569,7 +569,7 @@ fn refused(desk: &Desk, psbt: &PsbtV0, reason: &str) {
 fn the_earliest_maturity_is_by_time_and_shows_the_blocks_of_a_coinbase_output() {
     // The height of each coin, and whether a coinbase made it. The locks end at 10,512 s, and one
     // second later for a coin below height 9.
-    let summary = |coins: &[(u64, bool)], time: u64| {
+    let report = |coins: &[(u64, bool)], time: u64| {
         let point = |index: usize| format!("{index:064}:0");
         let coins = || coins.iter().enumerate();
         let chain = Chain {
@@ -588,12 +588,16 @@ fn the_earliest_maturity_is_by_time_and_shows_the_blocks_of_a_coinbase_output() 
             },
             lasts: 512,
         };
-        chain.report(&BTreeSet::new(), None).lines().last().unwrap().to_owned()
+        chain.report(&BTreeSet::new(), None)
     };
+    let summary = |coins: &[(u64, bool)], time: u64| report(coins, time).trim_end().to_owned();
     assert!(summary(&[(TIP - 98, true)], 10_512).ends_with("reached, but a coinbase output also needs 1 more blocks"));
     assert!(summary(&[(TIP - 99, true)], 10_512).ends_with(" 10512, reached"));
     assert!(summary(&[(8, false), (TIP - 98, true)], 10_513).ends_with(" 10512, reached, but a coinbase output also needs 1 more blocks"));
     assert!(summary(&[(TIP, true), (TIP, false)], 10_512).ends_with(" 10512, reached"));
+    // The line of a coin has both waits, because the last line can speak of another coin.
+    let both = report(&[(TIP, false), (TIP - 98, true)], 10_500);
+    assert!(both.contains(" 10512: matures in 12 s (0 d 0 h 0 min), but a coinbase output also needs 1 more blocks\n"), "{both}");
 }
 
 #[test]
@@ -820,6 +824,7 @@ fn balance_lists_every_confirmed_coin_with_their_total() {
     assert!(status == 0 && report.contains("confirmed-chain total: 0 sat in 0 coin(s)"), "{report}");
     // Another chain is no empty vault.
     desk.backup("signet");
-    let (status, report, _) = balance(&desk);
+    let (status, report, errors) = balance(&desk);
     assert_eq!((status, report.as_str()), (1, ""));
+    assert!(errors.contains("another network than the vault"), "{errors}");
 }

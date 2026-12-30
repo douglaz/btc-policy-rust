@@ -259,7 +259,7 @@ fn on_mainnet(descriptor: &str) -> String {
 }
 
 #[test]
-fn receive_and_balance_take_only_a_whole_sealed_set() {
+fn receive_and_balance_take_only_a_live_vault() {
     let mut ceremony = Ceremony::new();
     // A mainnet set, because the older commands refuse one.
     for place in ["/escape_descriptor", "/hot_allowlist/0"] {
@@ -288,6 +288,14 @@ fn receive_and_balance_take_only_a_whole_sealed_set() {
     assert!(address.starts_with("bc1q") && address.len() == 63 && address.ends_with('\n'));
     assert!(note.contains("on bitcoin. Every deposit reuses it"), "{note}");
     assert!(run("balance", &["--sealed", folder]).2.contains("connect 127.0.0.1:1"));
+    // An address that standard output did not take is no success (`OPR-4`).
+    let lost = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
+        .args(["receive", "--sealed", folder])
+        .stdout(fs::File::open("/dev/null").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(lost.status.code(), Some(1));
+    assert!(String::from_utf8(lost.stderr).unwrap().contains("the output cannot be written"));
 
     let manifest = |change: &dyn Fn(&mut Value)| {
         let text = fs::read_to_string(sealed.join("manifest.json")).unwrap();
@@ -307,6 +315,8 @@ fn receive_and_balance_take_only_a_whole_sealed_set() {
         ),
         // The revision is judged before the fields, which another revision may name otherwise.
         ("manifest.json", json!({"protocol_version": 4, "user": other}).to_string(), "of revision 4"),
+        ("manifest.json", json!({"protocol_version": 6, "share": 0.5}).to_string(), "of revision 6"),
+        ("manifest.json", "[4]".into(), "invalid type"),
     ] {
         let kept = fs::read_to_string(sealed.join(name)).unwrap();
         fs::write(sealed.join(name), text).unwrap();
@@ -317,7 +327,7 @@ fn receive_and_balance_take_only_a_whole_sealed_set() {
         }
         fs::write(sealed.join(name), kept).unwrap();
     }
-    for args in [&[][..], &["--sealed"], &["--sealed", folder, "--index", "0"], &["--sealed", folder, "--sealed", folder]] {
+    for args in [&[][..], &["--sealed", folder, "--index", "0"], &["--sealed", folder, "--sealed", folder]] {
         for command in ["receive", "balance"] {
             assert_eq!(run(command, args).0, 2, "{command} {args:?}");
         }

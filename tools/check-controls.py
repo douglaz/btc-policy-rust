@@ -1055,7 +1055,7 @@ RUST_CONTROLS = [
         'std::fs::read_to_string(Path::new(args.need("--sealed")?).join("manifest.json"))\n'
         '        .map_err(|err| err.to_string())\n'
         '        .and_then(|text| policy_fed::rev5::artifact_json::<Manifest>(&text))?;',
-        "ceremony.rs::receive_and_balance_take_only_a_whole_sealed_set",
+        "ceremony.rs::receive_and_balance_take_only_a_live_vault",
     ),
     (
         "manifest-fields-judged-before-the-revision",
@@ -1063,7 +1063,15 @@ RUST_CONTROLS = [
         "policy-fed/src/rev5/manifest.rs",
         "if protocol_version != u64::from(REVISION) {",
         "if false && protocol_version != u64::from(REVISION) {",
-        "ceremony.rs::receive_and_balance_take_only_a_whole_sealed_set",
+        "ceremony.rs::receive_and_balance_take_only_a_live_vault",
+    ),
+    (
+        "lost-output-is-a-success",
+        "policy-operator",
+        "policy-operator/src/main.rs",
+        "File::from(std::io::stdout().as_fd().try_clone_to_owned()?)",
+        "std::io::stdout()",
+        "ceremony.rs::receive_and_balance_take_only_a_live_vault",
     ),
     (
         "balance-leaves-a-coin-out",

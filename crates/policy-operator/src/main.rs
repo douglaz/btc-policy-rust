@@ -11,6 +11,8 @@ use policy_operator::{escape_warning, federation_status, verify_descriptor_backu
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+use std::fs::File;
+use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,7 +38,7 @@ fn exit_on_interrupt(at: Arc<Mutex<At>>) -> std::io::Result<()> {
                 match at {
                     At::Writing =>
                         "the file of --out may exist, and a broadcast that was asked for may have been sent",
-                    _ => "the vault's coins were not read, nothing was written or sent",
+                    _ => "the command did not finish, nothing was written or sent",
                 }
             );
             if at == At::Scanning {
@@ -79,7 +81,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let at = Arc::new(Mutex::new(At::Reading));
         exit_on_interrupt(Arc::clone(&at))?;
         let (args, now) = (&raw[1..], |now: At| *at.lock().expect("the command's place") = now);
-        let (out, err) = (&mut std::io::stdout(), &mut std::io::stderr());
+        // `Stdout` calls a write to a descriptor that takes none a success. A plain file does not.
+        let mut out = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+        let (out, err) = (&mut out, &mut std::io::stderr());
         let status = match name {
             "receive" => funding::receive(args, out, err),
             "balance" => funding::balance(args, out, err, &now),

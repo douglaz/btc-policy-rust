@@ -292,6 +292,7 @@ fn live_bitcoind_a_vault_is_recovered_with_every_guardian_gone() {
         .args(["receive", "--sealed", &desk.path("vault/sealed")])
         .output()
         .unwrap();
+    assert!(receive.status.success());
     assert_eq!(String::from_utf8(receive.stdout).unwrap(), format!("{}\n", desk.vault));
     desk.holds("--sealed", 0);
     let (first, _) = (desk.deposit(), desk.deposit());
