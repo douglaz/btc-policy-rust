@@ -15,8 +15,9 @@ requirements:
       - operator-uses-the-guardians-framing
       - operator-takes-bytes-past-the-declared-length
   - id: OPR-82
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial
-    limits: watch has no evidence for single coins; recover has
+    limits: watch has no evidence for single coins; recover and balance have
     implementation: crates/policy-btc/src/inventory.rs
     tests:
       - crates/policy-btc/src/scripted.rs
@@ -57,8 +58,9 @@ requirements:
     controls:
       - recovery-trusts-the-previous-transaction
   - id: OPR-74
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial
-    limits: recover only; there is no balance command
+    limits: recover and balance; there is no other maturity report
     implementation: crates/policy-operator/src/recover.rs
     tests:
       - crates/policy-operator/src/recover/tests.rs
@@ -76,3 +78,35 @@ requirements:
       - recovery-sent-on-any-flag-value
       - recovery-sent-without-a-mempool-test
       - recovery-sent-already-by-another-payment
+  - id: OPR-56
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-operator/src/funding.rs
+    tests:
+      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/recover.rs
+    controls:
+      - deposit-address-of-another-network
+      - deposit-address-of-an-unchecked-set
+      - manifest-fields-judged-before-the-revision
+  - id: OPR-57
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: partial
+    limits: a step of the operator guide with its table of oracles; the program does not ask whether it was done
+    implementation: docs/operator-guide.md
+    tests:
+      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/recover.rs
+  - id: OPR-58
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    limits: no test evicts a spend from the mempool
+    implementation: crates/policy-operator/src/funding.rs
+    tests:
+      - crates/policy-operator/src/recover/tests.rs
+      - crates/policy-operator/tests/recover.rs
+    controls:
+      - balance-leaves-a-coin-out
+  - id: OPR-59
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: not_implemented

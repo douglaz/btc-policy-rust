@@ -3,6 +3,7 @@
 use policy_btc::psbt::PsbtV0;
 use policy_btc::BitcoinRpcClient;
 use policy_fed::PeerEndpoint;
+use policy_operator::funding;
 use policy_operator::recover::{self, At};
 use policy_operator::watch::snapshot_vault;
 use policy_operator::workflow::{plan_escape_with_optional_cpfp, SpendInputRef};
@@ -24,7 +25,7 @@ fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
         .collect()
 }
 
-/// An interrupted `watch` or `recover` exits 1 and says what it leaves behind (`OPR-50`).
+/// An interrupted `watch`, `balance` or `recover` exits 1 and says what it leaves behind (`OPR-50`).
 fn exit_on_interrupt(at: Arc<Mutex<At>>) -> std::io::Result<()> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     std::thread::spawn(move || {
@@ -60,6 +61,8 @@ fn print_usage() {
            backup-verify-v2 DIR\n  \
            backup-verify <descriptor-backup.json>\n  \
            escape-cpfp <prev_txid> <prev_vout> <prev_sats> <cold_script_hex> <parent_fee> <max_parent_fee> <child_fee> <max_child_fee>\n  \
+           receive --sealed DIR (see receive --help)\n  \
+           balance (--sealed DIR | --backup FILE) --core IP:PORT --core-auth FILE (see balance --help)\n  \
            recover plan | recover finalize (see recover --help)\n  \
            psbt-inspect <psbt_hex_file>\n  \
            watch <threshold> <peers> <descriptor-backup.json> [rpc_host rpc_cookie]\n  \
@@ -69,14 +72,19 @@ fn print_usage() {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
-    if raw.first().is_some_and(|name| name == "recover") {
+    let name = raw.first().and_then(|name| name.to_str()).unwrap_or_default();
+    if ["receive", "balance", "recover"].contains(&name) {
         // The dust check needs it, and nobody should have to know that in an emergency.
         std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
         let at = Arc::new(Mutex::new(At::Reading));
         exit_on_interrupt(Arc::clone(&at))?;
-        let status = recover::run(&raw[1..], &mut std::io::stdout(), &mut std::io::stderr(), &|now| {
-            *at.lock().expect("the command's place") = now;
-        });
+        let (args, now) = (&raw[1..], |now: At| *at.lock().expect("the command's place") = now);
+        let (out, err) = (&mut std::io::stdout(), &mut std::io::stderr());
+        let status = match name {
+            "receive" => funding::receive(args, out, err),
+            "balance" => funding::balance(args, out, err, &now),
+            _ => recover::run(args, out, err, &now),
+        };
         std::process::exit(status.into());
     }
     let args: Vec<String> = std::env::args().skip(1).collect();

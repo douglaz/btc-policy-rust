@@ -1,9 +1,10 @@
 //! Revision-five ceremony rules, from the ceremony input to the check of a backup.
 
-use policy_btc::descriptor::base58check_encode;
+use policy_btc::descriptor::{base58check_decode, base58check_encode};
 use policy_crypto::rev5::{public_child, random, Key};
 use policy_crypto::sha256;
 use policy_fed::rev5::{read_ceremony, GuardianConfig, Manifest};
+use policy_operator::funding::deposit_address;
 use policy_operator::rev5::{assemble, check_backup, seal};
 use serde_json::{json, Value};
 use std::fs::{self, Permissions};
@@ -223,6 +224,108 @@ fn the_published_input_gives_the_published_template() {
     // Three cosigners and one Hot key, each supplied once and derived at 0 to 1000.
     assert_eq!(record.matches("  supplied ").count(), 4);
     assert_eq!(record.matches("  branch 0 index ").count(), 4 * 1001);
+}
+
+/// The constants are what `deriveaddresses` of an offline Bitcoin Core 31.1 and 32.1 gives for the
+/// published descriptor on each network.
+#[test]
+fn the_deposit_address_is_that_of_bitcoin_core_on_each_network() {
+    let root = Ceremony::new();
+    let out = root.assemble(include_str!("data/ceremony.json"), "published").unwrap();
+    let text = fs::read_to_string(out.join("manifest.json")).unwrap();
+    let mut manifest: Manifest = serde_json::from_str(&text).unwrap();
+    for (network, address) in [
+        ("bitcoin", "bc1qujq39csslm86lpccvkgt42h5lesrnexhqxy47d92zwmwwa4ayj5skwchyc"),
+        ("signet", "tb1qujq39csslm86lpccvkgt42h5lesrnexhqxy47d92zwmwwa4ayj5spxwc7h"),
+        ("regtest", "bcrt1qujq39csslm86lpccvkgt42h5lesrnexhqxy47d92zwmwwa4ayj5svly7td"),
+    ] {
+        manifest.network = network.into();
+        assert_eq!(deposit_address(&manifest).unwrap(), address);
+    }
+    manifest.network = "testnet4".into();
+    deposit_address(&manifest).unwrap_err();
+}
+
+/// The descriptor with the same extended keys in mainnet's spelling.
+fn on_mainnet(descriptor: &str) -> String {
+    let mut parts = descriptor.split("tpub");
+    let head = parts.next().unwrap().to_owned();
+    parts.fold(head, |text, part| {
+        let (key, rest) = part.split_once('/').unwrap();
+        let mut bytes = base58check_decode(&format!("tpub{key}")).unwrap();
+        bytes[..4].copy_from_slice(&[4, 136, 178, 30]);
+        format!("{text}{}/{rest}", base58check_encode(&bytes))
+    })
+}
+
+#[test]
+fn receive_and_balance_take_only_a_whole_sealed_set() {
+    let mut ceremony = Ceremony::new();
+    // A mainnet set, because the older commands refuse one.
+    for place in ["/escape_descriptor", "/hot_allowlist/0"] {
+        let descriptor = ceremony.spec.pointer_mut(place).unwrap();
+        *descriptor = json!(on_mainnet(descriptor.as_str().unwrap()));
+    }
+    ceremony.spec["network"] = json!("bitcoin");
+    let sealed = ceremony.sealed("vault");
+    let folder = sealed.to_str().unwrap();
+    // Nothing listens at the backend's address, and there is no cookie file.
+    let backend = ["--core", "127.0.0.1:1", "--core-auth", "/nonexistent/cookie"];
+    let run = |command: &str, args: &[&str]| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"));
+        run.arg(command).args(args);
+        if command == "balance" {
+            run.args(backend);
+        }
+        let output = run.output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (output.status.code().unwrap(), text(output.stdout), text(output.stderr))
+    };
+    // A file that names a secret is not looked at (`OPR-10`).
+    fs::write(sealed.join("coordinator-auth.secret"), "decoy").unwrap();
+    let (status, address, note) = run("receive", &["--sealed", folder]);
+    assert_eq!(status, 0, "{note}");
+    assert!(address.starts_with("bc1q") && address.len() == 63 && address.ends_with('\n'));
+    assert!(note.contains("on bitcoin. Every deposit reuses it"), "{note}");
+    assert!(run("balance", &["--sealed", folder]).2.contains("connect 127.0.0.1:1"));
+
+    let manifest = |change: &dyn Fn(&mut Value)| {
+        let text = fs::read_to_string(sealed.join("manifest.json")).unwrap();
+        let mut manifest: Value = serde_json::from_str(&text).unwrap();
+        change(&mut manifest);
+        manifest.to_string()
+    };
+    let other = json!(ceremony.spec["user_pubkey"]);
+    for (name, text, reason) in [
+        ("wallet-id.txt", "00".repeat(32), "wallet-id.txt does not match the sealed manifest"),
+        ("descriptor.txt", "wsh()".into(), "descriptor.txt does not match the sealed manifest"),
+        ("manifest.json", manifest(&|set| set["network"] = json!("signet")), "manifest hash mismatch"),
+        (
+            "manifest.json",
+            manifest(&|set| set["nodes"][0]["channel_endorsement"] = set["nodes"][1]["channel_endorsement"].clone()),
+            "invalid channel endorsement",
+        ),
+        // The revision is judged before the fields, which another revision may name otherwise.
+        ("manifest.json", json!({"protocol_version": 4, "user": other}).to_string(), "of revision 4"),
+    ] {
+        let kept = fs::read_to_string(sealed.join(name)).unwrap();
+        fs::write(sealed.join(name), text).unwrap();
+        for command in ["receive", "balance"] {
+            let (status, out, err) = run(command, &["--sealed", folder]);
+            assert_eq!((status, out.as_str()), (1, ""), "{command} {reason}");
+            assert!(err.contains(reason), "{command}: {err}");
+        }
+        fs::write(sealed.join(name), kept).unwrap();
+    }
+    for args in [&[][..], &["--sealed"], &["--sealed", folder, "--index", "0"], &["--sealed", folder, "--sealed", folder]] {
+        for command in ["receive", "balance"] {
+            assert_eq!(run(command, args).0, 2, "{command} {args:?}");
+        }
+    }
+    let (status, help, _) = run("receive", &["--sealed", "/nonexistent", "--help"]);
+    assert!(status == 0 && help.contains("every deposit reuses it"));
+    let (status, help, _) = run("balance", &["--help"]);
+    assert!(status == 0 && help.contains("confirmed-chain total, not what you can spend now"));
 }
 
 #[test]

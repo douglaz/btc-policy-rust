@@ -1,11 +1,12 @@
 # Operator Guide (`btc-policy-rust`)
 
-How to check a backup, watch the guardians of a vault, and what to know about its wallet and
-its Recovery. The [ceremony files](revision-five-ceremony.md) describe how to create a vault,
+How to check a backup, watch the guardians of a vault, fund it, and what to know about its wallet
+and its Recovery. The [ceremony files](revision-five-ceremony.md) describe how to create a vault,
 and the [transport guide](revision-five-transport.md) how to run its guardians.
 
 `backup-verify` and `watch` refuse a backup for mainnet. `recover` takes one: it is the way out of a
-vault and it runs no guardian. It is tested on regtest only.
+vault and it runs no guardian. So do `receive` and `balance`, which only read. All three are tested on
+a live chain on regtest only.
 
 ## 1. Backup verification (`backup-verify`, `WIR-43`)
 
@@ -82,7 +83,71 @@ While the wallet cannot be used, the guardian goes on from full scans and new bl
 `"vault_wallet_serving": false`. Signing, Lockdown and Automatic Escape do not depend
 on the wallet.
 
-## 3. Recovery without guardians
+## 3. The deposit address and the coins
+
+### Before the first deposit
+
+A vault has one address. There is no index and no fresh address: every deposit reuses it, and whoever
+knows it sees every deposit. `receive` prints it from the sealed folder alone, without a network, a
+guardian or a key, so it also works when the guardians are gone or in Lockdown.
+
+**Compare the address before you send anything.** For a vault on mainnet this is required (`OPR-57`),
+because a coin that was sent to a wrong address is lost and nothing else shows the fault. Take a
+Bitcoin Core release that you have verified, note its version, and run it on a machine without a
+network. It needs no blocks and no wallet. `-chain` is `main`, `signet` or `regtest`, as the vault is.
+
+```bash
+btc-policy-operator-rs backup-verify-v2 sealed
+btc-policy-operator-rs receive --sealed sealed > address.txt
+
+mkdir core
+bitcoind -chain=main -datadir="$PWD/core" -networkactive=0 -connect=0 -listen=0 -disablewallet -daemonwait
+core() { bitcoin-cli -chain=main -datadir="$PWD/core" "$@"; }
+core getdescriptorinfo "$(cat sealed/descriptor.txt)"
+core deriveaddresses "$(cat sealed/descriptor.txt)" | tr -d '[]" \n' > core-address.txt
+echo >> core-address.txt
+cmp address.txt core-address.txt && echo same
+core stop
+```
+
+1. `cmp` must find no difference. Otherwise send nothing, and keep both files.
+2. In the output of `getdescriptorinfo`, `older(N)` is the lock of the recovery keys. It lasts
+   `(N - 4194304) * 512` seconds: 4224679 is 180 days. It must be the lock that you chose.
+3. Keep `address.txt` with the backup, and compare each later output of `receive` with it.
+
+| Property | Oracle | Its library | What it finds | What it cannot find |
+| --- | --- | --- | --- | --- |
+| The address is that of `descriptor.txt` on this network | Bitcoin Core, `deriveaddresses` | Bitcoin Core's own C++ descriptor and address code. This program has its own Rust code | A wrong script, hash, address encoding or network in this program | Wrong keys in the descriptor, the folder of another vault, a fault that both programs share |
+| The descriptor is well formed and has the lock that you chose | Bitcoin Core, `getdescriptorinfo`, and you | The same | A damaged descriptor, and a wrong lock if you read it | A key that nobody holds |
+
+This finds a faulty tool, not an attacker who replaces the sealed folder. `backup-verify-v2` and
+`btc-policy-verify-rs` share this program's code, so they are no independent check of the address. The
+tests make the same comparison with Bitcoin Core on regtest, and hold fixed addresses from Bitcoin Core
+31.1 and 32.1 for all three networks.
+
+Send a small deposit first and look for it with `balance`. After each deposit make a new request, for
+the reason in [Fleet health](#2-fleet-health).
+
+This program keeps no record of a retired vault. When you retire one, stop using its address and
+tell everybody who has it: `receive` still prints it.
+
+### The coins
+
+```bash
+btc-policy-operator-rs balance --sealed sealed --core 127.0.0.1:8332 --core-auth ~/.bitcoin/.cookie
+```
+
+`balance` scans as `recover plan` does, with the same needs and the same report: the tip and its median
+time past, then one line for each coin with its height, and the chain time until two recovery keys
+can spend it. It asks no guardian and writes nothing. The exit status is 0 also for an empty vault.
+
+The last line is a **confirmed-chain total, not what you can spend now**. A deposit counts once it is
+confirmed. A confirmed coin whose spend is in the mempool keeps counting until that spend confirms.
+
+`--backup descriptor-backup.json` takes the place of `--sealed`, also for a vault of an older revision.
+`--sealed` refuses a folder that fails any check of a sealed set.
+
+## 4. Recovery without guardians
 
 Two of the three recovery keys can spend each coin of the vault once its time lock has passed.
 This needs no guardian, no coordinator and no PIN. It also is the way out of a vault that this

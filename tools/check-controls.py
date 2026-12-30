@@ -1040,6 +1040,40 @@ RUST_CONTROLS = [
         "address::tests::an_address_gives_its_script_on_its_own_network_only",
     ),
     (
+        "deposit-address-of-another-network",
+        "policy-operator",
+        "policy-operator/src/funding.rs",
+        "address_of(&vault.script.script_pubkey, &manifest.network)",
+        'address_of(&vault.script.script_pubkey, "regtest")',
+        "ceremony.rs::the_deposit_address_is_that_of_bitcoin_core_on_each_network",
+    ),
+    (
+        "deposit-address-of-an-unchecked-set",
+        "policy-operator",
+        "policy-operator/src/funding.rs",
+        'read_ceremony(Path::new(args.need("--sealed")?))?;',
+        'std::fs::read_to_string(Path::new(args.need("--sealed")?).join("manifest.json"))\n'
+        '        .map_err(|err| err.to_string())\n'
+        '        .and_then(|text| policy_fed::rev5::artifact_json::<Manifest>(&text))?;',
+        "ceremony.rs::receive_and_balance_take_only_a_whole_sealed_set",
+    ),
+    (
+        "manifest-fields-judged-before-the-revision",
+        "policy-operator",
+        "policy-fed/src/rev5/manifest.rs",
+        "if protocol_version != u64::from(REVISION) {",
+        "if false && protocol_version != u64::from(REVISION) {",
+        "ceremony.rs::receive_and_balance_take_only_a_whole_sealed_set",
+    ),
+    (
+        "balance-leaves-a-coin-out",
+        "policy-operator",
+        "policy-operator/src/funding.rs",
+        "coins.values().map(|coin| coin.amount).sum()",
+        "coins.values().skip(1).map(|coin| coin.amount).sum()",
+        "recover::tests::balance_lists_every_confirmed_coin_with_their_total",
+    ),
+    (
         "peer-displaces-a-spend-alert",
         "policy-node",
         "policy-node/src/rev5/runtime/alerts.rs",

@@ -784,3 +784,42 @@ fn a_cold_set_is_read_whatever_later_rule_it_breaks() {
         assert!(read(change, own).is_err(), "change {index}");
     }
 }
+
+/// `balance` of `funding`, on the reader and the report of `recover`.
+#[test]
+fn balance_lists_every_confirmed_coin_with_their_total() {
+    let balance = |desk: &Desk| {
+        let (backup, cookie) = (desk.path("backup.json"), desk.path("cookie"));
+        let args = ["--backup", &backup, "--core", &desk.core, "--core-auth", &cookie];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let args = args.map(OsString::from);
+        let status = crate::funding::balance(&args, &mut out, &mut err, &|_| ());
+        (status, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+    let desk = Desk::new(&[200, 298]);
+    let (status, report, errors) = balance(&desk);
+    assert_eq!(status, 0, "{errors}");
+    assert!(report.starts_with(&format!("tip: height {TIP}, median time past {}\n", 512 * TIP)));
+    for (coin, state) in desk.deposits.iter().zip(["mature", "mature", "matures in 512 s"]) {
+        // The lock is four units from the block before the coin's.
+        let due = 512 * (coin.height + 3);
+        let line = format!(
+            "coin {}: {} sat, height {}, due at median time past {due}: {state}",
+            coin.point(), coin.amount(), coin.height
+        );
+        assert!(report.contains(&line), "{line}\n{report}");
+    }
+    let total = "confirmed-chain total: 190003 sat in 3 coin(s), not an amount available to spend\n";
+    assert!(report.ends_with(total), "{report}");
+    // No read that sees the mempool, and no fee quote.
+    for method in ["gettxout", "estimatesmartfee", "getmempoolinfo"] {
+        assert!(desk.called(method).is_empty(), "{method}");
+    }
+
+    let (status, report, _) = balance(&Desk::new(&[]));
+    assert!(status == 0 && report.contains("confirmed-chain total: 0 sat in 0 coin(s)"), "{report}");
+    // Another chain is no empty vault.
+    desk.backup("signet");
+    let (status, report, _) = balance(&desk);
+    assert_eq!((status, report.as_str()), (1, ""));
+}

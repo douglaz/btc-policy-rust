@@ -1,4 +1,5 @@
-//! Recovery on a live Bitcoin Core with every guardian gone (`OPR-72` to `OPR-76`). Bitcoin Core
+//! Recovery on a live Bitcoin Core with every guardian gone (`OPR-72` to `OPR-76`), and the deposit
+//! address and the coins of that vault (`OPR-56`, `OPR-58`). Bitcoin Core
 //! signs for the holders, so that a program with another author reads each artifact. Set
 //! `BTC_POLICY_REGTEST_BITCOIND=1` to run it, and `BTC_POLICY_LEAN_OPERATOR` to the published
 //! Operator of the reference implementation to pass artifacts between the two programs.
@@ -193,6 +194,17 @@ impl Desk {
         run
     }
 
+    /// The coins that `balance` lists. Each deposit is a tenth of a coin.
+    fn holds(&self, source: &str, coins: usize) {
+        let recover = self.command(env!("CARGO_BIN_EXE_btc-policy-operator-rs"), source, "", &[]);
+        let output = Command::new(recover.get_program())
+            .arg("balance")
+            .args(recover.get_args().skip(2))
+            .output();
+        let total = format!("total: {} sat in {coins} coin(s)", 10_000_000 * coins);
+        passes(&output.unwrap(), &total);
+    }
+
     /// The same where no file can grow, as on a full disk.
     fn rust_without_space(&self, source: &str, command: &str, own: &[&str]) -> Output {
         let run = self.command(env!("CARGO_BIN_EXE_btc-policy-operator-rs"), source, command, own);
@@ -275,7 +287,15 @@ fn live_bitcoind_a_vault_is_recovered_with_every_guardian_gone() {
     let Some(mut desk) = Desk::new("BTC_POLICY_REGTEST_BITCOIND") else {
         return;
     };
+    // `vault` is what Bitcoin Core derives from the sealed descriptor.
+    let receive = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
+        .args(["receive", "--sealed", &desk.path("vault/sealed")])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(receive.stdout).unwrap(), format!("{}\n", desk.vault));
+    desk.holds("--sealed", 0);
     let (first, _) = (desk.deposit(), desk.deposit());
+    desk.holds("--sealed", 2);
     let to = desk.to.clone();
     let paths = ["early", "one", "one-signed", "one-final", "one-sent"].map(|name| desk.path(name));
     let [early, one, one_signed, one_final, one_sent] = &paths;
@@ -303,6 +323,8 @@ fn live_bitcoind_a_vault_is_recovered_with_every_guardian_gone() {
 
     let own = ["--psbt", one_signed, "--out", one_sent, "--broadcast", "yes"];
     passes(&desk.rust("--backup", "finalize", &own), "sent:");
+    // The spend is only in the mempool.
+    desk.holds("--backup", 3);
     assert_eq!(fs::read(one_final).unwrap(), fs::read(one_sent).unwrap());
     // The answer was lost, and the owner asks again: before the transaction is confirmed, also with the
     // signatures of another pair, and after.
@@ -312,6 +334,7 @@ fn live_bitcoind_a_vault_is_recovered_with_every_guardian_gone() {
     passes(&desk.rust("--backup", "finalize", &own), "sent already");
     let own = ["--psbt", one_signed, "--broadcast", "yes", "--out"];
     desk.confirm(1);
+    desk.holds("--backup", 2);
     passes(&desk.rust("--backup", "finalize", &[&own[..], &[&again[1]]].concat()), "confirmed already, 1 ");
     assert_eq!(fs::read(one_final).unwrap(), fs::read(&again[1]).unwrap());
 

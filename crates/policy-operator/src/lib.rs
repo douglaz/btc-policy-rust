@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
 //! The Operator's program (`btc-policy-operator-rs`): the ceremony, backup checks, `status` and `watch`,
-//! planning for an Escape child, and the Recovery of a vault.
+//! planning for an Escape child, a vault's deposit address and coins, and the Recovery of a vault.
 //!
 //! The dust thresholds are Lean's, through `policy-ffi`.
 
+pub mod funding;
 mod independence;
 pub mod recover;
 pub mod watch;

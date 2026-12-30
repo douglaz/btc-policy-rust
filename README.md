@@ -18,8 +18,12 @@ nix develop --no-update-lock-file --command bash tools/check-all.sh
 The vault guardian is `btc-policy-node-rs --v2`. The [ceremony files](docs/revision-five-ceremony.md)
 and the [transport guide](docs/revision-five-transport.md) describe how to set it up.
 
+Before the first deposit, `btc-policy-operator-rs receive` prints the vault's one address. Compare it with
+Bitcoin Core's, as the [operator guide](docs/operator-guide.md#3-the-deposit-address-and-the-coins) shows.
+`balance` lists the coins that the vault holds.
+
 If the guardians are gone, `btc-policy-operator-rs recover` moves the vault's coins with
-two of its three recovery keys. The [operator guide](docs/operator-guide.md#3-recovery-without-guardians)
+two of its three recovery keys. The [operator guide](docs/operator-guide.md#4-recovery-without-guardians)
 has the steps.
 
 Without `--v2` the program starts nothing. An older demonstration guardian, which

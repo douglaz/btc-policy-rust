@@ -429,7 +429,18 @@ pub fn canonical_der(text: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
-    let manifest: Manifest = artifact_json(&read_public_file(path, MANIFEST_LIMIT)?)?;
+    #[derive(Deserialize)]
+    struct Envelope {
+        protocol_version: u64,
+    }
+    let text = read_public_file(path, MANIFEST_LIMIT)?;
+    // Before any field that another revision may not have (`OPR-11`).
+    if let Ok(Envelope { protocol_version }) = artifact_json(&text) {
+        if protocol_version != u64::from(REVISION) {
+            return Err(format!("the vault is of revision {protocol_version}, and only {REVISION} is taken here"));
+        }
+    }
+    let manifest: Manifest = artifact_json(&text)?;
     manifest.validate(true)?;
     Ok(manifest)
 }
