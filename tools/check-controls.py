@@ -531,7 +531,7 @@ RUST_CONTROLS = [
         '                    inventory.anchor.height\n                ));\n            }',
         '                    inventory.anchor.height\n                ));\n'
         '                if *opened.get(hash).unwrap() == 3 {\n'
-        '                    return Err(bad("the backend reported movement three times at one tip"));\n'
+        '                    return Err(bad("the backend reported movement three times at one tip").into());\n'
         '                }\n            }',
         "scripted::a_new_tip_after_the_third_bracket_earns_a_bracket",
     ),
