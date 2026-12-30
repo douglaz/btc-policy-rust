@@ -566,16 +566,21 @@ requirements:
     controls:
       - successor-with-a-used-key
       - successor-with-a-shorter-lock
+      - hot-spend-offered-without-a-hot-wallet
   - id: OPR-66
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: partial
-    limits: the clause gives no grammar, so the three steps are this program's own; the program cannot find a watch that was given another record or none, or a file of --log, and tells the Operator to end and delete them; a rotation after a compromise that ends without a sweep has no moment of deletion
+    limits: the clause gives no grammar, so the three steps are this program's own; the program cannot find a watch that was given another record or none, or a file of --log, and tells the Operator to end and delete them; a rotation after a compromise that ends without a sweep has no moment of deletion; where the chain shows neither the Escape nor the change of the payment, the output says that the first PIN can have been used
     implementation: crates/policy-operator/src/rotate.rs
     tests:
       - crates/policy-operator/src/rotate/tests.rs
       - crates/policy-node/src/rev5/runtime/drills/operator.rs
     controls:
       - sweep-not-called-terminal
+      - unconfirmed-coin-counts-as-spent
+      - escape-named-that-the-chain-does-not-show
+      - escape-in-the-mempool-is-confirmed
+      - earlier-sweep-stands-in-for-the-last
       - sweep-sent-before-its-record
       - part-of-a-sweep-is-the-sweep
       - first-pin-taken-for-a-sweep
@@ -585,7 +590,7 @@ requirements:
   - id: OPS-59
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: partial
-    limits: the old address is not marked as dead (OPR-59), and the keys of the escape and hot wallets are not compared
+    limits: the old address is not marked as dead (OPR-59), and a successor can have the same Hot wallet or escape wallet, whose keys are then not compared
     implementation: crates/policy-operator/src/rotate.rs
     tests:
       - crates/policy-operator/src/rotate/tests.rs
@@ -594,6 +599,17 @@ requirements:
     controls:
       - successor-with-a-used-key
       - successor-with-a-shorter-lock
+      - deposit-after-the-plan-is-not-told
+      - plan-needs-a-hot-wallet
+  - id: OPR-76
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    implementation: crates/policy-operator/src/recover.rs
+    tests:
+      - crates/policy-operator/src/recover/tests.rs
+      - crates/policy-operator/src/rotate/tests.rs
+    controls:
+      - incident-help-without-the-order
   - id: OPR-78
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified

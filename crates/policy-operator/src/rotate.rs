@@ -6,8 +6,8 @@
 
 use crate::funding::{cold, confirmed};
 use crate::record::{self, same_file};
-use crate::recover::{refuse_used_path, say, status, Args, At, Stop};
-use crate::retire::{keys, routes, successor, Named};
+use crate::recover::{refuse_used_path, say, status, Args, At, Stop, COERCED};
+use crate::retire::{keys, routes, successor, wallet_keys, Named};
 use crate::rev5::publish;
 use crate::spend::{compose_pair, files, review};
 use crate::submit::{approve, deliver, read_psbt, settle, Expiry, Io, Live, Outcome, Reports, Route, ROUTE};
@@ -17,6 +17,7 @@ use policy_btc::inventory::Inventory;
 use policy_btc::rev5::{display_prev, first_script};
 use policy_btc::signer::{heading, Group, Stage};
 use policy_ffi::dust_threshold;
+use serde_json::json;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -46,13 +47,14 @@ pair of transactions for the sweep into a new folder. Your signer signs both.
 
 `sweep` sends the signed pair. IT ENDS THE OLD VAULT. It asks you to type SPEND and then the PIN, which has to be
 the second one. With the first PIN the guardians send the small payment of the pair and nothing else. The other
-arguments are those of `spend submit`. You need no sweep if Hot spends within the budget are enough.
+arguments are those of `spend submit`. Hot spends within the budget can stand in for it, but they never empty the
+vault: each leaves change, and the last change leaves only through Recovery, after its wait.
 
 `complete` looks at the confirmed chain. Once every coin of a sweep is gone from it, a rotation after `duress` or
-`compromise` deletes what the watch kept of the old guardians beside --journal. A watch that still runs with that
-file stops it: end the watch first. Other rotations delete nothing. If `freeze` or `spend submit` sent the sweep,
---request names it by the commitment id that the command printed. --successor checks a vault that was made after the
-sweep.
+`compromise` deletes what the watch kept of the old guardians beside --journal. A coin counts as gone only if an
+earlier step saw it there, or if the chain shows the Escape. A watch that still runs with that file stops it: end the
+watch first. Other rotations delete nothing. If `freeze` or `spend submit` sent the sweep, --request names it by the
+commitment id that the command printed. --successor checks a vault that was made after the sweep.
 
 --record is an audit file that each step adds to. Only you may be able to read it, and it names your coins.
 
@@ -67,7 +69,7 @@ pub fn rotate(args: &[OsString], io: &mut Io<'_>) -> u8 {
 
 fn command(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     if args.iter().any(|arg| arg == "--help") {
-        return say(io.out, &format!("{USAGE}{HELP}"));
+        return say(io.out, &format!("{USAGE}{HELP}{COERCED}"));
     }
     match args.split_first().map(|(name, rest)| (name.to_str(), rest)) {
         Some((Some("plan"), rest)) => plan(rest, io),
@@ -100,17 +102,29 @@ enum Step {
         payment_txid: String,
         escape_txid: String,
         coins: Coins,
+        /// What the vault held on the confirmed chain before the sweep was sent.
+        vault: Coins,
+    },
+    /// What `rotate complete` saw on the confirmed chain, also when it refused.
+    Look {
+        time: u64,
+        manifest_hash: String,
+        height: u64,
+        coins: Coins,
     },
     Complete {
         time: u64,
         manifest_hash: String,
         height: u64,
-        /// The Escape of the sweep, and its coins, which are all spent.
+        /// The Escape of the sweep, if the confirmed chain shows it.
         escape_txid: Option<String>,
+        /// The coins of the sweep, which are all spent.
         swept: BTreeSet<String>,
         left: Coins,
         /// Every key of the old vault, by its name. None may be used again.
         burned: BTreeMap<String, String>,
+        /// The keys of its Hot and escape wallets, as their descriptors write them.
+        wallets: BTreeMap<String, Vec<String>>,
         successor: Option<Named>,
         watch_file_deleted: bool,
     },
@@ -159,15 +173,16 @@ impl Sweep {
 struct Story {
     sweep_first: bool,
     successor: Option<Named>,
-    coins: Coins,
     sweeps: Vec<Sweep>,
+    /// Every coin that a step saw on the confirmed chain.
+    seen: BTreeSet<String>,
 }
 
 impl Story {
-    /// The last plan of this vault, and every sweep.
+    /// The last plan of this vault, every sweep, and every coin.
     fn read(path: &Path, live: &Live) -> Result<Self, String> {
         let hash = &live.manifest.manifest_hash;
-        let (mut last, mut sweeps) = (None, Vec::new());
+        let (mut last, mut sweeps, mut seen) = (None, Vec::new(), BTreeSet::new());
         for step in record::lines(path).map_err(|error| format!("--record cannot be read: {error}"))? {
             match step {
                 Step::Plan {
@@ -176,27 +191,35 @@ impl Story {
                     successor,
                     coins,
                     ..
-                } if predecessor.manifest_hash == *hash => last = Some((sweep_first, successor, coins)),
+                } if predecessor.manifest_hash == *hash => {
+                    last = Some((sweep_first, successor));
+                    seen.extend(coins.into_keys());
+                }
                 Step::Sweep {
                     manifest_hash,
                     payment_txid,
                     escape_txid,
                     coins,
+                    vault,
                     ..
-                } if manifest_hash == *hash => sweeps.push(Sweep {
-                    payment_txid,
-                    escape_txid,
-                    coins: coins.into_keys().collect(),
-                }),
+                } if manifest_hash == *hash => {
+                    seen.extend(vault.into_keys());
+                    sweeps.push(Sweep {
+                        payment_txid,
+                        escape_txid,
+                        coins: coins.into_keys().collect(),
+                    });
+                }
+                Step::Look { manifest_hash, coins, .. } if manifest_hash == *hash => seen.extend(coins.into_keys()),
                 _ => {}
             }
         }
-        let (sweep_first, successor, coins) = last.ok_or("--record has no `rotate plan` of this vault")?;
+        let (sweep_first, successor) = last.ok_or("--record has no `rotate plan` of this vault")?;
         Ok(Self {
             sweep_first,
             successor,
-            coins,
             sweeps,
+            seen,
         })
     }
 }
@@ -209,12 +232,12 @@ fn sum(coins: &Coins) -> u64 {
     coins.values().sum()
 }
 
-/// The coins that a sweep of these leaves where they are.
-fn left_out(coins: &Coins, swept: &BTreeSet<String>) -> String {
+/// The coins that a sweep of these leaves where they are. The vault had `coins` at this height.
+fn left_out(coins: &Coins, height: u64, swept: &BTreeSet<String>) -> String {
     let left = coins.iter().filter(|(point, _)| !swept.contains(*point));
     let left: String = left.map(|(point, amount)| format!("  {point} {amount} sat\n")).collect();
     match left.as_str() {
-        "" => "It names every coin that was confirmed at the plan.\n".into(),
+        "" => format!("It names every coin that is confirmed at height {height}.\n"),
         _ => format!(
             "It leaves these coins where they are, and afterwards only Recovery moves them. An unconfirmed payment \
              can have spent one of them already:\n{left}"
@@ -231,6 +254,25 @@ fn sweeps_first(trigger: &str) -> Option<bool> {
     }
 }
 
+/// Refuse a path for the audit record that belongs to something else. The other steps read a plan in it first, and
+/// so they need no such check.
+fn free_for_a_record(file: &Path) -> Result<(), Stop> {
+    record::check(file)?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    if [".watch", ".watch.lock", ".watch.new"].iter().any(|ending| name.ends_with(ending)) {
+        return Err("--record has the name of a file of the watch".into());
+    }
+    if file.exists() {
+        let steps: Vec<Step> = record::lines(file).map_err(|error| format!("--record cannot be read: {error}"))?;
+        if steps.is_empty() {
+            return Err("--record is there already and has no step of a rotation. Name a new file, or the one of an \
+                        earlier rotation"
+                .into());
+        }
+    }
+    Ok(())
+}
+
 fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     let known = ["--sealed", "--trigger", "--record", "--core", "--core-auth", "--successor", "--sweep"];
     let args = Args::read(args, &known, "")?;
@@ -240,11 +282,11 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     let file: PathBuf = args.need("--record")?.into();
     let (core, out) = (args.core()?, args.path("--sweep"));
     core.local()?;
-    record::check(&file)?;
+    free_for_a_record(&file)?;
     if let Some(out) = &out {
         refuse_used_path("--sweep", out)?;
-        if same_file(out, &file) {
-            return Err("--sweep and --record name the same path".into());
+        if file.ancestors().any(|path| same_file(out, path)) {
+            return Err("--record is --sweep or lies inside it".into());
         }
     }
     let live = Live::read(sealed)?;
@@ -255,22 +297,30 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
             .into());
     }
 
-    // The payment of the pair is as small as it can be. It goes out only under the first PIN.
-    let destination = first_script(&live.manifest.hot_allowlist[0], live.manifest.network == "bitcoin")?;
-    let amount = dust_threshold(&destination).map_err(|error| error.to_string())?;
-    let (inventory, pair) = match compose_pair(&live, &core, &destination, amount, io)? {
+    let composed = match live.manifest.hot_allowlist.first() {
+        Some(wallet) => {
+            // The payment of the pair is as small as it can be. It goes out only under the first PIN.
+            let destination = first_script(wallet, live.manifest.network == "bitcoin")?;
+            let amount = dust_threshold(&destination).map_err(|error| error.to_string())?;
+            compose_pair(&live, &core, &destination, amount, io)?.map_err(|refusal| refusal.to_string())
+        }
+        // `POL-17` allows this vault.
+        None => Err("the Hot allowlist is empty, and an Escape goes only with a Hot payment".into()),
+    };
+    let (inventory, pair) = match composed {
         Ok((view, fees, pair)) => {
             say(io.err, fees.unestimated())?;
-            (view.inventory, pair)
+            (view.inventory, pair.map_err(|refusal| refusal.to_string()))
         }
         // An unconfirmed spend that somebody else made must not hold the plan.
         Err(refusal) => (confirmed(&cold(&live.manifest)?, &core, io.err, io.at)?.inventory, Err(refusal)),
     };
     let coins = amounts(&inventory);
-    let (order, next_step) = if sweep_first {
-        ("First the sweep, then the next vault.\n", "make the next vault")
-    } else {
-        ("The next vault is there. The coins can move now.\n", "fund the next vault")
+    let hot = !live.manifest.hot_allowlist.is_empty();
+    let (order, next_step) = match (sweep_first, hot) {
+        (true, true) => ("First the sweep, then the next vault.\n", "make the next vault"),
+        (true, false) => ("First the coins, by Recovery, then the next vault.\n", ""),
+        (false, _) => ("The next vault is there. The coins can move now.\n", "fund the next vault"),
     };
     let (vault, height) = (&live.manifest.wallet_id, inventory.anchor.height);
     let mut text = format!(
@@ -284,7 +334,7 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         Ok(pair) => {
             let swept: BTreeSet<_> = points(&pair.group).into_iter().collect();
             let shown = out.as_ref().map(|_| review(&live, pair)).unwrap_or_default();
-            format!("A sweep can be composed now.\n{}{shown}", left_out(&coins, &swept))
+            format!("A sweep can be composed now.\n{}{shown}", left_out(&coins, height, &swept))
         }
         Err(refusal) => format!("NO SWEEP CAN BE COMPOSED NOW: {refusal}\n"),
     };
@@ -310,7 +360,8 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
             "wrote hot.psbt and escape.psbt of the sweep. Your signer signs both, then run rotate sweep, and then \
              {next_step}\n"
         ),
-        None => "wrote no sweep: --sweep makes one\n".into(),
+        None if hot => "wrote no sweep: --sweep makes one\n".into(),
+        None => "wrote no sweep: this vault has none. Move each coin with recover once it has matured\n".into(),
     };
     say(io.out, &format!("the plan is in --record\n{next}"))
 }
@@ -333,11 +384,14 @@ fn sweep(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         return Err("--record and --journal name the same file. Nothing was sent".into());
     }
     let live = route.open(Some(lasts), io)?;
-    let story = Story::read(file, &live)?;
+    Story::read(file, &live)?;
     let (hot, escape) = (read_psbt("--hot", hot)?, read_psbt("--escape", escape)?);
     let group = Group::spend(&hot, &escape, &live.policy(), Stage::Signed)?;
     drop((hot, escape));
     let named = points(&group);
+    // A deposit can have confirmed since the plan (`OPS-59` step 2).
+    let chain = confirmed(&cold(&live.manifest)?, &route.core, io.err, io.at)?.inventory;
+    let (vault, height) = (amounts(&chain), chain.anchor.height);
     // The signatures cover the amounts.
     let values = group.0[1].psbt.inputs.iter().filter_map(|input| Some(input.witness_utxo.as_ref()?.amount));
     let coins: Coins = named.iter().cloned().zip(values).collect();
@@ -353,7 +407,7 @@ fn sweep(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
             live.manifest.wallet_id,
             coins.len(),
             sum(&coins),
-            left_out(&story.coins, &named.into_iter().collect()),
+            left_out(&vault, height, &named.into_iter().collect()),
         ),
     )?;
     let approved = approve(&live, group, io)?.for_its_escape();
@@ -364,6 +418,7 @@ fn sweep(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         payment_txid,
         escape_txid,
         coins,
+        vault,
     };
     let unsent = |error| Stop::Refused(format!("--record cannot be written: {error}. Nothing was sent"));
     let mut keep = |_| record::append(file, &step).map_err(unsent);
@@ -386,6 +441,46 @@ fn sweep(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     }
 }
 
+/// A sweep whose coins are all spent.
+struct Settled<'a> {
+    sweep: &'a Sweep,
+    /// Whether the confirmed chain shows its Escape.
+    shown: bool,
+}
+
+/// The sweep that settled, if one did, or what is missing. `left` is what the vault holds on the confirmed chain,
+/// and `shows` looks there for an Escape.
+fn judge<'a>(
+    story: &'a Story,
+    left: &Coins,
+    shows: &dyn Fn(&Sweep) -> Result<bool, Stop>,
+) -> Result<Result<Settled<'a>, String>, Stop> {
+    let waiting = |sweep: &Sweep| sweep.coins.iter().filter(|point| left.contains_key(*point)).count();
+    // An earlier sweep can have been the one that went out. Only its Escape says so.
+    for sweep in story.sweeps.iter().rev().filter(|sweep| waiting(sweep) == 0) {
+        if shows(sweep)? {
+            return Ok(Ok(Settled { sweep, shown: true }));
+        }
+    }
+    let Some(sweep) = story.sweeps.last() else {
+        return Ok(Err("--record has no sweep of this vault, and --request names none".into()));
+    };
+    // The first PIN sends the payment of a pair, and its change is a coin of a vault that is still open.
+    let change = format!("{}:", sweep.payment_txid);
+    let unseen = sweep.coins.difference(&story.seen).count();
+    Ok(match waiting(sweep) {
+        0 if left.keys().any(|point| point.starts_with(&change)) => Err("the chain has the payment of the pair and not \
+             its Escape: that was the first PIN, and the vault is not swept"
+            .into()),
+        // It can be the change of a payment that is still in the mempool, and so can the sweep.
+        0 if unseen > 0 => Err(format!(
+            "{unseen} coin(s) of the last sweep were never seen on the confirmed chain, and it does not show the Escape"
+        )),
+        0 => Ok(Settled { sweep, shown: false }),
+        waiting => Err(format!("{waiting} coin(s) of the last sweep are not spent on the confirmed chain")),
+    })
+}
+
 fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     let known = ["--sealed", "--record", "--core", "--core-auth", "--journal", "--request", "--successor"];
     let args = Args::read(args, &known, "")?;
@@ -399,6 +494,13 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
                     with --journal"
             .into());
     }
+    if let Some(journal) = &journal {
+        if same_file(file, journal) {
+            return Err("--record and --journal name the same file".into());
+        }
+        // A wrong name would leave the watch's file where it is.
+        record::read(journal)?;
+    }
     if let Some(id) = args.all("--request").next() {
         let journal = journal.as_deref().ok_or_else(|| Stop::Usage("--request needs --journal".into()))?;
         story.sweeps = vec![Sweep::sent(journal, &id.to_string_lossy(), &live.checked.wallet)?];
@@ -408,37 +510,49 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     // What a guardian reports, and what the mempool holds, proves nothing here.
     let chain = confirmed(&cold(&live.manifest)?, &core, io.err, io.at)?;
     let (left, height) = (amounts(&chain.inventory), chain.inventory.anchor.height);
-    // The first PIN sends the payment of a pair, and its change is a coin of a vault that is still open.
-    let paid = |sweep: &Sweep| left.contains_key(&format!("{}:1", sweep.payment_txid));
-    let gone = |sweep: &&Sweep| !paid(sweep) && sweep.coins.iter().all(|point| !left.contains_key(point));
-    let swept = story.sweeps.iter().rev().find(gone);
-    if swept.is_none() && (story.sweep_first || !left.is_empty()) {
-        let reason = match story.sweeps.last() {
-            None if story.sweep_first => "--record has no sweep of this vault, and --request names none".to_owned(),
-            None => format!("the vault still holds {} coin(s)", left.len()),
-            Some(sweep) if paid(sweep) => {
-                "the chain has the payment of the pair and not its Escape: that was the first PIN, and the vault is \
-                 not swept"
-                    .to_owned()
+    (io.at)(At::Writing);
+    let hash = &live.manifest.manifest_hash;
+    let look = Step::Look {
+        time: io.clock.wall(),
+        manifest_hash: hash.clone(),
+        height,
+        coins: left.clone(),
+    };
+    record::append(file, &look).map_err(|error| format!("--record cannot be written: {error}. Nothing was deleted"))?;
+    let client = core.client();
+    let shows = |sweep: &Sweep| {
+        // Its change has no more outputs than it has coins (`CHN-30`).
+        for vout in 0..=sweep.coins.len() {
+            let output = client.call("gettxout", json!([sweep.escape_txid, vout, true]));
+            let output =
+                output.map_err(|error| format!("Bitcoin Core failed at gettxout: {error}. Nothing was deleted"))?;
+            if output["confirmations"].as_u64().is_some_and(|deep| deep > 0) {
+                return Ok(true);
             }
-            Some(sweep) => {
-                let waiting = sweep.coins.iter().filter(|point| left.contains_key(*point)).count();
-                format!("{waiting} coin(s) of the last sweep are not spent on the confirmed chain")
-            }
-        };
-        return Err(format!(
-            "at height {height} {reason}. The rotation is not complete, and nothing was deleted. Keep the watch \
-             running and run this again later"
-        )
-        .into());
-    }
+        }
+        Ok(false)
+    };
+    let swept = match judge(&story, &left, &shows)? {
+        Ok(swept) => Some(swept),
+        Err(_) if !story.sweep_first && story.sweeps.is_empty() && left.is_empty() => None,
+        Err(reason) => {
+            let held = format!("the vault still holds {} coin(s)", left.len());
+            let reason = if story.sweep_first || !story.sweeps.is_empty() { reason } else { held };
+            return Err(format!(
+                "at height {height} {reason}. The rotation is not complete, and nothing was deleted. Keep the watch \
+                 running and run this again later"
+            )
+            .into());
+        }
+    };
 
     let mut watched = "The watch of the old vault goes on for as long as it can still get coins.\n".to_owned();
     let deletes = journal.filter(|_| story.sweep_first);
+    // Until this command ends, no watch can start and write the file again.
+    let _held;
     if let Some(journal) = &deletes {
-        (io.at)(At::Writing);
         let place = Place::new(journal, &live.checked.hash, live.manifest.nodes.len());
-        let _held = place.lock().map_err(|reason| {
+        _held = place.lock().map_err(|reason| {
             format!("{reason}. End that watch and run this again. The rotation is not complete, and nothing was deleted")
         })?;
         place.delete().map_err(|reason| format!("{reason}. The rotation is not complete"))?;
@@ -449,25 +563,35 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
             .into();
     }
     (io.at)(At::Writing);
-    let successor = next.as_ref().map(|(named, _)| named.clone()).or(story.successor);
+    let successor = next.as_ref().map(|(named, _)| named.clone()).or(story.successor.clone());
     let missing = successor.is_none();
     let step = Step::Complete {
         time: io.clock.wall(),
-        manifest_hash: live.manifest.manifest_hash.clone(),
+        manifest_hash: hash.clone(),
         height,
-        escape_txid: swept.map(|sweep| sweep.escape_txid.clone()),
-        swept: swept.map(|sweep| sweep.coins.clone()).unwrap_or_default(),
+        escape_txid: swept.as_ref().filter(|swept| swept.shown).map(|swept| swept.sweep.escape_txid.clone()),
+        swept: swept.as_ref().map(|swept| swept.sweep.coins.clone()).unwrap_or_default(),
         left,
         burned: keys(&live).into_iter().map(|(name, key)| (name, hex::encode(key))).collect(),
+        wallets: wallet_keys(&live)?,
         successor,
         watch_file_deleted: deletes.is_some(),
     };
     record::append(file, &step).map_err(|error| format!("--record cannot be written: {error}. Run this again"))?;
 
-    let mut text = match swept {
-        Some(sweep) => format!(
-            "At height {height} all {} coin(s) of the sweep are spent on the confirmed chain. Its Escape is {}. \
-             Look in the escape wallet for what arrived\n",
+    let mut text = match &swept {
+        Some(Settled { sweep, shown: true }) => format!(
+            "At height {height} all {} coin(s) of the sweep are spent on the confirmed chain. Its Escape {} is \
+             confirmed. Look in the escape wallet for what arrived\n",
+            sweep.coins.len(),
+            sweep.escape_txid
+        ),
+        Some(Settled { sweep, shown: false }) => format!(
+            "At height {height} all {} coin(s) of the last sweep are spent on the confirmed chain. THE CHAIN DOES NOT \
+             SHOW THE ESCAPE {}. Its output can be spent already, which a child of the escape wallet does at once. Or \
+             another transaction took the coins, and then your PIN can have been the first one and THE VAULT CAN STILL \
+             BE OPEN. Look in the escape wallet, and ask every guardian's /healthz for the Lockdown with `status`, \
+             before you end the watch for good\n",
             sweep.coins.len(),
             sweep.escape_txid
         ),
@@ -475,14 +599,17 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     };
     text += &watched;
     text += next.as_ref().map_or("", |(_, check)| check);
-    if missing {
-        text += "The next vault is not in --record. Make it, then run this again with --successor.\n";
-    }
     if !chain.inventory.coins.is_empty() {
         text += "The old vault still holds coins. If it is locked down, only Recovery moves them:\n";
         text += &chain.report(&BTreeSet::new(), None);
     }
     text += DUTIES;
+    text += if missing {
+        "This step is done and in --record. THE ROTATION IS NOT COMPLETE before the next vault exists. Make it, then \
+         run this again with --successor.\n"
+    } else {
+        "The rotation is in --record. This program did not look whether the next vault holds coins: see `balance`.\n"
+    };
     say(io.out, &text)
 }
 
@@ -495,7 +622,6 @@ What is yours to do:
 - Never use a key of the old vault again. --record lists them.
 - Choose both PINs of the next vault anew. Neither may be one of the old PINs, not even with the two swapped, and
   neither may belong to any other vault. No program checks this.
-the rotation is complete and is in --record
 ";
 
 #[cfg(test)]

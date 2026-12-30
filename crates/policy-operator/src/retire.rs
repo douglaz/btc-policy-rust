@@ -1,10 +1,12 @@
 //! `retire plan` (`OPR-93`): the ways out of a vault with their limits, and the check of the vault that comes
 //! after it. `rotate` states the same routes and makes the same check.
 
-use crate::recover::{duration, refuse_used_path, say, status, Args, At, Stop};
+use crate::recover::{duration, refuse_used_path, say, status, Args, At, Stop, COERCED};
 use crate::rev5::{check_backup, create_file};
 use crate::submit::{Io, Live};
+use policy_btc::rev5::{key_trails, Place};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -22,7 +24,8 @@ It prints the three ways out of the vault, each with its limits. No way moves th
 
 --balance    the vault's coins in satoshis, as `balance` shows them. Hot spends are then estimated
 --successor  the sealed folder of the next vault. It is refused on another network, with a shorter recovery
-             timelock, with fewer guardians or a lower threshold, and with any key that this vault uses
+             timelock, with fewer guardians or a lower threshold, and with any key that this vault uses, those
+             of its Hot and escape wallets included. Only the same wallet in the same place may come back
 --record     a new file that gets the plan and the check, for your audit
 
 `rotate` moves the coins.
@@ -37,7 +40,7 @@ pub fn retire(args: &[OsString], io: &mut Io<'_>) -> u8 {
 
 fn command(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     if args.iter().any(|arg| arg == "--help") {
-        return say(io.out, &format!("{USAGE}{HELP}"));
+        return say(io.out, &format!("{USAGE}{HELP}{COERCED}"));
     }
     match args.split_first() {
         Some((name, rest)) if name == "plan" => plan(rest, io),
@@ -127,6 +130,18 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
 pub(crate) fn routes(live: &Live, balance: Option<u64>) -> String {
     let manifest = &live.manifest;
     let (t, n) = (manifest.t, manifest.n);
+    let recovery = format!(
+        "Recovery with two of the three recovery keys, without any guardian. Each coin has to wait {} of chain time \
+         after its confirmation. Everybody can see on the chain that it was a Recovery.\n",
+        duration(live.checked.vault.recovery_wait())
+    );
+    if manifest.hot_allowlist.is_empty() {
+        return format!(
+            "One way leads out of this {t}-of-{n} vault, and there is no other:\n1. {recovery}\
+             No Hot spend exists in this vault, because its Hot allowlist is empty. So no sweep exists either: a sweep \
+             is the Escape of a Hot spend. No way moves the whole vault and leaves it in use.\n"
+        );
+    }
     let (each, window, span) = (manifest.hot_max_per_tx, manifest.hot_max_per_window, manifest.hot_window_secs);
     let estimate = match balance {
         None => "   The number of spends and windows follows from the balance.\n".into(),
@@ -143,18 +158,16 @@ pub(crate) fn routes(live: &Live, balance: Option<u64>) -> String {
     };
     format!(
         "Three ways lead out of this {t}-of-{n} vault, and there is no other:\n\
-         1. Hot spends. The vault stays in use. Each needs the user key, the first PIN and {t} guardians that are not \
-         locked down. Each pays a sealed hot address, and takes {each} sat with its fee at most. Every guardian \
+         1. Hot spends. The vault stays in use, and they never empty it: each leaves change. Each needs the \
+         user key, the first PIN and {t} guardians that are not locked down. Each pays a sealed hot address, and takes {each} sat with its fee at most. Every guardian \
          allows {window} sat in {span} s.\n{estimate}\
          2. The sweep: the Escape of a spend under the second PIN. It needs the user key and {t} such guardians, and \
          pays the sealed escape wallet at least {}% of what the vault holds. It ends the vault: the guardians lock \
          down for good, and nothing takes it back. It moves only the coins that its spend names.\n\
-         3. Recovery with two of the three recovery keys, without any guardian. Each coin has to wait {} of chain \
-         time after its confirmation. Everybody can see on the chain that it was a Recovery.\n\
+         3. {recovery}\
          No way moves the whole vault and leaves it in use. With fewer than {t} guardians that sign, only Recovery \
          is left for a new transaction.\n",
         manifest.escape_coverage_pct,
-        duration(live.checked.vault.recovery_wait()),
     )
 }
 
@@ -173,6 +186,53 @@ pub(crate) fn keys(live: &Live) -> Vec<(String, [u8; 33])> {
     all.extend(several("signing key of guardian", &checked.signing_keys));
     all.extend(several("channel key of guardian", &checked.channel_keys));
     all
+}
+
+/// A Hot wallet or the escape wallet of a vault.
+struct Wallet<'a> {
+    /// `Hot` or `escape`.
+    kind: &'static str,
+    name: String,
+    descriptor: &'a str,
+    /// The keys as the descriptor writes them.
+    expressions: Vec<String>,
+    /// The keys that its addresses use, at every index that the vault allows.
+    keys: Vec<[u8; 33]>,
+}
+
+fn wallets(live: &Live) -> Result<Vec<Wallet<'_>>, String> {
+    let manifest = &live.manifest;
+    let hot = manifest.hot_allowlist.iter().enumerate();
+    let hot = hot.map(|(index, text)| ("Hot", format!("Hot wallet {index}"), text));
+    let all = hot.chain([("escape", "escape wallet".to_owned(), &manifest.escape_descriptor)]);
+    let wallets = all.map(|(kind, name, descriptor)| {
+        let trails = key_trails(descriptor, manifest.network == "bitcoin", manifest.max_derivation_index)?;
+        let mut keys = Vec::new();
+        for trail in &trails {
+            // A key above the last step signs nothing.
+            let step = |place: &Place| match place {
+                Place::Supplied => 0,
+                Place::Ancestor { steps, .. } => *steps,
+                Place::Child { .. } => usize::MAX,
+            };
+            let last = trail.keys.iter().map(|(place, _)| step(place)).max();
+            keys.extend(trail.keys.iter().filter(|(place, _)| Some(step(place)) == last).map(|(_, key)| *key));
+        }
+        Ok(Wallet {
+            kind,
+            name,
+            descriptor,
+            expressions: trails.into_iter().map(|trail| trail.expression).collect(),
+            keys,
+        })
+    });
+    wallets.collect()
+}
+
+/// The keys of a vault's Hot and escape wallets as their descriptors write them. They stay in use where the
+/// next vault has the same wallet.
+pub(crate) fn wallet_keys(live: &Live) -> Result<BTreeMap<String, Vec<String>>, String> {
+    Ok(wallets(live)?.into_iter().map(|wallet| (wallet.name, wallet.expressions)).collect())
 }
 
 /// Check the vault that comes after this one (`OPS-59` steps 1 and 4). Returns its name and what was checked.
@@ -196,14 +256,38 @@ pub(crate) fn successor(old: &Live, folder: &Path) -> Result<(Named, String), St
         return Err(refused(format!("it is a {}-of-{} vault, and this one is {}-of-{}", is.t, is.n, was.t, was.n)));
     }
     let (used, fresh) = (keys(old), keys(&new));
-    for (name, key) in &fresh {
-        if let Some((before, _)) = used.iter().find(|(_, known)| known == key) {
+    let (before, after) = (wallets(old)?, wallets(&new).map_err(refused)?);
+    // Every key of one vault, each with the wallet that has it.
+    let all = |keys: &[(String, [u8; 33])], wallets: &[Wallet]| {
+        let named = |(at, wallet): (usize, &Wallet)| {
+            let name = format!("{} key", wallet.name);
+            wallet.keys.iter().map(|key| (*key, (name.clone(), Some(at)))).collect::<Vec<_>>()
+        };
+        let own = keys.iter().map(|(name, key)| (*key, (name.clone(), None)));
+        own.chain(wallets.iter().enumerate().flat_map(named)).collect::<Vec<_>>()
+    };
+    let mut known: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (key, holder) in all(&used, &before) {
+        known.entry(key).or_default().push(holder);
+    }
+    // The next vault may pay the same Hot wallet or the same escape wallet.
+    let kept = |was: Option<usize>, is: Option<usize>| {
+        let (Some(was), Some(is)) = (was, is) else { return false };
+        (before[was].kind, before[was].descriptor) == (after[is].kind, after[is].descriptor)
+    };
+    for (key, (name, at)) in all(&fresh, &after) {
+        if let Some((before, _)) = known.get(&key).into_iter().flatten().find(|(_, was)| !kept(*was, at)) {
             return Err(refused(format!("its {name} is the {before} of this vault. A new vault takes new keys alone")));
         }
     }
+    let same = (0..after.len()).filter(|is| (0..before.len()).any(|was| kept(Some(was), Some(*is))));
+    let same: Vec<_> = same.map(|is| after[is].name.as_str()).collect();
+    let same = match same.join(" and ") {
+        none if none.is_empty() => ", nor does one of its Hot and escape wallets".into(),
+        same => format!(". The keys of its {same} are not compared, because this vault has the same wallet"),
+    };
     let check = format!(
-        "successor: vault {}, {}-of-{}, recovery timelock {}. None of its {} keys belongs to this vault. The keys of \
-         its escape and hot wallets are not compared\n",
+        "successor: vault {}, {}-of-{}, recovery timelock {}. None of its {} keys belongs to this vault{same}\n",
         is.wallet_id,
         is.t,
         is.n,

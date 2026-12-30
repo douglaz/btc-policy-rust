@@ -526,12 +526,12 @@ fn live_bitcoind_the_operator_retires_a_vault() {
     let text = std::fs::read_to_string(&record).unwrap();
     let steps: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     let names: Vec<_> = steps.iter().map(|step| step["step"].as_str().unwrap()).collect();
-    assert_eq!(names, ["plan", "sweep", "complete"]);
+    assert_eq!(names, ["plan", "sweep", "look", "look", "complete"]);
     let coins: Vec<_> = [10_000_000, 5_000_000].into_iter().zip(&office.coins).collect();
     let coins: Value = coins.iter().map(|(amount, (txid, vout))| (format!("{txid}:{vout}"), json!(amount))).collect();
-    assert_eq!((&steps[0]["coins"], &steps[1]["coins"]), (&coins, &coins));
-    assert_eq!((&steps[1]["payment_txid"], &steps[2]["escape_txid"]), (&json!(payment), &json!(escape)));
-    assert_eq!(steps[2]["left"], json!({format!("{late}:{vout}"): 2_000_000}));
+    assert!([&steps[0]["coins"], &steps[1]["coins"], &steps[1]["vault"], &steps[2]["coins"]].iter().all(|kept| **kept == coins));
+    assert_eq!((&steps[1]["payment_txid"], &steps[4]["escape_txid"]), (&json!(payment), &json!(escape)));
+    assert_eq!(steps[4]["left"], json!({format!("{late}:{vout}"): 2_000_000}));
     let arrived = core.call("escape", "getbalances", json!([]))["mine"]["trusted"].as_f64().unwrap();
     assert!((0.149..0.15).contains(&arrived), "{arrived}");
 }

@@ -2,7 +2,7 @@
 
 use crate::notice::{help, notice};
 use crate::record::same_file;
-use crate::recover::{refuse_used_path, say, status, with_reader, Args, At, Core, Stop};
+use crate::recover::{refuse_used_path, say, status, with_reader, Args, At, Core, Stop, COERCED};
 use crate::rev5::publish;
 use crate::submit::{
     approve, deliver, read_psbt, settle, Approved, Expiry, Io, Live, Outcome, Reports, Route,
@@ -334,7 +334,7 @@ struct Members {
 
 fn resend(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     if args.iter().any(|arg| arg == "--help") {
-        return say(io.out, &format!("{FREEZE}{FREEZE_HELP}"));
+        return say(io.out, &format!("{FREEZE}{FREEZE_HELP}{COERCED}"));
     }
     let args = Args::read(args, &[&ROUTE[..], &["--request"]].concat(), "")?;
     let route = Route::parse(&args)?;

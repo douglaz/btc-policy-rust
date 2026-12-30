@@ -74,7 +74,10 @@ read. The scan of a public chain can take long. You can stop it at any time.
 
 A vault that this program's live commands cannot operate, such as one of an older revision, also
 leaves this way as each coin matures. It cannot be rotated.
+";
 
+/// The end of the help of every incident command (`OPR-76`).
+pub(crate) const COERCED: &str = "
 If you were coerced, follow this order (OPS-11 to OPS-16). First cut the power of the coordinator.
 Do nothing while you may still be captive. Once you are safe, verify Lockdown with /healthz of every
 guardian and with nothing else. Do not send anything through a relay that may be hostile.
@@ -154,7 +157,7 @@ fn command(
         .split_first()
         .ok_or_else(|| usage("recover needs plan or finalize"))?;
     if name == "--help" || rest.iter().any(|arg| arg == "--help") {
-        return say(out, &format!("{USAGE}{HELP}"));
+        return say(out, &format!("{USAGE}{HELP}{COERCED}"));
     }
     let plan = match name.to_str() {
         Some("plan") => true,

@@ -4,7 +4,7 @@
 //! These commands run beside the escape wallet and never on the coordinator's machine. The keys of the child
 //! stay in the wallet of Bitcoin Core.
 
-use crate::recover::{refuse_used_path, say, status, Args, At, Stop};
+use crate::recover::{refuse_used_path, say, status, Args, At, Stop, COERCED};
 use crate::rev5::{create_secret, publish};
 use crate::status::positive;
 use crate::submit::{Io, Live, KEY_FILE};
@@ -89,7 +89,7 @@ pub fn escape_wallet(args: &[OsString], io: &mut Io<'_>) -> u8 {
 
 fn command(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     if args.iter().any(|arg| arg == "--help") {
-        return say(io.out, &format!("{USAGE}{HELP}"));
+        return say(io.out, &format!("{USAGE}{HELP}{COERCED}"));
     }
     let words = args.split_first().map(|(name, rest)| (name.to_str(), rest));
     match words {
@@ -489,7 +489,8 @@ impl Wallet {
         // A guardian can state any fee, and Bitcoin Core tells the true one once it has the package. If that is
         // lower, the second round pays for it.
         for _ in 0..2 {
-            let enough = |child: &Child, paid| due(parent, paid, rate, child.tx.vsize()).is_some_and(|due| due <= child.fee);
+            let owed = |child: &Child, paid| due(parent, paid, rate, child.tx.vsize());
+            let enough = |child: &Child, paid| owed(child, paid).is_some_and(|due| due <= child.fee);
             let child = match &known {
                 Some(known) if enough(&known.child, paid) => known.child.clone(),
                 _ => self.child(parent, paid, &coins, rate, known.as_ref().map(|known| known.child.fee))?,

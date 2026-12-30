@@ -6,6 +6,7 @@ use base64::Engine;
 use crate::backup::backup;
 use crate::copies::copies;
 use crate::delivery::tests::Held;
+use crate::escape_wallet::escape_wallet;
 use crate::recover::tests::{decode, run_all, serve, unsigned, Deposit, Fault, TIP, TO};
 use crate::refresh::refresh;
 use crate::retire::retire;
@@ -62,6 +63,8 @@ pub(crate) struct Desk {
     read: Arc<Mutex<Reads>>,
     pub(crate) seen: Arc<Mutex<Vec<Seen>>>,
     pub(crate) clock: Held,
+    /// What happens each time a command says where it is.
+    pub(crate) step: Mutex<Box<dyn Fn() + Send>>,
 }
 
 impl Drop for Desk {
@@ -226,6 +229,7 @@ impl Desk {
             read: Arc::new(Mutex::new(silent)),
             seen,
             clock: Held::new(),
+            step: Mutex::new(Box::new(|| ())),
         };
         for (node, listener) in listeners.into_iter().enumerate() {
             desk.guard(node, listener);
@@ -321,6 +325,7 @@ impl Desk {
             "backup" => (2, if args[1] == "verify" { &[][..] } else { &shared[..2] }),
             "test-sign" | "status" | "pending" | "watch" => (1, &shared[..2]),
             "retire" => (2, &shared[..2]),
+            "escape-wallet" => (1, &[][..]),
             _ => (2, &shared[..]),
         };
         let own = args[words..].iter().chain(shared);
@@ -333,7 +338,7 @@ impl Desk {
             input: input.as_fd(),
             out: &mut Closing(&mut out, closes.0),
             err: &mut Closing(&mut err, closes.1),
-            at: &|_| (),
+            at: &|_| (*self.step.lock().unwrap())(),
             clock: &self.clock,
         };
         let status = match args[0] {
@@ -341,6 +346,7 @@ impl Desk {
             "backup" => backup(&given, &mut io),
             "refresh" => refresh(&given, &mut io),
             "retire" => retire(&given, &mut io),
+            "escape-wallet" => escape_wallet(&given, &mut io),
             "rotate" => rotate(&given, &mut io),
             "test-sign" => test_sign(&given, &mut io),
             "status" => status(&given, &mut io),

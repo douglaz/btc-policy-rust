@@ -160,7 +160,7 @@ pub(crate) const ROUTE: [&str; 7] = [
 pub(crate) struct Route {
     pub(crate) sealed: PathBuf,
     key: PathBuf,
-    core: Core,
+    pub(crate) core: Core,
     pub(crate) journal: PathBuf,
     first: usize,
     grace: u64,
@@ -218,8 +218,8 @@ pub(crate) struct Approved {
     txids: Vec<String>,
     /// The output that the watch looks for. It pays the vault.
     seen: Seen,
-    /// The only output of a Spend's Escape.
-    escape: Option<TxOut>,
+    /// The output of a Spend's Escape that pays the escape wallet, and its place.
+    escape: Option<(u32, TxOut)>,
 }
 
 /// An output of one of the transactions.
@@ -233,10 +233,10 @@ struct Seen {
 impl Approved {
     /// Watch for the Escape and not for the payment: this Spend is a sweep (`OPR-66`).
     pub(crate) fn for_its_escape(mut self) -> Self {
-        if let Some(output) = self.escape.take() {
+        if let Some((vout, output)) = self.escape.take() {
             self.seen = Seen {
                 member: 1,
-                vout: 0,
+                vout,
                 output,
                 pays: "to the sealed escape wallet",
             };
@@ -253,7 +253,10 @@ pub(crate) fn approve(live: &Live, group: Group, io: &mut Io<'_>) -> Result<Appr
     let txids = group.0.iter().map(|member| member.spend.tx.txid_display_hex()).collect();
     let vout = u32::from(group.0.len() == 2);
     let outputs = &group.0[0].spend.tx.outputs;
-    let escape = group.0.get(1).and_then(|escape| escape.spend.tx.outputs.first().cloned());
+    // An Escape can also pay the vault, in any order (`CHN-30`).
+    let pays = |(_, output): &(u32, &TxOut)| live.checked.escape.contains(&output.script_pubkey);
+    let escape = group.0.get(1).and_then(|escape| (0..).zip(&escape.spend.tx.outputs).find(pays));
+    let escape = escape.map(|(vout, output)| (vout, output.clone()));
     let output = outputs
         .get(vout as usize)
         .filter(|output| output.script_pubkey == vault.script_pubkey)
