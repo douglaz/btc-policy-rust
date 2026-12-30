@@ -4,7 +4,8 @@
 use super::*;
 use policy_btc::address::address_of;
 use policy_operator::backup::backup;
-use policy_operator::delivery::Clock;
+use policy_operator::delivery::{Clock, Monotonic};
+use policy_operator::escape_wallet::escape_wallet;
 use policy_operator::refresh::refresh;
 use policy_operator::sign::test_sign;
 use policy_operator::spend::{freeze, spend};
@@ -56,7 +57,12 @@ struct Office {
 impl Office {
     /// Five guardians of which `live` run, and a vault with these confirmed coins.
     fn open(live: usize, coins: &[f64]) -> Option<Self> {
-        let core = live_core()?;
+        Self::open_at(RELAY_FEE, live, coins)
+    }
+
+    /// The same where Bitcoin Core relays nothing below this fee.
+    fn open_at(relay_fee: f64, live: usize, coins: &[f64]) -> Option<Self> {
+        let core = live_core_at(relay_fee)?;
         core.mine(101);
         core.call("", "createwallet", json!(["escape"]));
         let held = core.call("escape", "listdescriptors", json!([]))["descriptors"].take();
@@ -80,6 +86,7 @@ impl Office {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         };
         private("cookie", &format!("{CORE_USER}:{CORE_PASSWORD}"));
+        private("credential", &hex::encode([0x5a; 32]));
         private("key", &hex::encode(office.federation.coordinator.secret_bytes()));
         for (index, key) in office.federation.cold.iter().enumerate() {
             private(&format!("cold-{index}"), &hex::encode(key.secret_bytes()));
@@ -400,4 +407,69 @@ fn live_bitcoind_the_operator_proves_a_backup() {
     core.mine(12);
     let verdict = core.call("", "testmempoolaccept", json!([[hex::encode(tx.serialize_wire())]]));
     assert_eq!(verdict[0]["reject-reason"], "missing-inputs", "{verdict}");
+}
+
+/// Each write to the output of a command that runs in another thread.
+struct Lines(mpsc::Sender<String>);
+
+impl Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let gone = |_| std::io::ErrorKind::BrokenPipe;
+        self.0.send(String::from_utf8_lossy(bytes).into()).map_err(gone)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `OPR-86` and `DUR-37`: fees rose, and an Escape that Bitcoin Core refuses by itself reaches the escape wallet,
+/// which pays for it.
+#[test]
+fn live_bitcoind_an_escape_below_the_floor_gets_a_child() {
+    let endpoint = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    OPERATOR.replace(Some(json!({"recipient": 7, "endpoint": endpoint.to_string()})));
+    let Some(office) = Office::open_at(0.0002, 5, &[0.1]) else { return };
+    let [sealed, cookie, credential] = ["assembly/sealed", "cookie", "credential"].map(|name| office.path(name));
+    let args = [
+        "serve", "--sealed", &sealed, "--credential", &credential, "--core", &office.core.address, "--core-auth",
+        &cookie, "--wallet", "escape", "--package-feerate", "5", "--max-child-fee", "50000",
+    ];
+    let args: Vec<_> = args.iter().map(OsString::from).collect();
+    let (tell, lines) = mpsc::channel();
+    // It waits for the next guardian until this test ends.
+    thread::spawn(move || {
+        let (input, _keys) = std::io::pipe().unwrap();
+        let mut io = Io {
+            input: input.as_fd(),
+            out: &mut Lines(tell),
+            err: &mut std::io::stderr(),
+            at: &|_| (),
+            clock: &Monotonic,
+        };
+        escape_wallet(&args, &mut io)
+    });
+    let event = |name: &str| {
+        let events = std::iter::from_fn(|| lines.recv_timeout(Duration::from_secs(60)).ok());
+        let mut events = events.map(|line| serde_json::from_str::<Value>(&line).unwrap());
+        events.find(|event| event["event"] == name).unwrap()
+    };
+    event("serving");
+    let coin = (office.coins[0].0.as_str(), office.coins[0].1, 10_000_000);
+    let (reply, escape) = office.federation.spend(coin, DURESS_PIN, 2 * HOT_FEE, 100);
+    assert!(reply["accepted"].is_object(), "{reply}");
+    let package = event("package");
+    assert_eq!((&package["parent"], &package["receipt"]), (&json!(escape), &json!(true)));
+    let child = package["child"].as_str().unwrap();
+    let entry = office.core.call("", "getmempoolentry", json!([child]));
+    assert_eq!(entry["depends"], json!([escape]));
+    // The floor of Bitcoin Core, and not the lower rate that the command was given.
+    let (size, fees) = (entry["ancestorsize"].as_u64().unwrap(), entry["fees"]["ancestor"].as_f64().unwrap());
+    let rate = fees * 1e8 / size as f64;
+    assert!((20.0..20.1).contains(&rate), "{rate}");
+    office.core.mine(1);
+    assert!(office.pool().is_empty());
+    let kept = office.core.call("escape", "getbalances", json!([]))["mine"]["trusted"].as_f64().unwrap();
+    assert!(kept > 0.0999, "{kept}");
 }

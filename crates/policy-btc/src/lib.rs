@@ -18,7 +18,6 @@ mod scripted;
 pub mod signer;
 pub mod tx;
 pub mod descriptor;
-pub mod escape;
 pub mod vault_script;
 pub mod view;
 pub mod wallet;
@@ -819,8 +818,8 @@ pub fn ended_reply(raw: &[u8]) -> (Option<u16>, Option<&[u8]>) {
     (Some(status), body)
 }
 
-/// The one content-length of a header block, if it has any.
-fn content_length(headers: &[u8]) -> Result<Option<usize>, &'static str> {
+/// The one content-length of a header block after its first line, if it has any.
+pub fn content_length(headers: &[u8]) -> Result<Option<usize>, &'static str> {
     let headers = std::str::from_utf8(headers).map_err(|_| "invalid HTTP headers")?;
     let mut length = None;
     for line in headers.split("\r\n").skip(1) {

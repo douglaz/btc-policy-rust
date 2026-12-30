@@ -53,7 +53,9 @@ pub(crate) struct Desk {
     pub(crate) live: Live,
     pub(crate) core: String,
     pub(crate) fault: Arc<Mutex<Fault>>,
-    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    pub(crate) calls: Arc<Mutex<Vec<(String, Value)>>>,
+    /// The channel keys of the guardians.
+    pub(crate) channels: Vec<Key>,
     answer: Arc<Mutex<Answer>>,
     read: Arc<Mutex<Reads>>,
     pub(crate) seen: Arc<Mutex<Vec<Seen>>>,
@@ -217,6 +219,7 @@ impl Desk {
             core,
             fault,
             calls,
+            channels: members.iter().map(|(key, _)| key.channel_key().unwrap()).collect(),
             answer,
             read: Arc::new(Mutex::new(silent)),
             seen,

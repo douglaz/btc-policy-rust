@@ -1,4 +1,4 @@
-//! The node's side of the escape-operator exchange (`WIR-41`).
+//! The escape-operator exchange (`WIR-41`): the node's side of it, and the escape wallet's.
 
 use super::OperatorLink;
 use crate::object_only;
@@ -7,6 +7,7 @@ use policy_btc::rev5::hex_bytes;
 use policy_crypto::rev5::random;
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
+use std::borrow::Cow;
 use zeroize::Zeroizing;
 
 /// The finalized Escape an export carries.
@@ -25,14 +26,15 @@ pub enum Delivery {
     Unknown,
 }
 
-/// One parent on one connection. The answer is empty until the escape operator has proved itself.
+/// One parent on one connection. On the node's side the answer is empty until the escape operator has proved
+/// itself.
 #[derive(Serialize)]
 pub struct Session<'a> {
     #[serde(skip)]
     link: &'a OperatorLink,
     wallet_id: &'a str,
     recipient: u32,
-    txid: &'a str,
+    txid: Cow<'a, str>,
     challenge: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     answer: String,
@@ -51,7 +53,31 @@ struct Received {
     receipt: String,
 }
 
-object_only!(Opened, Received);
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Asked {
+    wallet_id: String,
+    recipient: u32,
+    txid: String,
+    challenge: String,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Exported {
+    wallet_id: String,
+    recipient: u32,
+    txid: String,
+    challenge: String,
+    answer: String,
+    proof: String,
+    vsize: u64,
+    fee: u64,
+    outputs: Vec<(usize, u64)>,
+    hex: String,
+}
+
+object_only!(Opened, Received, Asked, Exported);
 
 impl<'a> Session<'a> {
     pub fn new(link: &'a OperatorLink, wallet_id: &'a str, txid: &'a str) -> Result<Self, String> {
@@ -59,7 +85,7 @@ impl<'a> Session<'a> {
             link,
             wallet_id,
             recipient: link.recipient,
-            txid,
+            txid: txid.into(),
             challenge: hex::encode(random::<32>()?),
             answer: String::new(),
         })
@@ -117,7 +143,7 @@ impl<'a> Session<'a> {
         Zeroizing::new(
             serde_json::to_vec(&Export {
                 session: self,
-                proof: hex::encode(self.mac("node").finalize().into_bytes()),
+                proof: self.proof("node"),
                 vsize: parent.vsize,
                 fee: parent.fee,
                 outputs: &parent.outputs,
@@ -136,6 +162,70 @@ impl<'a> Session<'a> {
             Some(_) => Delivery::Refused,
             None => Delivery::Unknown,
         }
+    }
+}
+
+/// The escape wallet's side.
+impl<'a> Session<'a> {
+    /// The session that a node asks for, under a fresh answer. Nothing if it is for another vault or recipient,
+    /// or is not in the pinned form.
+    pub fn accept(
+        link: &'a OperatorLink,
+        wallet_id: &'a str,
+        body: &[u8],
+    ) -> Result<Option<Self>, String> {
+        let asked = serde_json::from_slice::<Asked>(body).ok().filter(|asked| {
+            asked.wallet_id == wallet_id
+                && asked.recipient == link.recipient
+                && hex_bytes::<32>(&asked.txid).is_ok()
+                && hex_bytes::<32>(&asked.challenge).is_ok()
+        });
+        let Some(Asked {
+            txid, challenge, ..
+        }) = asked
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            link,
+            wallet_id,
+            recipient: link.recipient,
+            txid: txid.into(),
+            challenge,
+            answer: hex::encode(random::<32>()?),
+        }))
+    }
+
+    fn proof(&self, role: &str) -> String {
+        hex::encode(self.mac(role).finalize().into_bytes())
+    }
+
+    /// The body that proves the escape wallet to the node.
+    pub fn answered(&self) -> String {
+        let (answer, proof) = (&self.answer, self.proof("listener"));
+        format!(r#"{{"answer":"{answer}","proof":"{proof}"}}"#)
+    }
+
+    /// The txid and the parent of an export that a node proved over this session's values, and the body that
+    /// tells it of the delivery. The session ends here, so its answer is good for one export at most.
+    pub fn received(self, body: &[u8]) -> Option<(String, Parent, String)> {
+        let export: Exported = serde_json::from_slice(body).ok()?;
+        let same = export.wallet_id == self.wallet_id
+            && export.recipient == self.recipient
+            && export.txid == self.txid
+            && export.challenge == self.challenge
+            && export.answer == self.answer;
+        if !same || !self.proven("node", &export.proof) {
+            return None;
+        }
+        let receipt = format!(r#"{{"receipt":"{}"}}"#, self.proof("receipt"));
+        let parent = Parent {
+            vsize: export.vsize,
+            fee: export.fee,
+            outputs: export.outputs,
+            hex: export.hex,
+        };
+        Some((export.txid, parent, receipt))
     }
 }
 
@@ -181,5 +271,58 @@ mod tests {
         assert_eq!(session.delivery(receipt(node)), Delivery::Unknown);
         assert_eq!(session.delivery(Some((403, vec![]))), Delivery::Refused);
         assert_eq!(session.delivery(None), Delivery::Unknown);
+    }
+
+    #[test]
+    fn the_escape_wallet_takes_one_proved_export_of_its_own_session() {
+        let link = |credential| OperatorLink {
+            recipient: 7,
+            endpoint: String::new(),
+            credential: Zeroizing::new([credential; 32]),
+            tls_key: None,
+        };
+        let (link, stranger) = (link(1), link(2));
+        let (wallet, txid) = ("22".repeat(32), "a1".repeat(32));
+        let accept = |body: &[u8]| Session::accept(&link, &wallet, body).unwrap();
+        let open = |link| {
+            let mut node = Session::new(link, &wallet, &txid).unwrap();
+            let held = accept(&node.request()).unwrap();
+            let opened = node.open(200, held.answered().as_bytes());
+            (node, held, opened)
+        };
+        let parent = Parent {
+            vsize: 200,
+            fee: 100,
+            outputs: vec![(1, 5_000)],
+            hex: "00".into(),
+        };
+        let (node, held, opened) = open(&link);
+        assert!(opened);
+        let export = node.export(&parent);
+        let (named, taken, receipt) = held.received(&export).unwrap();
+        assert_eq!((named, taken.outputs, taken.fee), (txid.clone(), vec![(1, 5_000)], 100));
+        assert_eq!(node.delivery(Some((200, receipt.into()))), Delivery::Delivered);
+
+        // The same export on another connection, and one from a node with another credential.
+        assert!(open(&link).1.received(&export).is_none());
+        let (node, held, opened) = open(&stranger);
+        assert!(!opened && held.received(&node.export(&parent)).is_none());
+        // A value that the proof covers and that differs from the session.
+        let (node, held, _) = open(&link);
+        let text = String::from_utf8(node.export(&parent).to_vec()).unwrap();
+        assert!(held.received(text.replace(&txid, &"a2".repeat(32)).as_bytes()).is_none());
+
+        let node = Session::new(&link, &wallet, &txid).unwrap();
+        let good = String::from_utf8(node.request()).unwrap();
+        assert!(accept(good.as_bytes()).is_some());
+        for (from, to) in [
+            (wallet.as_str(), "23".repeat(32)),
+            ("\"recipient\":7", "\"recipient\":8".into()),
+            (&txid, "A1".repeat(32)),
+            (&node.challenge, "66".into()),
+            ("{", "{\"more\":1,".into()),
+        ] {
+            assert!(accept(good.replacen(from, &to, 1).as_bytes()).is_none(), "{to}");
+        }
     }
 }

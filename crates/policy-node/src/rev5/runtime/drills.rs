@@ -31,9 +31,11 @@ thread_local! {
     static LONGER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Added to the hold of those federations alone.
     static HOLD_LONGER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The guardians of the federations that this test prepares.
     /// The escape descriptor of the next federation, for a wallet that the test holds.
     static ESCAPE: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+    /// The public table of an escape operator that every guardian of the next federation gets.
+    static OPERATOR: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+    /// The guardians of the federations that this test prepares.
     static GUARDIANS: std::cell::Cell<u16> = const { std::cell::Cell::new(3) };
 }
 const HOT_FEE: u64 = 3000;
@@ -265,7 +267,10 @@ impl Federation {
             spec["escape_descriptor"] = descriptor;
         }
         spec["read_auth"] = json!(false);
-        spec.as_object_mut().unwrap().remove("escape_operator");
+        spec["escape_operator"] = json!(OPERATOR.take());
+        if spec["escape_operator"].is_null() {
+            spec.as_object_mut().unwrap().remove("escape_operator");
+        }
         for (name, value) in [
             ("max_derivation_index", 1),
             ("hold_secs", HOLD + LONGER.get() + HOLD_LONGER.get()),
@@ -298,6 +303,7 @@ impl Federation {
             let hole = "REPLACE-ON-THE-GUARDIAN:base64-of-rpcuser:rpcpassword";
             let auth = STANDARD.encode(format!("{CORE_USER}:{CORE_PASSWORD}"));
             let text = sealed.unwrap().replace(hole, &auth);
+            let text = text.replace(policy_fed::rev5::OPERATOR_PLACEHOLDER, &hex::encode([0x5a; 32]));
             std::fs::write(&config, text).unwrap();
             std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
             let mut ready = setup(&held, &own, &config);

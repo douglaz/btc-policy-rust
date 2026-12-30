@@ -756,3 +756,64 @@ once all of them are signed. A payment takes its two files in one command, and a
 batch. The file of `recover plan` works too: run the command once with each of two recovery keys, one after the
 other, and then `recover finalize`. It asks no Bitcoin Core, so do the checks of
 [section 4](#step-2-two-holders-sign) yourself.
+
+## 9. The escape wallet's machine (`escape-wallet`)
+
+A payment carries one Escape at one fee. If fees rise before it is needed, Bitcoin Core refuses the Escape because it
+pays too little, and a guardian cannot send it. A guardian with an `[escape_operator]` table then gives the Escape to
+the escape wallet, which adds a second transaction, the child, that pays for both. That is what `escape-wallet serve`
+does. It runs on the escape wallet's own machine, with that wallet's own Bitcoin Core 31.0 or later, and **never on the
+coordinator's machine**. Without it an Escape waits for lower fees, and what it does not move leaves only through Recovery.
+
+Make its two secrets before the ceremony:
+
+```bash
+btc-policy-operator-rs escape-wallet init --out escape-wallet
+```
+
+```text
+tls_pubkey_hex 86c329d533c54843354039bb4806ed65d9ba29b4378b2601758e34ea61c634f9
+credential.hex goes to each guardian over a private channel. tls-seed.hex stays on this machine
+```
+
+- The ceremony input names the endpoint, a recipient number of your choice, and this key if the endpoint is on a network:
+  `"escape_operator": {"endpoint": "escape-wallet.example:9100", "recipient": 7, "tls_pubkey_hex": "86c3…"}`.
+- Each guardian writes the credential into `credential_hex` of its own configuration before it starts.
+- `init` never writes over a file. If it failed, remove its folder and run it again.
+
+Then keep this running, with a copy of the sealed folder:
+
+```bash
+btc-policy-operator-rs escape-wallet serve --sealed sealed \
+  --credential escape-wallet/credential.hex --tls-seed escape-wallet/tls-seed.hex \
+  --core 127.0.0.1:8332 --core-auth ~/.bitcoin/.cookie --wallet escape \
+  --package-feerate 20 --max-child-fee 200000
+```
+
+- **The wallet** is the one that `backup verify --escape-wallet` checked. It must be unlocked, because it signs the child
+  when an Escape comes, and nobody is asked then. Its keys stay in Bitcoin Core.
+- **`--package-feerate`** is what the Escape and its child pay together at least. When Bitcoin Core asks for more at the
+  time of an export, the child pays more, up to `--max-child-fee`.
+- **`--max-child-fee`** is a limit in satoshis, and an Escape that needs more is not sent. Choose it for a day with high
+  fees: an Escape of 400 vB with a child of 150 vB needs 110 000 sat at 200 sat/vB.
+- The child spends the Escape's outputs and pays the rest back to the same escape address.
+- `--listen` is for a machine that has another address than the sealed endpoint names, for example behind a router.
+  Without TLS the program listens on this machine alone.
+- If every key of the escape wallet waits for a time lock, the program refuses to start: no child can wait.
+
+It writes one line for each event:
+
+```text
+{"at":1800000000,"endpoint":"192.0.2.7:9100","event":"serving","recipient":7,"tls":true}
+{"at":1800086400,"child":"7d1f…","event":"package","parent":"c04a…","receipt":true}
+```
+
+| Event | What it means |
+|---|---|
+| `session` | A guardian asked and exported nothing. It asks before each attempt, and another guardian may have been faster |
+| `package` | Bitcoin Core took the Escape `parent` and its `child`. Neither has confirmed yet, so look for both on the chain. `receipt` is false if the guardian had gone. It exports again, and gets the same child |
+| `unavailable` | An export came and could not be packaged, for the `reason` given. The guardians try again until the sweep window ends, so repair it at once: unlock the wallet, or start the command again with a higher `--max-child-fee` |
+| `refused` | A caller that is no guardian of this vault, or one with another credential |
+
+An `unavailable` whose reason is that Bitcoin Core did not take the Escape can have a cause that passes: the Escape spends
+the change of a payment that this Bitcoin Core does not know, or a payment that conflicts with it is waiting there.

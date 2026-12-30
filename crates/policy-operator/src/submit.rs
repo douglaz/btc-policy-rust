@@ -15,7 +15,8 @@ use policy_btc::signer::{Group, Policy};
 use policy_crypto::rev5::Key;
 use policy_fed::rev5::wire::Request;
 use policy_fed::rev5::{
-    read_artifact, read_ceremony, read_policy, read_public_bytes, CheckedManifest, GuardianConfig, Manifest,
+    check_template, read_artifact, read_ceremony, read_policy, read_public_bytes, CheckedManifest, GuardianConfig,
+    Manifest, OperatorLink,
 };
 use policy_btc::account::Account;
 use policy_ffi::TxOut;
@@ -88,11 +89,36 @@ impl Live {
         Request::largest_fits(primary, escape, policy_version, max_msg_bytes)
     }
 
+    fn template(&self, index: usize) -> Result<String, String> {
+        read_artifact(&self.folder, &format!("node-{index}.toml"))
+    }
+
+    /// The link to the escape wallet that every sealed template provisions, under the wallet's own credential
+    /// (`MAN-42`, `OPR-91`).
+    pub(crate) fn operator(&self, credential: &Zeroizing<[u8; 32]>) -> Result<OperatorLink, String> {
+        let links = (0..self.manifest.nodes.len()).map(|index| {
+            let named = |reason: &str| format!("node-{index}.toml: {reason}");
+            let text = self.template(index)?;
+            check_template(&text, &self.manifest, index as u16).map_err(|reason| named(&reason))?;
+            let link = GuardianConfig::parse(&text)?.operator_template(credential.clone());
+            link.map_err(named)?.ok_or_else(|| named("it provisions no escape operator"))
+        });
+        let mut links = links.collect::<Result<Vec<_>, String>>()?;
+        let link = links.swap_remove(0);
+        let same = |other: &OperatorLink| {
+            (other.recipient, &other.endpoint, other.tls_key) == (link.recipient, &link.endpoint, link.tls_key)
+        };
+        if !links.iter().all(same) {
+            return Err("the sealed templates do not agree on the escape operator".into());
+        }
+        Ok(link)
+    }
+
     /// What `OPR-47` has to say of a short watch grace. A guardian can be configured in another way than
     /// its sealed template, so this refuses nothing.
     pub(crate) fn short_grace(&self, grace: u64) -> Option<String> {
         let slack = (0..self.manifest.nodes.len()).filter_map(|index| {
-            let text = read_artifact(&self.folder, &format!("node-{index}.toml")).ok()?;
+            let text = self.template(index).ok()?;
             GuardianConfig::parse(&text).ok().map(|config| config.combine_slack())
         });
         let longest = slack.max()?;

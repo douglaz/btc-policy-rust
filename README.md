@@ -35,6 +35,9 @@ must not be authorized again. A hardware signer can sign for a vault whose cerem
 hold with your own record. `watch` does it on a timer and runs your own program for each alarm. The
 [operator guide](docs/operator-guide.md#2-fleet-health) says what to do about each finding.
 
+`btc-policy-operator-rs escape-wallet` runs beside the escape wallet. It pays for an Escape whose own fee has become
+[too low to be sent](docs/operator-guide.md#9-the-escape-wallets-machine-escape-wallet).
+
 If the guardians are gone, `btc-policy-operator-rs recover` moves the vault's coins with
 two of its three recovery keys. The [operator guide](docs/operator-guide.md#4-recovery-without-guardians)
 has the steps.

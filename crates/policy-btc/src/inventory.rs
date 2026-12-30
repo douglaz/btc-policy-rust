@@ -735,6 +735,40 @@ pub(crate) struct Witnessed<'a> {
     pub(crate) witnesses: Vec<Vec<&'a [u8]>>,
 }
 
+/// One signed transaction as its own bytes give it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Signed {
+    pub txid: String,
+    pub wtxid: String,
+    pub weight: u64,
+    /// The outpoint of each input.
+    pub spent: Vec<String>,
+    pub outputs: Vec<TxOut>,
+}
+
+impl Signed {
+    /// Nothing if the bytes are not exactly one transaction.
+    pub fn read(raw: &[u8]) -> Option<Self> {
+        let Witnessed { txid, tx, plain, .. } = witnessed(raw)?;
+        let outputs = tx.outputs.iter().map(|(amount, script)| TxOut {
+            amount: *amount,
+            script_pubkey: script.to_vec(),
+        });
+        Some(Self {
+            txid,
+            wtxid: display(sha256d(raw)),
+            weight: (3 * plain.len() + raw.len()) as u64,
+            outputs: outputs.collect(),
+            spent: tx.spent,
+        })
+    }
+
+    /// In vB, rounded up.
+    pub fn vsize(&self) -> u64 {
+        self.weight.div_ceil(4)
+    }
+}
+
 pub(crate) fn witnessed(raw: &[u8]) -> Option<Witnessed<'_>> {
     let mut bytes = Bytes(raw);
     let mut witnesses = Vec::new();

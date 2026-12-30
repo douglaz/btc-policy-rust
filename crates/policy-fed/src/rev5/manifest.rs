@@ -645,7 +645,6 @@ impl GuardianConfig {
         let Some(table) = &self.escape_operator else {
             return Ok(None);
         };
-        let tls_key = self.operator_key(table)?;
         let credential = hex_bytes(&table.credential_hex)
             .map(Zeroizing::new)
             .map_err(|_| "escape_operator credential_hex must be 64 lowercase hex characters")?;
@@ -658,11 +657,23 @@ impl GuardianConfig {
         }) {
             return Err("read credential repeats the escape operator credential");
         }
+        self.operator_template(credential)
+    }
+
+    /// The link of the table's public part under a credential that is held elsewhere, as the escape wallet
+    /// holds it (`OPR-91`).
+    pub fn operator_template(
+        &self,
+        credential: Zeroizing<[u8; 32]>,
+    ) -> Result<Option<OperatorLink>, &'static str> {
+        let Some(table) = &self.escape_operator else {
+            return Ok(None);
+        };
         Ok(Some(OperatorLink {
             recipient: table.recipient,
             endpoint: table.endpoint.clone(),
             credential,
-            tls_key,
+            tls_key: self.operator_key(table)?,
         }))
     }
 

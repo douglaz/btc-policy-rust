@@ -43,22 +43,31 @@ fn digest(tag: &str, manifest: &[u8; 32], public: &[u8; 32]) -> [u8; 32] {
     tagged_hash(tag, &message)
 }
 
-fn certificate(key: &Ed25519KeyPair, proof: &[u8; 64]) -> Vec<u8> {
+/// A certificate of this key, with the binding extension if there is a proof for it.
+fn certificate(key: &Ed25519KeyPair, proof: Option<&[u8; 64]>) -> Vec<u8> {
     const NAME: &[u8] = b"\x30\x1a\x31\x18\x30\x16\x06\x03\x55\x04\x03\x0c\x0fbtc-policy-node";
     const ALGORITHM: &[u8] = b"\x30\x05\x06\x03\x2b\x65\x70";
 
     let mut der = Vec::with_capacity(CERTIFICATE_LEN);
-    der.extend(b"\x30\x82\x01\x40"); // Certificate sequence
+    // The certificate and the TBS sequence, whose lengths differ by the extension.
+    let (outer, inner): (&[u8], &[u8]) = match proof {
+        Some(_) => (b"\x30\x82\x01\x40", b"\x30\x81\xf3"),
+        None => (b"\x30\x81\xe2", b"\x30\x81\x95"),
+    };
+    der.extend(outer);
     let tbs = der.len();
-    der.extend(b"\x30\x81\xf3\xa0\x03\x02\x01\x02\x02\x01\x01"); // TBS sequence, v3, serial 1
+    der.extend(inner);
+    der.extend(b"\xa0\x03\x02\x01\x02\x02\x01\x01"); // v3, serial 1
     der.extend(ALGORITHM);
     der.extend(NAME);
     der.extend(b"\x30\x20\x17\x0d700101000000Z\x18\x0f99991231235959Z");
     der.extend(NAME);
     der.extend(SPKI_PREFIX);
     der.extend(key.public_key().as_ref());
-    der.extend(EXTENSION);
-    der.extend(proof);
+    if let Some(proof) = proof {
+        der.extend(EXTENSION);
+        der.extend(proof);
+    }
     let signature = key.sign(&der[tbs..]);
     der.extend(ALGORITHM);
     der.extend(b"\x03\x41\x00");
@@ -302,13 +311,26 @@ type Identity = Arc<SingleCertAndKey>;
 /// A fresh Ed25519 key and its certificate, bound to a sealed key under one tag (`WIR-39`).
 fn identity(tag: &str, manifest: &[u8; 32], sealed: &Key) -> Result<Identity, String> {
     let seed = Zeroizing::new(random::<32>()?);
-    let key = Ed25519KeyPair::from_seed_unchecked(seed.as_slice()).map_err(|err| err.to_string())?;
-    let public = key.public_key().as_ref().try_into().expect("Ed25519 key");
-    let der = certificate(&key, &sealed.sign_compact(&digest(tag, manifest, public))?);
+    let proof = sealed.sign_compact(&digest(tag, manifest, &public_key(&seed)?))?;
+    identity_of(&seed, Some(&proof))
+}
+
+fn key_of(seed: &[u8; 32]) -> Result<Ed25519KeyPair, String> {
+    Ed25519KeyPair::from_seed_unchecked(seed).map_err(|err| err.to_string())
+}
+
+/// The Ed25519 public key of a seed.
+pub fn public_key(seed: &[u8; 32]) -> Result<[u8; 32], String> {
+    let key = key_of(seed)?;
+    Ok(key.public_key().as_ref().try_into().expect("Ed25519 key"))
+}
+
+fn identity_of(seed: &[u8; 32], proof: Option<&[u8; 64]>) -> Result<Identity, String> {
+    let der = certificate(&key_of(seed)?, proof);
     // RFC 8410 PKCS#8 wraps the private seed in a nested OCTET STRING.
     let mut pkcs8 =
         Zeroizing::new(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec());
-    pkcs8.extend(seed.as_slice());
+    pkcs8.extend(seed);
     let signing = provider::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(pkcs8.as_slice()))
         .map_err(|err| err.to_string())?;
     let certified = CertifiedKey::new(vec![der.into()], signing);
@@ -363,6 +385,23 @@ pub fn unbound(manifest: [u8; 32], members: &[[u8; 33]]) -> Result<Vec<Arc<Clien
     dial_members(None, manifest, members)
 }
 
+/// What takes connections under this identity. The caller's certificate is judged after the handshake.
+fn listen(identity: Identity) -> Result<Arc<ServerConfig>, String> {
+    let mut server = ServerConfig::builder_with_provider(Arc::new(f74_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|err| err.to_string())?
+        .with_client_cert_verifier(Arc::new(OptionalClient))
+        .with_cert_resolver(identity);
+    server.send_tls13_tickets = 0;
+    server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    Ok(Arc::new(server))
+}
+
+/// The escape wallet's end of a routable link, under the key of its seed (`WIR-41`).
+pub fn escape_wallet(seed: &[u8; 32]) -> Result<Arc<ServerConfig>, String> {
+    listen(identity_of(seed, None)?)
+}
+
 pub struct Transport {
     pub server: Arc<ServerConfig>,
     pub peers: Vec<Arc<ClientConfig>>,
@@ -378,16 +417,8 @@ impl Transport {
         operator: Option<[u8; 32]>,
     ) -> Result<Self, String> {
         let identity = identity(CHANNEL, &manifest, channel)?;
-        let mut server = ServerConfig::builder_with_provider(Arc::new(f74_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|err| err.to_string())?
-            .with_client_cert_verifier(Arc::new(OptionalClient))
-            .with_cert_resolver(identity.clone());
-        server.send_tls13_tickets = 0;
-        server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-
         Ok(Self {
-            server: Arc::new(server),
+            server: listen(identity.clone())?,
             peers: dial_members(Some(&identity), manifest, peers)?,
             operator: operator
                 .map(|key| dial(Some(&identity), Arc::new(PinnedOperator(key))))
@@ -549,7 +580,7 @@ mod tests {
     #[test]
     fn client_verifier_rejects_an_explicit_default_critical_flag() {
         let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-        let mut cert = certificate(&key, &[0; 64]);
+        let mut cert = certificate(&key, Some(&[0; 64]));
         let extension = cert
             .windows(EXTENSION.len())
             .position(|bytes| bytes == EXTENSION)
@@ -583,7 +614,7 @@ mod tests {
         let make = |tag, key: &Key| {
             certificate(
                 &tls_key,
-                &key.sign_compact(&digest(tag, &manifest, public)).unwrap(),
+                Some(&key.sign_compact(&digest(tag, &manifest, public)).unwrap()),
             )
         };
         let classify = |der: &[u8]| super::classify(der, &manifest, &members, &point);
@@ -880,7 +911,7 @@ mod tests {
 
         // The whole certificate, with the generalized field replaced by a text of its own length.
         let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-        let der = certificate(&key, &[0; 64]);
+        let der = certificate(&key, Some(&[0; 64]));
         let at = der.windows(8).position(|part| part == b"99991231").unwrap();
         for (year, real) in [("0001", true), ("2049", true), ("0000", false)] {
             let mut changed = der.clone();
@@ -979,7 +1010,7 @@ mod tests {
         let proof = member
             .sign_compact(&digest(CHANNEL, &manifest, public))
             .unwrap();
-        let mut leaf = certificate(&tls_key, &proof);
+        let mut leaf = certificate(&tls_key, Some(&proof));
         assert!(parse(&leaf).is_some());
         // The outer signature BIT STRING header is 03 41 00 right before the 64-byte signature.
         let unused_index = leaf.len() - 65;
@@ -1001,7 +1032,7 @@ mod tests {
         let proof = member
             .sign_compact(&digest(CHANNEL, &manifest, public))
             .unwrap();
-        let leaf = certificate(&tls_key, &proof);
+        let leaf = certificate(&tls_key, Some(&proof));
         // One pin on the member's sealed key, and one on the operator's TLS key.
         let transport =
             Transport::new(manifest, &member, &[member.public_key()], Some(*public)).unwrap();

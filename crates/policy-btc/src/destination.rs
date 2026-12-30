@@ -336,6 +336,17 @@ impl Expr {
         }
     }
 
+    /// Whether every way to satisfy this needs a time lock.
+    fn locked(&self) -> bool {
+        match self {
+            Self::Older(_) | Self::After(_) => true,
+            Self::Verify(body) | Self::Wsh(body) | Self::Sh(body) => body.locked(),
+            Self::And(left, right) => left.locked() || right.locked(),
+            Self::Or(left, right) => left.locked() && right.locked(),
+            Self::Pk(_) | Self::Pkh(_) | Self::Wpkh(_) | Self::Multi(..) => false,
+        }
+    }
+
     fn output(&self) -> bool {
         match self {
             Self::Pk(_) | Self::Pkh(_) | Self::Wpkh(_) => true,
@@ -489,6 +500,11 @@ fn parse(text: &str, mainnet: bool) -> Result<(Expr, Vec<Key>, usize, String), S
 
 pub fn canonical_destination(text: &str, mainnet: bool) -> Result<String, String> {
     parse(text, mainnet).map(|(_, _, _, canonical)| canonical)
+}
+
+/// Whether every way to spend a destination needs a time lock.
+pub fn always_locked(text: &str, mainnet: bool) -> Result<bool, String> {
+    parse(text, mainnet).map(|(expr, ..)| expr.locked())
 }
 
 /// The last child index of a scan. A hardened index has no public derivation.

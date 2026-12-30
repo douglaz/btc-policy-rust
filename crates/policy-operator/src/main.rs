@@ -2,6 +2,7 @@
 
 use policy_operator::backup;
 use policy_operator::delivery::Monotonic;
+use policy_operator::escape_wallet;
 use policy_operator::funding;
 use policy_operator::recover::{self, At};
 use policy_operator::refresh;
@@ -11,11 +12,10 @@ use policy_operator::status;
 use policy_operator::submit::Io;
 use policy_operator::timelock::Timelock;
 use policy_operator::watch;
-use policy_operator::workflow::{plan_escape_with_optional_cpfp, SpendInputRef};
-use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use std::fs::File;
+use std::io::Write;
 use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
 
@@ -53,7 +53,7 @@ fn usage() -> String {
            ceremony assemble --spec FILE --out DIR [--allow-shared-parent]\n  \
            ceremony seal --assembly DIR [--allow-shared-parent]\n  \
            backup challenge | backup verify DIR (see backup --help)\n  \
-           escape-cpfp <prev_txid> <prev_vout> <prev_sats> <cold_script_hex> <parent_fee> <max_parent_fee> <child_fee> <max_child_fee>\n  \
+           escape-wallet init | escape-wallet serve (see escape-wallet --help)\n  \
            receive --sealed DIR (see receive --help)\n  \
            balance (--sealed DIR | --backup FILE) --core IP:PORT --core-auth FILE (see balance --help)\n  \
            recover plan | recover finalize (see recover --help)\n  \
@@ -72,6 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let name = raw.first().and_then(|name| name.to_str()).unwrap_or_default();
     let ours = [
         "receive", "balance", "backup", "recover", "spend", "freeze", "refresh", "status", "pending", "watch", "test-sign",
+        "escape-wallet",
     ];
     if ours.contains(&name) {
         // The dust check needs it, and nobody should have to know that in an emergency.
@@ -79,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let at = Arc::new(Mutex::new(At::Reading));
         // Nobody may take the end of a command that submits for a statement about the request, so it has
         // no handler (`OPR-51`). What the others of these hold is a key or a read credential.
-        let holds = ["freeze", "status", "pending", "watch", "test-sign"].contains(&name) || raw.get(1).is_some_and(|arg| arg == "submit");
+        let holds = ["freeze", "status", "pending", "watch", "test-sign", "escape-wallet"].contains(&name) || raw.get(1).is_some_and(|arg| arg == "submit");
         if holds {
             // The PIN and the credential stay out of a dump, and out of reach of a debugger.
             use rustix::process::{set_dumpable_behavior, DumpableBehavior};
@@ -114,6 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 match name {
                     "backup" => backup::backup(args, &mut io),
+                    "escape-wallet" => escape_wallet::escape_wallet(args, &mut io),
                     "spend" => spend::spend(args, &mut io),
                     "refresh" => refresh::refresh(args, &mut io),
                     "status" => status::status(args, &mut io),
@@ -127,13 +129,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(status.into());
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The library's own streams call a write to a descriptor that takes none a success (`OPR-4`).
+    let tell = |stream: std::os::fd::BorrowedFd<'_>, text: &str| {
+        File::from(stream.try_clone_to_owned()?).write_all(text.as_bytes())
+    };
     if args.is_empty() {
-        eprint!("{}", usage());
+        tell(std::io::stderr().as_fd(), &usage())?;
         std::process::exit(2);
     }
     if args[0] == "--help" || args[0] == "-h" {
-        print!("{}", usage());
-        return Ok(());
+        return Ok(tell(std::io::stdout().as_fd(), &usage())?);
     }
     use std::path::Path;
     // The flag may stand anywhere, once.
@@ -152,39 +157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {}
     }
-    match args[0].as_str() {
-        "escape-cpfp" if args.len() == 9 => {
-            let input = SpendInputRef {
-                txid_display_hex: args[1].clone(),
-                vout: args[2].parse()?,
-                amount_sats: args[3].parse()?,
-            };
-            let cold_script = hex::decode(&args[4])?;
-            let parent_fee: u64 = args[5].parse()?;
-            let max_parent_fee: u64 = args[6].parse()?;
-            let child_fee: u64 = args[7].parse()?;
-            let max_child_fee: u64 = args[8].parse()?;
-            let (parent, child) = plan_escape_with_optional_cpfp(
-                &input,
-                cold_script,
-                parent_fee,
-                max_parent_fee,
-                Some(child_fee),
-                max_child_fee,
-            )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "parent_txid": parent.txid_display_hex(),
-                    "child_txid": child.map(|c| c.txid_display_hex()),
-                }))?
-            );
-            Ok(())
-        }
-        _ => {
-            // The name is not repeated: it may hold anything.
-            eprint!("unknown command or wrong arguments\n{}", usage());
-            std::process::exit(2);
-        }
-    }
+    // The name is not repeated: it may hold anything.
+    tell(std::io::stderr().as_fd(), &format!("unknown command or wrong arguments\n{}", usage()))?;
+    std::process::exit(2);
 }

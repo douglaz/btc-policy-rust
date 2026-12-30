@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! The Operator's program (`btc-policy-operator-rs`): the ceremony, the proof of its backups, `status` and `watch`,
-//! planning for an Escape child, a vault's deposit address and coins, and the Recovery of a vault.
+//! the escape wallet's end of an exported Escape, a vault's deposit address and coins, and the Recovery of a vault.
 //!
 //! The dust thresholds are Lean's, through `policy-ffi`.
 
@@ -10,6 +10,7 @@
 mod copies;
 pub mod backup;
 pub mod delivery;
+pub mod escape_wallet;
 pub mod funding;
 mod guardian;
 mod independence;
@@ -26,17 +27,3 @@ pub mod submit;
 mod terminal;
 pub mod timelock;
 pub mod watch;
-pub mod workflow;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OperatorError {
-    InvalidCeremony(String),
-}
-
-impl std::fmt::Display for OperatorError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for OperatorError {}

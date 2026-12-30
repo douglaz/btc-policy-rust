@@ -285,6 +285,10 @@ proved that it holds the credential. An export is not a broadcast: the guardian
 keeps trying to settle the Escape. It checks the current relay requirement on
 the exact finalized transaction again after operator authentication.
 
+The other end is `btc-policy-operator-rs escape-wallet serve`, which runs beside the escape wallet. The
+[operator guide](operator-guide.md#9-the-escape-wallets-machine-escape-wallet) describes it. On a routable
+endpoint it takes only a guardian whose certificate is bound to a channel key of this vault.
+
 ## Mixed federation test
 
 The mixed regtest exercises two Rust and three pure-Lean guardians in each

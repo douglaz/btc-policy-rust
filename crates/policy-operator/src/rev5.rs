@@ -155,11 +155,16 @@ fn tell(stream: impl AsFd, text: &str) -> Result<(), String> {
     written.map_err(|error| format!("the output cannot be written: {error}"))
 }
 
+/// Make a new file that holds 32 secret bytes in hexadecimal (`OPR-16`).
+pub(crate) fn create_secret(path: &Path, secret: &[u8; 32]) -> Result<(), String> {
+    let mut text = Zeroizing::new([b'\n'; 65]);
+    hex::encode_to_slice(secret, &mut text[..64]).map_err(|err| err.to_string())?;
+    create_file(path, std::str::from_utf8(&*text).expect("hexadecimal digits"))
+}
+
 pub fn key_new(path: &Path) -> Result<(), String> {
     let key = Key::generate()?;
-    let mut text = Zeroizing::new([b'\n'; 65]);
-    hex::encode_to_slice(key.secret_bytes(), &mut text[..64]).map_err(|err| err.to_string())?;
-    create_file(path, std::str::from_utf8(&*text).expect("hexadecimal key"))?;
+    create_secret(path, key.secret_bytes())?;
     let line = format!("pubkey {}\n", hex::encode(key.public_key()));
     tell(std::io::stdout(), &line).map_err(|error| format!("{error}. The key file was written"))
 }
