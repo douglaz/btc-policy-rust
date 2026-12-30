@@ -23,7 +23,7 @@ private def exhibitDecision (nonce : String) (now : Nat) : List Revision5.Comman
       hotCharge := 0, age := 0, size := 0, present := false, escapeAmount := 0, vaultAmount := 0
       refresh := false, key := "", oversize := false, malformed := false, subordinated := false
       early := none, late := none, escapeViolation := none }
-  [admit, { admit with kind := "receipt", peer := some 1 }]
+  [{ admit with kind := "arm" }, admit, { admit with kind := "receipt", peer := some 1 }]
 
 /-- Exhibit: a decision every 50 seconds moves `T` for as long as they come, and the rows of the
 earlier ones still leave 70 seconds after their own. -/

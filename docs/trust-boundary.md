@@ -26,8 +26,10 @@ lists the theorems.
     times, and an armed cutoff never moves later at a holder decision. Lockdown can come
     before the window opens, when the clock ran ahead and was corrected.
     How the cutoff is computed is tested, not proved.
-  - *Admission.* Which outcomes are relayed, stored and repeated, and which refusals name
-    the pair of an accepted Spend.
+  - *Admission.* Which outcomes are relayed, stored and repeated, which refusals name
+    the pair of an accepted Spend, and that a request with the Duress PIN marks that pair in
+    its first step, for every later holder decision. That Rust takes this step before it asks
+    the backend is tested, not proved.
 
   No theorem covers reorganizations, that an unused charge is refunded in the end, the
   threshold of the federation, or two guardians together.

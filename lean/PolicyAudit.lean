@@ -47,6 +47,11 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_policy_refusal_private
   , ``PolicyProofs.revision5_remember_answers_by_gate
   , ``PolicyProofs.revision5_early_refusal_names_only_a_retained_pair
+  , ``PolicyProofs.revision5_only_an_exact_key_binds
+  , ``PolicyProofs.revision5_arm_records_the_intent
+  , ``PolicyProofs.revision5_a_marked_pair_arms_at_every_decision
+  , ``PolicyProofs.revision5_only_a_right_pin_waits
+  , ``PolicyProofs.revision5_ruling_reads_no_pin
   , ``PolicyProofs.revision5_admission_relay
   , ``PolicyProofs.revision5_violating_spend_stays_local
   , ``PolicyProofs.revision5_violation_preserved

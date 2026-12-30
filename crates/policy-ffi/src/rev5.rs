@@ -202,8 +202,27 @@ pub(super) fn invoke(
 mod tests {
     use super::*;
 
-    fn engine() -> Engine {
-        Engine::new(&Config {
+    /// A guardian that gives every Spend both its steps, one right after the other.
+    struct Guardian(Engine);
+
+    impl Guardian {
+        fn step(&self, command: &Command, commit: bool) -> Result<Reply, FfiError> {
+            if command.kind == "admit" && !command.refresh {
+                let arm = Command {
+                    kind: "arm".into(),
+                    ..command.clone()
+                };
+                let reply = self.0.step(&arm, commit)?;
+                if reply.code != "armed" {
+                    return Ok(reply);
+                }
+            }
+            self.0.step(command, commit)
+        }
+    }
+
+    fn engine() -> Guardian {
+        let engine = Engine::new(&Config {
             hot_max_tx: 100,
             hot_max_window: 150,
             hot_window: 3600,
@@ -223,8 +242,8 @@ mod tests {
             pin_window: 600,
             pin_backoff: vec![0],
             pin_lockout: 600,
-        })
-        .unwrap()
+        });
+        Guardian(engine.unwrap())
     }
 
     fn spend(nonce: &str) -> Command {
@@ -447,12 +466,12 @@ mod tests {
         }
     }
 
-    fn code(engine: &Engine, command: &Command) -> String {
+    fn code(engine: &Guardian, command: &Command) -> String {
         engine.step(command, true).unwrap().code
     }
 
     /// Admit a request, and let a peer relay a Spend back so that its quorum opens it.
-    fn open(engine: &Engine, command: &Command) {
+    fn open(engine: &Guardian, command: &Command) {
         assert_eq!(code(engine, command), "accepted");
         if !command.refresh {
             code(engine, &relayed(command.now, command));
@@ -589,13 +608,14 @@ mod tests {
         assert_eq!(code(&engine, &release("escape-a", 1306)), "unknown");
     }
 
+    fn locked(engine: &Guardian, now: u64) -> bool {
+        engine.step(&plain("tick", "", now), true).unwrap().locked_down
+    }
+
     /// When the lock comes, in seconds after 1000.
-    fn locks_at(engine: &Engine) -> u64 {
+    fn locks_at(engine: &Guardian) -> u64 {
         (1000..1200)
-            .find(|now| {
-                let tick = plain("tick", "", *now);
-                engine.step(&tick, true).unwrap().locked_down
-            })
+            .find(|now| locked(engine, *now))
             .unwrap()
             - 1000
     }
@@ -763,6 +783,73 @@ mod tests {
             };
             code(&engine, &receipt);
             assert_eq!(code(&engine, &release("id-a", 1015)), answer);
+        }
+    }
+
+    /// `CNF-158` at gates 13, 14 and 16, by the clocks that each step reads. The request has the bytes
+    /// of an accepted pair, or others. The pair's own quorum completes after it, or during its preflight.
+    #[test]
+    fn an_early_refusal_marks_its_exact_pair_from_gate_12_on() {
+        let back = |command: Command| Command {
+            now: 600,
+            ..command
+        };
+        for (gate, during) in [(13, false), (14, false), (16, false), (16, true)] {
+            for (pin, exact) in [(2, true), (2, false), (1, true), (0, true)] {
+                let engine = engine();
+                let first = at(1000, spend("a"));
+                assert_eq!(code(&engine, &first), "accepted");
+                if gate == 14 {
+                    for n in 0..5 {
+                        let wrong = Command {
+                            pin: 0,
+                            ..at(1000, spend(&format!("wrong-{n}")))
+                        };
+                        assert_eq!(code(&engine, &wrong), "pin");
+                    }
+                }
+                let ruled = Command {
+                    nonce: "b".into(),
+                    ..first.clone()
+                };
+                let arm = Command {
+                    kind: "arm".into(),
+                    pin,
+                    key: if exact { first.key.clone() } else { String::new() },
+                    ..ruled.clone()
+                };
+                let step = |command: &Command| engine.0.step(command, true).unwrap();
+                let quorum = || step(&relayed(1001, &first));
+                // Only a clock that was set back makes the expiry too distant.
+                let reply = if gate == 13 { step(&back(arm)) } else { step(&arm) };
+                let reply = if (gate, pin) == (16, 0) {
+                    assert_eq!(reply.code, "pin");
+                    quorum();
+                    reply
+                } else if gate == 16 {
+                    assert_eq!(reply.code, "armed");
+                    if during {
+                        quorum();
+                    }
+                    let reply = step(&back(ruled));
+                    assert_eq!(reply.code, "expiry");
+                    if !during {
+                        quorum();
+                    }
+                    reply
+                } else {
+                    assert_eq!(reply.code, if gate == 13 { "expiry" } else { "pin_budget" });
+                    quorum();
+                    reply
+                };
+                assert!(reply.relay, "gate {gate} refuses, stages and relays");
+                let frozen = pin == 2 && exact;
+                let hot = engine.step(&release("id-a", 1015), false).unwrap();
+                assert_eq!(hot.code == "release", !frozen, "gate {gate}, PIN {pin}");
+                let mut before = 1001..1015;
+                let sweeps = before.any(|now| code(&engine, &release("escape-a", now)) == "release");
+                assert_eq!((sweeps, locked(&engine, 1015)), (frozen, frozen));
+            }
         }
     }
 

@@ -456,6 +456,8 @@ impl Federation {
 struct Script {
     tip: AtomicU64,
     scan_held: AtomicBool,
+    /// Answer no `gettxout` while this is set.
+    coins_held: AtomicBool,
     /// Drop the connection of so many `getblockhash` calls.
     drops: AtomicU64,
     calls: Mutex<HashMap<String, u64>>,
@@ -558,6 +560,12 @@ impl Script {
                     "unspents": coins.into_iter().collect::<Vec<_>>()})
             }
             "scantxoutset" => json!({"progress": 40}),
+            "gettxout" if self.coins_held.load(Ordering::SeqCst) => {
+                while self.coins_held.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                return self.answer(method, params);
+            }
             "gettxout" if spent => Value::Null,
             "gettxout" => json!({"value": 0.1, "confirmations": 5, "coinbase": false,
                 "scriptPubKey": {"hex": *self.vault.lock().unwrap()}}),
@@ -683,7 +691,7 @@ fn lockdown_is_visible_before_its_attribute_is_written() {
             ..runtime.command("admit")
         };
         let mut state = runtime.state();
-        assert_eq!(state.apply(&admit, true).unwrap().code, "accepted");
+        accept(&mut state, &admit);
         let at = now + DURESS;
         let receipt = Command {
             kind: "receipt".into(),
@@ -910,7 +918,7 @@ fn check_escape_pass(extra_due: bool) {
             escape: id.into(),
             ..runtime.command("admit")
         };
-        assert_eq!(state.apply(&admit, true).unwrap().code, "accepted");
+        accept(&mut state, &admit);
         if index == 1 || extra_due {
             let receipt = Command {
                 kind: "receipt".into(),
@@ -1043,7 +1051,7 @@ fn an_early_lockdown_sends_no_escape_before_its_window() {
             present: true,
             ..runtime.command("admit")
         };
-        assert_eq!(runtime.state().apply(&accepted, true).unwrap().code, "accepted");
+        accept(&mut runtime.state(), &accepted);
     }
     let (_, escape) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
     *script.next.lock().unwrap() = escape;
@@ -1342,6 +1350,17 @@ fn due_escape_at(
     select_escape(runtime, federation, &psbt, cache)
 }
 
+/// Both steps of a Spend that the core accepts.
+#[track_caller]
+fn accept(state: &mut State, admit: &Command) {
+    let arm = Command {
+        kind: "arm".into(),
+        ..admit.clone()
+    };
+    assert_eq!(state.apply(&arm, true).unwrap().code, "armed");
+    assert_eq!(state.apply(admit, true).unwrap().code, "accepted");
+}
+
 /// Accept, open and select this Escape under the Duress PIN, then latch Lockdown.
 fn select_escape(
     runtime: &Runtime,
@@ -1368,7 +1387,7 @@ fn select_escape(
         ..runtime.command("admit")
     };
     let mut state = runtime.state();
-    assert_eq!(state.apply(&admit, true).unwrap().code, "accepted");
+    accept(&mut state, &admit);
     let peers = (0..runtime.manifest.nodes.len() as u16).filter(|peer| *peer != runtime.local);
     for peer in peers.take(usize::from(runtime.manifest.t) - 1) {
         let receipt = Command {
@@ -1634,6 +1653,69 @@ fn a_refused_duress_request_names_only_the_pair_of_its_exact_bytes() {
         let answer = runtime.state().apply(&release, false).unwrap();
         let released = answer.code == "release";
         assert_eq!((released, answer.locked_down), (!arms, arms), "{answer:?}");
+    }
+}
+
+/// `CNF-158`, gate 16: the decision for the original Carrier comes while the Duress request waits for
+/// its previous outputs. It reads the mark, opens and arms in one step, and freezes the Hot spend. The
+/// request then leaves at gate 16 when the clock was set back meanwhile, or is ruled on. A wrong PIN
+/// never gets as far as the backend.
+#[test]
+fn a_decision_during_the_preflight_reads_the_duress_mark() {
+    // No time of this test may reach `T`.
+    LONGER.set(1000);
+    for late in [false, true] {
+        let script = Arc::new(Script::default());
+        let federation = script.prepared(SLACK);
+        let runtime = &federation.members[0].0;
+        let spend = federation.psbt(COIN, &federation.hot, HOT_FEE).0;
+        let escape = federation.psbt(COIN, &federation.escape, ESCAPE_FEE).0;
+        let expiry = wall() + 100 + LONGER.get();
+        let request = |pin| {
+            let fields = json!({"spend": spend, "escape": escape, "pin": pin});
+            let body = federation.request("spend", fields, expiry);
+            Request::parse(body.as_bytes()).unwrap()
+        };
+        let ask = |request: &Request, peer| -> Value {
+            let reply = runtime.request(request, peer, false).unwrap();
+            serde_json::from_slice(&reply.body).unwrap()
+        };
+        let normal = request(NORMAL_PIN);
+        let accepted = ask(&normal, None);
+        let id = accepted["accepted"]["commitment_id"].as_str().unwrap();
+        runtime.finish(&mut runtime.state(), normal.nonce());
+
+        let reads = script.count("gettxout");
+        assert_eq!(ask(&request("3333"), None)["refusal"]["check"], "pin");
+        assert_eq!(script.count("gettxout"), reads, "a wrong PIN needs no backend");
+
+        script.coins_held.store(true, Ordering::SeqCst);
+        let duress = request(DURESS_PIN);
+        thread::scope(|scope| {
+            let entry = scope.spawn(|| ask(&duress, None));
+            until(20, "a waiting preflight", || {
+                (script.count("gettxout") > reads).then_some(())
+            });
+            let counted = ask(&normal, Some(1 - runtime.local));
+            let mut release = runtime.command("release");
+            (release.id, release.present) = (id.into(), true);
+            release.now += HOLD + LONGER.get() + 1;
+            release.elapsed += 1000 * (HOLD + LONGER.get() + 1);
+            let answer = runtime.state().engine.step(&release, false).unwrap();
+            if late {
+                runtime.behind.store(1_000_000, Ordering::SeqCst);
+            }
+            script.coins_held.store(false, Ordering::SeqCst);
+            let reply = entry.join().unwrap();
+            assert_eq!(counted["status"], "ACCEPTED", "{counted}");
+            let frozen = answer.code != "release" && answer.locked_down;
+            assert!(frozen, "the decision did not read the mark: {answer:?}");
+            if late {
+                assert_eq!(reply["refusal"]["code"], "COMMITMENT_EXPIRED", "{reply}");
+            } else {
+                assert_eq!(reply["accepted"]["commitment_id"], id, "{reply}");
+            }
+        });
     }
 }
 

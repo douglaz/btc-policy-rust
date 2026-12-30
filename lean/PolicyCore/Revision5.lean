@@ -130,9 +130,10 @@ def Gate.stages : Gate → Bool
   | .violation .hotBudget | .velocity | .ledgerFull | .schedule | .identity | .capacity => true
   | _ => false
 
-/-- Gates 13, 14 and 16: `SPN-5` has them refuse a Spend before gate 19 looks up its commitments. -/
+/-- Gates 13, 14, 16 and 17: `SPN-5` has them refuse a Spend before gate 19 looks up its
+commitments. -/
 def Gate.precedesLookup : Gate → Bool
-  | .lateExpiry | .lateHorizon | .pinBudget | .pin => true
+  | .lateExpiry | .lateHorizon | .pinBudget | .pin | .malformed => true
   | _ => false
 
 /-- Node-local outcomes are relayed. A policy refusal is not, except an over-cap Spend (`SPN-19`).
@@ -194,12 +195,26 @@ structure Charge where
   exposed : Bool := false
   deriving DecidableEq
 
+/-- What the arm hook writes for one Spend, under every PIN alike (`DUR-4`). It stays with the nonce
+when its request has ended (`NCH-40`), and gives no holder and no other authority. -/
+structure Intent where
+  /-- The pair that the request names, or two empty ids, which group with nothing. -/
+  id : String := ""
+  escape : String := ""
+  /-- This request came with the Duress PIN. -/
+  duress : Bool := false
+  firstSeen : Nat := 0
+  /-- The request has passed gate 14 and has no answer yet. -/
+  ruling : Bool := false
+  deriving DecidableEq
+
 /-- One coordinator nonce consumed here (`SPN-11`). -/
 structure Consumed where
   nonce : String
   expiry : Nat
   /-- `D`, in milliseconds of the monotonic clock. A Refresh has none. -/
   endsAt : Nat
+  intent : Intent := {}
 
 structure State where
   config : Config
@@ -287,10 +302,12 @@ def State.advance (s : State) (raw : Nat) : State :=
     charges := s.charges.filter (!·.refundable raw candidates)
     acceptances := s.acceptances.filter (fun row => now ≤ row.expiry) }
 
-/-- Two Carriers of one Spend commitment share their duress bit (`DUR-5`). -/
+/-- Two Carriers of one Spend commitment share their duress bit (`DUR-5`). The intent of a request
+that is still being ruled on counts from gate 12 on, and so does the one of a request that ended. -/
 def State.pairDuress (s : State) (c : Candidate) : Bool :=
-  c.duress || s.candidates.any fun row =>
-    row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id
+  (c.duress || s.candidates.any fun row =>
+    row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id) ||
+  s.consumed.any fun row => row.intent.duress && !c.id.isEmpty && row.intent.id == c.id
 
 /-- `T` as a holder decision computes it (`DUR-13`). It starts at the latest time read, or at the
 first sight of the earliest Duress record of the same Spend. A Hot spend caps it while its window is
@@ -299,6 +316,9 @@ def State.computeDeadline (s : State) (c : Candidate) : Nat :=
   let start := s.candidates.foldl (fun start row =>
     if row.own && (row.nonce == c.nonce || (!c.id.isEmpty && row.id == c.id))
     then min start row.firstSeen else start) s.latest
+  let start := s.consumed.foldl (fun start row =>
+    if row.intent.duress && (row.nonce == c.nonce || (!c.id.isEmpty && row.intent.id == c.id))
+    then min start row.intent.firstSeen else start) start
   max s.wall (s.candidates.foldl (fun limit row =>
     if row.admitted && !row.refresh && !row.broadcast && s.latest ≤ row.close s.config
     then min limit (row.fireAt - s.config.epsilon) else limit) (start + s.config.duressDelay))
@@ -352,11 +372,26 @@ def Consumed.live (row : Consumed) (now elapsed : Nat) : Bool :=
 
 /-- Accept this nonce. Only an accept prunes, and the high-water keeps a pruned nonce expired
 whatever the clock does later (`SPN-13`, `SPN-14`). -/
-def State.consume (s : State) (input : Command) (endsAt : Nat) : State :=
+def State.consume (s : State) (input : Command) (endsAt : Nat) (intent : Intent := {}) : State :=
   let live := fun (row : Consumed) => row.live s.wall input.elapsed
   { s with
     highWater := (s.consumed.filter (!live ·)).foldl (fun water row => max water row.expiry) s.highWater
-    consumed := ⟨input.nonce, input.expiry, endsAt⟩ :: s.consumed.filter live }
+    consumed := ⟨input.nonce, input.expiry, endsAt, intent⟩ :: s.consumed.filter live }
+
+/-- The intent of a Spend that waits for its ruling. -/
+def State.ruling (s : State) (nonce : String) : Option Consumed :=
+  s.consumed.find? (fun row => row.nonce == nonce && row.intent.ruling)
+
+/-- The ruling on this nonce has ended. An intent that names no pair yet takes the ids that the
+evaluation has computed (`DUR-4`). -/
+def State.finish (s : State) (nonce id escape : String) : State :=
+  { s with consumed := s.consumed.map fun row =>
+      if row.nonce == nonce && row.intent.ruling then
+        { row with intent := { row.intent with
+            ruling := false
+            id := if row.intent.id.isEmpty then id else row.intent.id
+            escape := if row.intent.id.isEmpty then escape else row.intent.escape } }
+      else row }
 
 def State.receipt (s : State) (input : Command) : State × Reply := Id.run do
   let quiet := if input.outerStale then "stale" else "known"
@@ -404,36 +439,37 @@ def State.charged (s : State) (input : Command) (gate : Gate) : List Charge :=
   else { id := input.id, amount := input.hotCharge
          reservedAt := input.elapsed, expiry := input.expiry } :: s.liveCharges input
 
-/-- Consume the nonce and settle what the deciding gate does with the request: whether it is
-relayed, whether this node becomes a holder, and which answer it gets. -/
-def State.remember (s : State) (input : Command) (gate : Gate) (duress : Bool := false)
+/-- Settle what the deciding gate does with the request of a consumed nonce: whether it is relayed,
+whether this node becomes a holder, and which answer it gets. -/
+def State.remember (s : State) (input : Command) (gate : Gate) (row : Consumed)
     (delay : Nat := 0) : State × Reply :=
   let propagate := gate.propagates input.refresh
   let accepted := gate == .accepted
-  let endsAt := if input.refresh then 0 else input.elapsed + 1000 * (input.expiry - s.wall)
-  let s := s.consume input endsAt
+  let intent := row.intent
+  let computed := fun id => if gate.precedesLookup then "" else id
+  let s := s.finish input.nonce (computed input.id) (computed input.escape)
   if !accepted && (input.refresh || !gate.stages) then
-    let row := s.acceptance input
+    let first := s.acceptance input
     let reply := if gate == .repeated then
-        s.observe gate.code ((row.map (·.firstSeen)).getD 0) ((row.map (·.remaining)).getD 0)
+        s.observe gate.code ((first.map (·.firstSeen)).getD 0) ((first.map (·.remaining)).getD 0)
       else s.observe gate.code
     (s, { reply with relay := propagate })
   else
     let fireAt := s.wall + if input.refresh then 0 else s.config.hold
-    let firstSeen := min s.wall input.seen
+    let firstSeen := intent.firstSeen
     let answer := ((if gate == .repeated then s.acceptance input else none).getD
       { key := input.key, id := input.id, escape := input.escape, firstSeen
         remaining := fireAt - firstSeen, expiry := input.expiry })
-    -- `SPN-23`: before the lookup, only the exact retained key names the pair. An unbound intent has
-    -- empty ids, which group with nothing, and keeps its own Duress bit.
-    let bound := !gate.precedesLookup || s.retained input
+    -- `SPN-23`: before the lookup of gate 19, only the arm hook's own names the pair.
     let c : Candidate := {
-      id := if bound then input.id else "", escape := if bound then input.escape else ""
+      id := if gate.precedesLookup then intent.id else input.id
+      escape := if gate.precedesLookup then intent.escape else input.escape
       coins := input.coins,
       escapeCoins := input.escapeCoins, nonce := input.nonce
       signature := input.signature, carrier := input.carrier, expiry := input.expiry
       firstSeen, fireAt, holdAt := input.elapsed + 1000 * s.config.hold
-      own := duress, duress, holders := [s.config.selfId], opened := input.refresh, refresh := input.refresh, endsAt
+      own := intent.duress, duress := intent.duress, holders := [s.config.selfId]
+      opened := input.refresh, refresh := input.refresh, endsAt := row.endsAt
       admitted := accepted, accepts := accepted || gate == .repeated }
     -- `DUR-14`: a spend whose window has closed before it opens moves no `T`.
     let deadline := if s.armed && accepted && !input.refresh && s.latest ≤ c.close s.config
@@ -448,11 +484,13 @@ def State.remember (s : State) (input : Command) (gate : Gate) (duress : Bool :=
       locked := s.locked || (s.armed && deadline ≤ s.latest) }
     (next, { next.observe gate.code answer.firstSeen answer.remaining (delay := delay) with relay := propagate })
 
-/-- The gates that leave the nonce unused. `seen` is this node's effective admission time. -/
-def State.ingressGate (s : State) (input : Command) : String :=
+/-- The gates that leave the nonce unused. `seen` is this node's effective admission time. Only the
+first look at a request reads the far end of the window here. Later steps have `lateGate` for it. -/
+def State.ingressGate (s : State) (input : Command) (first : Bool := false) : String :=
   if s.locked || s.poisoned then "lockdown"
   else if input.nonce.isEmpty then "nonce"
-  else if input.expiry ≤ min s.wall input.seen || input.now + s.config.maxAge < input.expiry then "expiry"
+  else if input.expiry ≤ min s.wall input.seen ||
+      (first && input.now + s.config.maxAge < input.expiry) then "expiry"
   else
     let live := s.consumed.filter (·.live s.wall input.elapsed)
     if live.any (·.nonce == input.nonce) then "replay"
@@ -467,16 +505,17 @@ def State.entryGate (s : State) (input : Command) : Option Gate :=
 
 def State.ingress (s : State) (input : Command) : State × Reply :=
   let input := { input with seen := s.wall }
-  let gate := s.ingressGate input
+  let gate := s.ingressGate input (first := true)
   let code := if gate != "ok" then gate
     else match s.entryGate input with
       | some gate => gate.code
       | none => if input.refresh && s.refreshBlocked then "subordinated" else "ok"
   (s, s.observe code (seen := s.wall))
 
-/-- Clocks read again after the slow work. The node has recorded an intent by now. -/
+/-- Gates 13 and 16: the three clock predicates, read again after slow work (`SPN-17`). The node has
+recorded the intent of a Spend by now. -/
 def State.lateGate (s : State) (input : Command) : Option Gate :=
-  if input.expiry ≤ s.wall then some .lateExpiry
+  if input.expiry ≤ s.wall || input.now + s.config.maxAge < input.expiry then some .lateExpiry
   else if !input.refresh && input.expiry < s.wall + s.config.deliveryHorizon then some .lateHorizon
   else none
 
@@ -533,20 +572,54 @@ def State.ruleRefresh (s : State) (input : Command) : Gate :=
       else if s.full then .capacity
       else .accepted
 
-/-- Rule on one request. A relaying peer is counted afterwards, by its `receipt`. -/
-def State.admit (s : State) (input : Command) : State × Reply :=
+/-- The pair of the acceptance that retains exactly these bytes, or two empty ids. -/
+def State.retainedPair (s : State) (input : Command) : String × String :=
+  if input.key.isEmpty then ("", "")
+  else match s.acceptances.find? (fun row => row.key == input.key) with
+    | some row => (row.id, row.escape)
+    | none => ("", "")
+
+/-- Gates 11 to 14 of a Spend, before anything asks the backend. The arm hook writes the intent with
+the one exact lookup of `SPN-23`, which refuses nothing. Then the clocks are read again, and the PIN
+is charged. `armed` says that the request waits for its ruling. -/
+def State.arm (s : State) (input : Command) : State × Reply :=
   let gate := s.ingressGate input
-  let duress := input.pin == 2
-  if gate != "ok" then (s, s.observe gate)
-  else match s.entryGate input with
-    | some gate => s.remember input gate
-    | none => match s.lateGate input with
-      | some gate => s.remember input gate duress
-      | none =>
-        if input.refresh then s.remember input (s.ruleRefresh input)
-        else match s.chargePin input with
-          | (charged, some gate, delay) => charged.remember input gate duress delay
-          | (charged, none, _) => charged.remember input (charged.ruleSpend input) duress
+  if gate != "ok" || input.refresh then (s, s.observe gate)
+  else
+    let endsAt := input.elapsed + 1000 * (input.expiry - s.wall)
+    let firstSeen := min s.wall input.seen
+    match s.entryGate input with
+    | some gate => (s.consume input endsAt).remember input gate ⟨input.nonce, input.expiry, endsAt, {}⟩
+    | none =>
+      let (id, escape) := s.retainedPair input
+      let intent : Intent := { id, escape, duress := input.pin == 2, firstSeen, ruling := true }
+      let row : Consumed := ⟨input.nonce, input.expiry, endsAt, intent⟩
+      let held := s.consume input endsAt intent
+      match held.lateGate input with
+      | some gate => held.remember input gate row
+      | none => match held.chargePin input with
+        | (charged, some gate, delay) => charged.remember input gate row delay
+        | (charged, none, _) => (charged, charged.observe "armed" (seen := firstSeen))
+
+/-- Rule on one request. A Refresh has only this step. A Spend has been through `arm`, whose intent
+says what its PIN was and which pair it names: this step reads neither the PIN nor the budget. A
+relaying peer is counted afterwards, by its `receipt`. -/
+def State.admit (s : State) (input : Command) : State × Reply :=
+  if input.refresh then
+    let gate := s.ingressGate input
+    if gate != "ok" then (s, s.observe gate)
+    else
+      let row : Consumed := ⟨input.nonce, input.expiry, 0, { firstSeen := min s.wall input.seen }⟩
+      let held := s.consume input 0 row.intent
+      held.remember input (((s.entryGate input).or (s.lateGate input)).getD (s.ruleRefresh input)) row
+  else match s.ruling input.nonce with
+    -- Another accept prunes the nonce only once its expiry and its `D` have both passed.
+    | none => (s, s.observe "expiry")
+    | some row =>
+      if s.locked || s.poisoned then
+        let next := s.finish input.nonce "" ""
+        (next, next.observe "lockdown")
+      else s.remember input ((s.lateGate input).getD (s.ruleSpend input)) row
 
 /-- `SPN-38`: the close of a Hot window is read at the ratchet too. Every other close and every
 opening is read at effective time. -/
@@ -641,6 +714,7 @@ def step (prior : State) (input : Command) : State × Reply :=
     let next := { s with poisoned := true, locked := true }
     (next, next.observe "lockdown")
   | "tick" => (s, s.observe "ok")
+  | "arm" => s.arm input
   | _ => (prior, prior.observe "malformed")
 
 end PolicyCore.Revision5

@@ -548,6 +548,18 @@ impl State {
             .or_insert(Authorized { spend, role });
     }
 
+    /// The core's name for the acceptance that retains exactly this request.
+    fn retained_key(&self, index: &[u8; 32], req: &Request) -> Option<u64> {
+        let keys = self.acceptance_keys.get(index)?;
+        // Decoding has already required canonical base64, so text equality is exact.
+        let exact = keys.iter().find(|key| {
+            key.expires == req.expiry()
+                && key.primary == req.primary()
+                && key.escape.as_deref() == req.escape()
+        });
+        exact.map(|key| key.id)
+    }
+
     fn authority_changed(&mut self) {
         self.authority_epoch = self
             .authority_epoch
@@ -669,6 +681,9 @@ struct Runtime {
     changed: Condvar,
     started: Instant,
     salt: [u8; 32],
+    /// How far the policy's wall clock has been set back.
+    #[cfg(test)]
+    behind: AtomicU64,
 }
 
 fn wall() -> u64 {
@@ -703,9 +718,12 @@ impl Runtime {
     }
 
     fn command(&self, name: &str) -> Command {
+        let now = wall();
+        #[cfg(test)]
+        let now = now - self.behind.load(Ordering::SeqCst);
         Command {
             kind: name.into(),
-            now: wall(),
+            now,
             elapsed: self
                 .started
                 .elapsed()
@@ -951,8 +969,9 @@ impl Runtime {
         })
     }
 
-    /// Gather the evidence, let the policy core decide, and register and relay what it says.
-    /// Nothing is returned when the PIN work found no free slot in time.
+    /// Let the policy core judge the PIN and the clocks, gather the evidence, let it decide, and
+    /// register and relay what it says. A Spend's intent is on record before anything asks the
+    /// backend (`SPN-23`). Nothing is returned when the PIN work found no free slot in time.
     fn rule(
         &self,
         req: &Request,
@@ -963,9 +982,10 @@ impl Runtime {
         deadline: Instant,
     ) -> Result<Option<(Decision, Option<Value>)>> {
         let mut package = None;
-        if !matches!(gate, "oversize" | "horizon") {
-            command.subordinated = gate == "subordinated";
-            if !command.refresh {
+        let index = acceptance_index(req);
+        let judged = !matches!(gate, "oversize" | "horizon");
+        if !command.refresh {
+            if judged {
                 let _permit = match command.peer {
                     Some(_) => match self.pin_work.take(deadline) {
                         Some(permit) => permit,
@@ -980,6 +1000,25 @@ impl Runtime {
                     PinVerdict::Duress => 2,
                 };
             }
+            let mut arm = Command {
+                kind: "arm".into(),
+                ..command.clone()
+            };
+            command.pin = 0;
+            let mut state = self.state();
+            // A field that is no base64 matches nothing, because no retained one is like it.
+            arm.key = state
+                .retained_key(&index, req)
+                .map_or_else(String::new, |id| id.to_string());
+            self.stamp(&mut arm);
+            let decision = state.apply(&arm, true)?;
+            if decision.code != "armed" {
+                self.relay(&mut state, &decision, command, payload);
+                return Ok(Some((decision, None)));
+            }
+        }
+        if judged {
+            command.subordinated = gate == "subordinated";
             package = self.examine(req, command);
             command.malformed = package.is_none();
         }
@@ -994,50 +1033,28 @@ impl Runtime {
         }
         self.stamp(command);
         let mut state = self.state();
-        let new_key = package.as_ref().map(|package| {
-            let mut index = vec![u8::from(command.refresh)];
-            index.extend(req.expiry().to_le_bytes());
-            index.extend(req.policy_version().to_le_bytes());
-            index.extend(package.primary.psbt_hash);
-            if let Some(escape) = &package.escape {
-                index.extend(escape.psbt_hash);
-            }
-            let index = tagged_hash("btc-policy/vault-node/acceptance/v0", &index);
-            let exact = state
-                .acceptance_keys
-                .get(&index)
-                .into_iter()
-                .flatten()
-                .find(|key| {
-                    // Decoding has already required canonical base64, so text equality is exact.
-                    key.expires == req.expiry()
-                        && key.primary == req.primary()
-                        && key.escape.as_deref() == req.escape()
-                });
-            let token = exact.map_or(state.next_acceptance_key, |key| key.id);
-            command.key = token.to_string();
-            (index, token, exact.is_none())
-        });
-        let reserve = new_key.is_some_and(|(_, _, vacant)| vacant);
+        let known = state.retained_key(&index, req);
+        let token = known.unwrap_or(state.next_acceptance_key);
         let next_key = state
             .next_acceptance_key
-            .checked_add(u64::from(reserve))
+            .checked_add(u64::from(known.is_none()))
             .ok_or("acceptance key space exhausted")?;
+        if package.is_some() {
+            command.key = token.to_string();
+        }
         let decision = state.apply(command, true)?;
-        if matches!(decision.code.as_str(), "accepted" | "repeated") {
-            if let Some((index, id, true)) = new_key {
-                state
-                    .acceptance_keys
-                    .entry(index)
-                    .or_default()
-                    .push(AcceptanceKey {
-                        id,
-                        expires: req.expiry(),
-                        primary: req.primary().into(),
-                        escape: req.escape().map(str::to_owned),
-                    });
-                state.next_acceptance_key = next_key;
-            }
+        if known.is_none() && matches!(decision.code.as_str(), "accepted" | "repeated") {
+            state
+                .acceptance_keys
+                .entry(index)
+                .or_default()
+                .push(AcceptanceKey {
+                    id: token,
+                    expires: req.expiry(),
+                    primary: req.primary().into(),
+                    escape: req.escape().map(str::to_owned),
+                });
+            state.next_acceptance_key = next_key;
         }
         let faults = package
             .as_ref()
@@ -1066,11 +1083,22 @@ impl Runtime {
                 state.candidates.insert(command.escape.clone(), escape);
             }
         }
+        self.relay(&mut state, &decision, command, payload);
+        Ok(Some((decision, faults)))
+    }
+
+    /// Queue the request for every peer, if the core says so.
+    fn relay(
+        &self,
+        state: &mut State,
+        decision: &Decision,
+        command: &Command,
+        payload: Option<Zeroizing<Vec<u8>>>,
+    ) {
         if decision.relay {
             let payload = payload.expect("an oversize request is never relayed");
-            self.queue(&mut state, "request", &command.nonce, payload, req.expiry());
+            self.queue(state, "request", &command.nonce, payload, command.expiry);
         }
-        Ok(Some((decision, faults)))
     }
 
     /// Decode the package and collect every fact the policy core decides on. Nothing is returned
@@ -1348,6 +1376,17 @@ impl Runtime {
             _ => Reply::empty(500),
         })
     }
+}
+
+/// Where the acceptance of this request's exact bytes and commitment context is kept.
+fn acceptance_index(req: &Request) -> [u8; 32] {
+    let mut index = vec![u8::from(req.escape().is_none())];
+    index.extend(req.expiry().to_le_bytes());
+    index.extend(req.policy_version().to_le_bytes());
+    index.extend((req.primary().len() as u64).to_le_bytes());
+    index.extend(req.primary().as_bytes());
+    index.extend(req.escape().unwrap_or_default().as_bytes());
+    tagged_hash("btc-policy/vault-node/acceptance/v0", &index)
 }
 
 fn outpoints(spend: &Spend) -> Vec<String> {
@@ -2235,6 +2274,8 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         changed: Condvar::new(),
         started: Instant::now(),
         salt,
+        #[cfg(test)]
+        behind: AtomicU64::new(0),
     });
     (runtime, listener, workers)
 }

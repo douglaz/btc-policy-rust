@@ -5,20 +5,25 @@ namespace PolicyProofs
 open PolicyCore.Revision5
 
 section
-variable (s : State) (input other : Command) (endsAt : Nat)
+variable (s : State) (input other : Command) (endsAt : Nat) (intent : Intent) (nonce id escape : String)
 
-/-! Taking a nonce changes the nonce log and its high-water, and nothing else. -/
-@[simp] private theorem consume_config : (s.consume input endsAt).config = s.config := rfl
-@[simp] private theorem consume_wall : (s.consume input endsAt).wall = s.wall := rfl
+/-! Taking a nonce and ending its ruling change the nonce log and its high-water, and nothing else. -/
+@[simp] private theorem consume_config : (s.consume input endsAt intent).config = s.config := rfl
+@[simp] private theorem consume_wall : (s.consume input endsAt intent).wall = s.wall := rfl
 @[simp] private theorem consume_candidates :
-    (s.consume input endsAt).candidates = s.candidates := rfl
-@[simp] private theorem consume_charges : (s.consume input endsAt).charges = s.charges := rfl
-@[simp] private theorem consume_acceptances :
-    (s.consume input endsAt).acceptances = s.acceptances := rfl
-@[simp] private theorem consume_acceptance :
-    (s.consume input endsAt).acceptance other = s.acceptance other := rfl
-@[simp] private theorem consume_liveCharges :
-    (s.consume input endsAt).liveCharges other = s.liveCharges other := rfl
+    (s.consume input endsAt intent).candidates = s.candidates := rfl
+@[simp] private theorem consume_charges :
+    (s.consume input endsAt intent).charges = s.charges := rfl
+@[simp] private theorem finish_config : (s.finish nonce id escape).config = s.config := rfl
+@[simp] private theorem finish_candidates :
+    (s.finish nonce id escape).candidates = s.candidates := rfl
+@[simp] private theorem finish_charges : (s.finish nonce id escape).charges = s.charges := rfl
+@[simp] private theorem finish_acceptances :
+    (s.finish nonce id escape).acceptances = s.acceptances := rfl
+@[simp] private theorem finish_acceptance :
+    (s.finish nonce id escape).acceptance other = s.acceptance other := rfl
+@[simp] private theorem finish_liveCharges :
+    (s.finish nonce id escape).liveCharges other = s.liveCharges other := rfl
 end
 
 theorem revision5_lockdown_irreversible (s : State) (now : Nat) (h : s.locked = true) :
@@ -166,10 +171,10 @@ theorem revision5_pruned_nonce_stays_expired (s : State) (input : Command) (ends
 
 theorem revision5_computed_deadline_bound (s : State) (c : Candidate) :
     s.computeDeadline c ≤ s.latest + s.config.duressDelay := by
-  have lowered : ∀ (rows : List Candidate) (pick : Candidate → Bool) (value : Candidate → Nat)
+  have lowered : ∀ {α : Type} (rows : List α) (pick : α → Bool) (value : α → Nat)
       (start : Nat), rows.foldl (fun least row =>
         if pick row then min least (value row) else least) start ≤ start := by
-    intro rows pick value
+    intro _ rows pick value
     induction rows with
     | nil => intro start; exact Nat.le_refl _
     | cons row rest ih =>
@@ -180,7 +185,8 @@ theorem revision5_computed_deadline_bound (s : State) (c : Candidate) :
   unfold State.computeDeadline
   dsimp only
   refine Nat.max_le.mpr ⟨Nat.le_trans (Nat.le_max_right _ _) (Nat.le_add_right _ _), ?_⟩
-  exact Nat.le_trans (lowered _ _ _ _) (Nat.add_le_add_right (lowered _ _ _ _) _)
+  exact Nat.le_trans (lowered _ _ _ _) (Nat.add_le_add_right
+    (Nat.le_trans (lowered _ _ _ _) (lowered _ _ _ _)) _)
 
 theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
     (held : WindowsHeld s) (early : s.armed = true → s.latest < s.deadline) :
@@ -234,7 +240,7 @@ theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
               cases already : old.opened with
               | true => simp [unselected spend already] at selected
               | false =>
-                have := shared.2 old resident
+                have := shared.1.2 old resident
                 simp_all
           · subst same
             simp [unselected spend opened] at selected
@@ -251,13 +257,99 @@ theorem revision5_pin_keeps_rows (s : State) (input : Command) :
   repeat' split
   all_goals exact ⟨_, _, rfl⟩
 
+/-- What `arm` and `admit` do to the state before they settle a gate: they write the nonce log and
+the PIN budget. -/
+def Noted (s u : State) : Prop :=
+  ∃ water rows failures until_, u =
+    { s with highWater := water, consumed := rows, pinFailures := failures, pinLockedUntil := until_ }
+
+/-- The two ways in which a step on one request ends. It leaves without a relay, or it settles one
+gate, and it accepts a Spend only for the reason `accepts`. -/
+def Settled (s : State) (input : Command) (accepts : Prop) (result : State × Reply) : Prop :=
+  ∃ u, Noted s u ∧ ((result.1 = u ∧ result.2.relay = false ∧ result.2.code ≠ "accepted") ∨
+    ∃ gate row delay, result = u.remember input gate row delay ∧
+      (gate = .accepted → input.refresh = false → accepts))
+
+private theorem ingress_never_accepts (s : State) (input : Command) (first : Bool) :
+    s.ingressGate input first ≠ "accepted" := by
+  unfold State.ingressGate
+  dsimp only
+  repeat' split
+  all_goals decide
+
+private theorem entry_never_accepts (s : State) (input : Command) :
+    s.entryGate input ≠ some .accepted := by
+  unfold State.entryGate
+  repeat' split
+  all_goals simp
+
+private theorem late_never_accepts (s : State) (input : Command) :
+    s.lateGate input ≠ some .accepted := by
+  unfold State.lateGate
+  repeat' split
+  all_goals simp
+
+private theorem pin_never_accepts (s : State) (input : Command) :
+    (s.chargePin input).2.1 ≠ some .accepted := by
+  unfold State.chargePin
+  repeat' split
+  all_goals simp
+
+theorem revision5_arm_settles (s : State) (input : Command) : Settled s input False (s.arm input) := by
+  have noted : ∀ intent, Noted s (s.consume input
+      (input.elapsed + 1000 * (input.expiry - s.wall)) intent) := fun _ => ⟨_, _, _, _, rfl⟩
+  unfold State.arm
+  dsimp only
+  split
+  · exact ⟨s, ⟨_, _, _, _, rfl⟩, .inl ⟨rfl, rfl, ingress_never_accepts s input false⟩⟩
+  · split
+    · rename_i gate entered
+      exact ⟨_, noted _, .inr ⟨_, _, _, rfl, fun same => by
+        subst same; exact absurd entered (entry_never_accepts s input)⟩⟩
+    · split
+      · rename_i gate late
+        exact ⟨_, noted _, .inr ⟨_, _, _, rfl, fun same => by
+          subst same; exact absurd late (late_never_accepts _ input)⟩⟩
+      · generalize held : s.consume input _ _ = t
+        obtain ⟨failures, until_, pinned⟩ := revision5_pin_keeps_rows t input
+        have charged : Noted s (t.chargePin input).1 := by
+          rw [pinned, ← held]; exact ⟨_, _, _, _, rfl⟩
+        have refused := pin_never_accepts t input
+        split
+        · rename_i after gate delay found
+          rw [found] at charged refused
+          exact ⟨after, charged, .inr ⟨_, _, _, rfl, fun same => absurd (congrArg some same) refused⟩⟩
+        · rename_i after delay found
+          rw [found] at charged
+          exact ⟨after, charged, .inl ⟨rfl, rfl, by simp [State.observe]⟩⟩
+
+theorem revision5_admit_settles (s : State) (input : Command) :
+    Settled s input (s.ruleSpend input = .accepted) (s.admit input) := by
+  unfold State.admit
+  dsimp only
+  split
+  · rename_i refresh
+    split
+    · exact ⟨s, ⟨_, _, _, _, rfl⟩, .inl ⟨rfl, rfl, ingress_never_accepts s input false⟩⟩
+    · exact ⟨_, ⟨_, _, _, _, rfl⟩, .inr ⟨_, _, _, rfl, fun _ spend => by simp [spend] at refresh⟩⟩
+  · split
+    · exact ⟨s, ⟨_, _, _, _, rfl⟩, .inl ⟨rfl, rfl, by simp [State.observe]⟩⟩
+    · split
+      · exact ⟨_, ⟨_, _, _, _, rfl⟩, .inl ⟨rfl, rfl, by simp [State.observe]⟩⟩
+      · refine ⟨s, ⟨_, _, _, _, rfl⟩, .inr ⟨_, _, _, rfl, fun accepted _ => ?_⟩⟩
+        cases late : s.lateGate input with
+        | none => simpa [late] using accepted
+        | some gate =>
+          simp only [late, Option.getD_some] at accepted
+          exact absurd (accepted ▸ late) (late_never_accepts s input)
+
 theorem revision5_remember_holds_windows (s : State) (input : Command) (gate : Gate)
-    (duress : Bool) (delay : Nat) (held : WindowsHeld s)
+    (row : Consumed) (delay : Nat) (held : WindowsHeld s)
     (early : s.armed = true → s.latest < s.deadline) :
-    WindowsHeld (s.remember input gate duress delay).1 := by
+    WindowsHeld (s.remember input gate row delay).1 := by
   have reached : s.wall ≤ s.latest := Nat.le_max_right _ _
   unfold State.remember
-  dsimp only [State.consume]
+  dsimp only [State.finish]
   split
   · exact held
   · intro row known spend opened selected
@@ -381,26 +473,34 @@ theorem revision5_step_holds_windows (s : State) (input : Command) (held : Windo
     obtain ⟨a, b, d, e⟩ := quiet old
     rw [e]
     exact advanced old resident (a ▸ spend) (b ▸ opened) (d ▸ selected)
+  have settled : ∀ accepts result, Settled t input accepts result → t.locked = false ∨ result.1.candidates =
+      t.candidates ∧ result.1.armed = t.armed ∧ result.1.deadline = t.deadline ∧
+      result.1.config = t.config → WindowsHeld result.1 := by
+    intro _ result shape free
+    rcases free with free | ⟨rows, armed, deadline, config⟩
+    · obtain ⟨u, ⟨_, _, _, _, same⟩, ⟨quiet, _⟩ | ⟨gate, row, delay, ruled, _⟩⟩ := shape
+      · rw [quiet, same]; exact advanced
+      · rw [ruled, same]; exact revision5_remember_holds_windows _ _ _ _ _ advanced (early free)
+    · unfold WindowsHeld
+      rw [rows, armed, deadline, config]; exact advanced
+  have refused : t.locked = true → t.ingressGate input = "lockdown" := by
+    intro locked; simp [State.ingressGate, locked]
   have admitted : WindowsHeld (t.admit input).1 := by
-    unfold State.admit
-    dsimp only
-    split
-    · exact advanced
-    · rename_i passed
-      have free : t.locked = false := by
-        cases locked : t.locked with
-        | false => rfl
-        | true => simp [State.ingressGate, locked] at passed
-      have charged : ∀ gate duress delay,
-          WindowsHeld ((t.chargePin input).1.remember input gate duress delay).1 := by
-        intro gate duress delay
-        obtain ⟨failures, locked, same⟩ := revision5_pin_keeps_rows t input
-        rw [same]
-        exact revision5_remember_holds_windows _ _ _ _ _ advanced (early free)
+    refine settled _ _ (revision5_admit_settles t input) ?_
+    cases locked : t.locked with
+    | false => exact .inl rfl
+    | true =>
+      right
+      unfold State.admit
+      dsimp only
+      simp only [refused locked, locked, Bool.true_or]
       repeat' split
-      all_goals first
-        | exact revision5_remember_holds_windows _ _ _ _ _ advanced (early free)
-        | (rename_i found; have := charged; rw [found] at this; exact this _ _ _)
+      all_goals first | exact ⟨rfl, rfl, rfl, rfl⟩ | contradiction
+  have armed : WindowsHeld (t.arm input).1 := by
+    refine settled _ _ (revision5_arm_settles t input) ?_
+    cases locked : t.locked with
+    | false => exact .inl rfl
+    | true => right; simp [State.arm, refused locked]
   have received : WindowsHeld (t.receipt input).1 := by
     simp only [State.receipt, Id.run]
     split
@@ -440,6 +540,7 @@ theorem revision5_step_holds_windows (s : State) (input : Command) (held : Windo
     all_goals exact advanced
   case h_7 => exact marked _ fun c => by split <;> exact ⟨rfl, rfl, rfl, rfl⟩
   case h_8 => exact marked _ fun c => by split <;> exact ⟨rfl, rfl, rfl, rfl⟩
+  case h_12 => exact armed
   all_goals first | exact advanced | exact held
 
 /-- Over any run of steps from a state without rows, a selected Escape keeps its bound. -/
@@ -455,9 +556,9 @@ theorem revision5_windows_held (s : State) (inputs : List Command) (fresh : s.ca
 
 /-- Whatever ends an admission, its relay bit is the deciding gate's own flag. -/
 theorem revision5_remember_answers_by_gate (s : State) (input : Command) (gate : Gate)
-    (duress : Bool) (delay : Nat) :
-    (s.remember input gate duress delay).2.relay = gate.propagates input.refresh ∧
-      (s.remember input gate duress delay).2.code = gate.code := by
+    (row : Consumed) (delay : Nat) :
+    (s.remember input gate row delay).2.relay = gate.propagates input.refresh ∧
+      (s.remember input gate row delay).2.code = gate.code := by
   cases repeated : gate == .repeated <;> cases accepted : gate == .accepted <;>
     cases quiet : (input.refresh || !gate.stages) <;>
       simp [State.remember, State.observe, repeated, accepted, quiet]
@@ -479,8 +580,8 @@ theorem revision5_pin_keeps_ledger (s : State) (input : Command) :
   repeat' split
   all_goals exact ⟨rfl, rfl⟩
 
-theorem revision5_remember_charges (s : State) (input : Command) (gate : Gate) (duress : Bool)
-    (delay : Nat) : (s.remember input gate duress delay).1.charges = s.charged input gate := by
+theorem revision5_remember_charges (s : State) (input : Command) (gate : Gate) (row : Consumed)
+    (delay : Nat) : (s.remember input gate row delay).1.charges = s.charged input gate := by
   cases accepted : gate == .accepted <;> cases quiet : (input.refresh || !gate.stages) <;>
     simp_all [State.remember, State.charged]
 
@@ -503,68 +604,35 @@ theorem revision5_admission_charges (s : State) (input : Command) :
       (s.admit input).1.charges =
         ⟨input.id, input.hotCharge, input.elapsed, input.expiry, false⟩ :: s.liveCharges input ∧
       hotTotal (s.admit input).1.charges ≤ s.config.hotMaxWindow) := by
-  -- Every branch ends in one gate. Only an accepted Spend charges.
-  have ruled : ∀ (u : State) (gate : Gate) (duress : Bool) (delay : Nat),
-      u.charges = s.charges → u.config = s.config →
-      (gate = .accepted → input.refresh = false → u.ruleSpend input = .accepted) →
-      (u.remember input gate duress delay).1.charges = s.charges ∨
-        ((u.remember input gate duress delay).2.code = "accepted" ∧
-          (u.remember input gate duress delay).1.charges =
-            ⟨input.id, input.hotCharge, input.elapsed, input.expiry, false⟩ :: s.liveCharges input ∧
-          hotTotal (u.remember input gate duress delay).1.charges ≤ s.config.hotMaxWindow) := by
-    intro u gate duress delay same limits rule
-    rw [revision5_remember_charges, (revision5_remember_answers_by_gate u input gate duress delay).2]
+  obtain ⟨u, ⟨_, _, _, _, same⟩, ⟨quiet, _⟩ | ⟨gate, row, delay, ruled, verdict⟩⟩ :=
+    revision5_admit_settles s input
+  · left; rw [quiet, same]
+  · rw [ruled, revision5_remember_charges, (revision5_remember_answers_by_gate _ _ _ _ _).2, same]
     cases spend : input.refresh
     · by_cases accepted : gate = .accepted
       · right
-        have fits := revision5_accepted_spend_fits u input (rule accepted spend)
-        have live : u.liveCharges input = s.liveCharges input := by
-          simp only [State.liveCharges, same, limits]
-        rw [live, limits] at fits
+        have fits := revision5_accepted_spend_fits s input (verdict accepted spend)
         subst accepted
-        refine ⟨rfl, by simp [State.charged, spend, live], ?_⟩
-        simp only [State.charged, spend, live, Bool.false_or, bne_self_eq_false,
+        refine ⟨rfl, by simp [State.charged, State.liveCharges, spend], ?_⟩
+        simp only [State.charged, State.liveCharges, spend, Bool.false_or, bne_self_eq_false,
           Bool.false_eq_true, ite_false, hotTotal, List.map_cons, List.sum_cons] at fits ⊢
         omega
       · left
-        simp [State.charged, accepted, same]
+        simp [State.charged, accepted]
     · left
-      simp [State.charged, spend, same]
-  have pin := revision5_pin_keeps_ledger s input
-  unfold State.admit
-  dsimp only
-  split
-  · exact .inl rfl
-  · split
-    · rename_i gate entered
-      refine ruled s gate _ _ rfl rfl fun accepted _ => ?_
-      subst accepted
-      simp only [State.entryGate] at entered
-      repeat' split at entered
-      all_goals simp at entered
-    · split
-      · rename_i gate late
-        refine ruled s gate _ _ rfl rfl fun accepted _ => ?_
-        subst accepted
-        simp only [State.lateGate] at late
-        repeat' split at late
-        all_goals simp at late
-      · split
-        · rename_i refresh
-          exact ruled s _ _ _ rfl rfl fun _ spend => by simp [spend] at refresh
-        · split
-          · rename_i charged gate delay found
-            rw [found] at pin
-            refine ruled charged gate _ _ pin.1 pin.2
-              fun accepted _ => ?_
-            subst accepted
-            simp only [State.chargePin] at found
-            repeat' split at found
-            all_goals simp at found
-          · rename_i charged delay found
-            rw [found] at pin
-            exact ruled charged _ _ _ pin.1 pin.2
-              fun accepted _ => accepted
+      simp [State.charged, spend]
+
+/-- The arm hook and the PIN book no charge. -/
+theorem revision5_arm_charges_nothing (s : State) (input : Command) :
+    (s.arm input).1.charges = s.charges := by
+  obtain ⟨u, ⟨_, _, _, _, same⟩, ⟨quiet, _⟩ | ⟨gate, row, delay, ruled, verdict⟩⟩ :=
+    revision5_arm_settles s input
+  · rw [quiet, same]
+  · rw [ruled, revision5_remember_charges, same]
+    cases spend : input.refresh
+    · have refused : gate ≠ .accepted := fun accepted => verdict accepted spend
+      simp [State.charged, refused]
+    · simp [State.charged, spend]
 
 /-- `POL-18`: the clock refunds a charge only while this guardian has not exposed it, past its own
 expiry, and once its spend has left the registry. -/
@@ -616,8 +684,9 @@ theorem revision5_hot_window (s : State) (input : Command) :
     · rename_i released
       exact .inr (.inl ⟨by simpa using released, rfl⟩)
     · exact .inl rfl
-  case h_12 => exact .inl rfl
+  case h_13 => exact .inl rfl
   all_goals right; left
+  case h_12 => exact revision5_arm_charges_nothing _ _
   case h_3 => exact (revision5_receipt_keeps_ledger _ _).1
   case h_5 => simp only [State.exportParent]; split <;> rfl
   case h_6 =>
@@ -628,23 +697,19 @@ theorem revision5_hot_window (s : State) (input : Command) :
 
 theorem revision5_step_keeps_config (s : State) (input : Command) :
     (step s input).1.config = s.config := by
-  have kept : ∀ (u : State) (gate : Gate) (duress : Bool) (delay : Nat),
-      (u.remember input gate duress delay).1.config = u.config := by
-    intro u gate duress delay
-    cases accepted : gate == .accepted <;> cases quiet : (input.refresh || !gate.stages) <;>
-      simp [State.remember, accepted, quiet]
-  have pin := (revision5_pin_keeps_ledger (s.advance input.now) input).2
+  have settled : ∀ accepts result, Settled (s.advance input.now) input accepts result →
+      result.1.config = s.config := by
+    intro _ result ⟨u, ⟨_, _, _, _, same⟩, shape⟩
+    rcases shape with ⟨quiet, _⟩ | ⟨gate, row, delay, ruled, _⟩
+    · rw [quiet, same]; rfl
+    · rw [ruled, same]
+      cases accepted : gate == .accepted <;> cases quiet : (input.refresh || !gate.stages) <;>
+        simp [State.remember, State.advance, accepted, quiet]
   unfold step
   dsimp only
   split
-  case h_2 =>
-    unfold State.admit
-    dsimp only
-    repeat' split
-    all_goals first
-      | rfl
-      | exact kept _ _ _ _
-      | (rename_i found; rw [found] at pin; exact (kept _ _ _ _).trans pin)
+  case h_2 => exact settled _ _ (revision5_admit_settles _ input)
+  case h_12 => exact settled _ _ (revision5_arm_settles _ input)
   case h_3 => exact (revision5_receipt_keeps_ledger _ _).2
   case h_4 => dsimp only; rw [revision5_release_leaves_no_trace]; split <;> rfl
   case h_5 => simp only [State.exportParent]; split <;> rfl
@@ -705,12 +770,12 @@ theorem revision5_staged_gates_relay (gate : Gate) (staged : gate.stages = true)
 
 /-- A policy refusal of the Spend or of its Escape is neither relayed nor staged. -/
 theorem revision5_policy_refusal_private (s : State) (input : Command) (gate : Gate)
-    (duress : Bool) (delay : Nat)
+    (row : Consumed) (delay : Nat)
     (policy : gate = .malformed ∨ gate = .oversize ∨ gate = .coverage ∨
       (∃ reason, gate = .escapeViolation reason) ∨
       ∃ reason, reason ≠ .hotBudget ∧ gate = .violation reason) :
-    (s.remember input gate duress delay).2.relay = false ∧
-      (s.remember input gate duress delay).1.candidates = s.candidates := by
+    (s.remember input gate row delay).2.relay = false ∧
+      (s.remember input gate row delay).1.candidates = s.candidates := by
   have quiet : gate.stages = false ∧ gate ≠ .accepted ∧ ∀ refresh, gate.propagates refresh = false := by
     rcases policy with h | h | h | ⟨reason, h⟩ | ⟨reason, other, h⟩ <;> subst h
     · exact ⟨rfl, by simp, by intro r; cases r <;> rfl⟩
@@ -724,37 +789,341 @@ theorem revision5_policy_refusal_private (s : State) (input : Command) (gate : G
   obtain ⟨unstaged, unaccepted, unrelayed⟩ := quiet
   simp [State.remember, unstaged, unaccepted, unrelayed]
 
-/-- `SPN-23`: a Spend refused at gate 13, 14 or 16 names its pair only when its exact key is retained,
-and keeps its own Duress bit either way. -/
+/-- `SPN-23`: a Spend refused at gate 13, 14 or 16 names the pair of its intent and no other, and keeps
+the Duress bit of its intent. -/
 theorem revision5_early_refusal_names_only_a_retained_pair (s : State) (input : Command) (gate : Gate)
-    (duress : Bool) (delay : Nat) (spend : input.refresh = false)
+    (row : Consumed) (delay : Nat) (spend : input.refresh = false)
     (early : gate = .lateExpiry ∨ gate = .lateHorizon ∨ gate = .pinBudget ∨ gate = .pin) :
-    ∃ c, (s.remember input gate duress delay).1.candidates = c :: s.candidates ∧ c.duress = duress ∧
-      (c.id, c.escape) = if s.retained input then (input.id, input.escape) else ("", "") := by
-  rcases early with h | h | h | h <;> subst h <;> cases known : s.retained input <;>
-    simp_all [State.remember, State.retained, Gate.stages, Gate.precedesLookup]
+    ∃ c, (s.remember input gate row delay).1.candidates = c :: s.candidates ∧
+      c.duress = row.intent.duress ∧ c.id = row.intent.id ∧ c.escape = row.intent.escape := by
+  rcases early with h | h | h | h <;> subst h <;>
+    simp [State.remember, Gate.stages, Gate.precedesLookup, spend]
 
-/-- A relayed admission passed every gate that leaves the nonce unused, and the gate that
-answered it is one that may relay. -/
-theorem revision5_admission_relay (s : State) (input : Command)
-    (relayed : (s.admit input).2.relay = true) :
-    s.ingressGate input = "ok" ∧ ∃ gate : Gate,
-      gate.propagates input.refresh = true ∧ (s.admit input).2.code = gate.code := by
-  cases passed : s.ingressGate input == "ok" with
+/-- The arm hook names a pair only from an acceptance that retains exactly the request's key. -/
+theorem revision5_only_an_exact_key_binds (s : State) (input : Command) :
+    (s.retained input = false ∧ s.retainedPair input = ("", "")) ∨
+      ∃ row ∈ s.acceptances, row.key = input.key ∧ s.retainedPair input = (row.id, row.escape) := by
+  unfold State.retainedPair State.retained
+  split
+  · simp_all
+  · split
+    · rename_i row found
+      exact .inr ⟨row, List.mem_of_find?_eq_some found, by simpa using List.find?_some found, rfl⟩
+    · rename_i missing
+      left
+      simp_all
+
+/-- Nothing that ends a ruling changes an intent, but for the ids of one that named no pair. -/
+def SameIntent (row kept : Consumed) : Prop :=
+  kept.nonce = row.nonce ∧ kept.expiry = row.expiry ∧ kept.intent.duress = row.intent.duress ∧
+    kept.intent.firstSeen = row.intent.firstSeen ∧
+    (row.intent.id ≠ "" → kept.intent.id = row.intent.id ∧ kept.intent.escape = row.intent.escape)
+
+/-- An intent of `s` is still in `u`, or its commitment has expired there for good. -/
+def KeepsIntents (s u : State) : Prop :=
+  s.highWater ≤ u.highWater ∧ ∀ row ∈ s.consumed,
+    (∃ kept ∈ u.consumed, SameIntent row kept) ∨ row.expiry ≤ u.highWater
+
+private theorem keeps_same (s u : State) (water : u.highWater = s.highWater)
+    (rows : u.consumed = s.consumed) : KeepsIntents s u :=
+  ⟨Nat.le_of_eq water.symm, fun row known =>
+    .inl ⟨row, rows ▸ known, rfl, rfl, rfl, rfl, fun _ => ⟨rfl, rfl⟩⟩⟩
+
+private theorem keeps_trans {s t u : State} (first : KeepsIntents s t) (second : KeepsIntents t u) :
+    KeepsIntents s u := by
+  refine ⟨Nat.le_trans first.1 second.1, fun row known => ?_⟩
+  rcases first.2 row known with ⟨mid, there, a, b, c, d, e⟩ | gone
+  · rcases second.2 mid there with ⟨kept, last, a', b', c', d', e'⟩ | gone
+    · refine .inl ⟨kept, last, a'.trans a, b'.trans b, c'.trans c, d'.trans d, fun named => ?_⟩
+      have := e named
+      have := e' (this.1 ▸ named)
+      simp_all
+    · exact .inr (b ▸ gone)
+  · exact .inr (Nat.le_trans gone second.1)
+
+private theorem keeps_finish (s : State) (nonce id escape : String) :
+    KeepsIntents s (s.finish nonce id escape) := by
+  refine ⟨Nat.le_refl _, fun row known => .inl ⟨_, List.mem_map.mpr ⟨row, known, rfl⟩, ?_⟩⟩
+  split <;> refine ⟨rfl, rfl, rfl, rfl, fun named => ?_⟩ <;> simp [named]
+
+private theorem keeps_consume (s : State) (input : Command) (endsAt : Nat) (intent : Intent) :
+    KeepsIntents s (s.consume input endsAt intent) := by
+  have grows : ∀ (rows : List Consumed) (water : Nat),
+      water ≤ rows.foldl (fun water row => max water row.expiry) water := by
+    intro rows
+    induction rows with
+    | nil => intro water; exact Nat.le_refl _
+    | cons first rest ih => intro water; exact Nat.le_trans (Nat.le_max_left _ _) (ih _)
+  refine ⟨grows _ _, fun row known => ?_⟩
+  cases live : row.live s.wall input.elapsed with
+  | true => exact .inl ⟨row, List.mem_cons_of_mem _ (List.mem_filter.mpr ⟨known, live⟩),
+      rfl, rfl, rfl, rfl, fun _ => ⟨rfl, rfl⟩⟩
   | false =>
-    have refused : (s.ingressGate input != "ok") = true := by simp [bne, passed]
-    simp [State.admit, refused, State.observe] at relayed
-  | true =>
-    have open_ : (s.ingressGate input != "ok") = false := by simp [bne, passed]
-    have ruled : ∃ state gate duress delay,
-        s.admit input = State.remember state input gate duress delay := by
-      simp only [State.admit, open_]
-      repeat' split
-      all_goals first | contradiction | exact ⟨_, _, _, _, rfl⟩
-    obtain ⟨state, gate, duress, delay, same⟩ := ruled
-    have answer := revision5_remember_answers_by_gate state input gate duress delay
-    rw [same] at relayed ⊢
-    exact ⟨by simpa using passed, gate, answer.1 ▸ relayed, answer.2⟩
+    have reached : ∀ (rows : List Consumed) (water : Nat), row ∈ rows →
+        row.expiry ≤ rows.foldl (fun water row => max water row.expiry) water := by
+      intro rows
+      induction rows with
+      | nil => intro _ member; simp at member
+      | cons first rest ih =>
+        intro water member
+        rcases List.mem_cons.mp member with same | later
+        · subst same; exact Nat.le_trans (Nat.le_max_right _ _) (grows rest _)
+        · exact ih _ later
+    exact .inr (reached _ _ (List.mem_filter.mpr ⟨known, by simp [live]⟩))
+
+private theorem keeps_remember (s : State) (input : Command) (gate : Gate) (row : Consumed)
+    (delay : Nat) : KeepsIntents s (s.remember input gate row delay).1 := by
+  refine keeps_trans (keeps_finish s input.nonce (if gate.precedesLookup then "" else input.id)
+    (if gate.precedesLookup then "" else input.escape)) (keeps_same _ _ ?_ ?_)
+  all_goals
+    simp only [State.remember]
+    split <;> rfl
+
+private theorem keeps_pin (s : State) (input : Command) :
+    KeepsIntents s (s.chargePin input).1 := by
+  obtain ⟨_, _, same⟩ := revision5_pin_keeps_rows s input
+  exact keeps_same _ _ (by rw [same]) (by rw [same])
+
+private theorem keeps_arm (s : State) (input : Command) : KeepsIntents s (s.arm input).1 := by
+  unfold State.arm
+  dsimp only
+  split
+  · exact keeps_same _ _ rfl rfl
+  · split
+    · exact keeps_trans (keeps_consume _ _ _ _) (keeps_remember _ _ _ _ _)
+    · generalize taken : s.consume input _ _ = t
+      have first : KeepsIntents s t := taken ▸ keeps_consume _ _ _ _
+      have pin := keeps_pin t input
+      split
+      · exact keeps_trans first (keeps_remember _ _ _ _ _)
+      · split <;> rename_i found <;> rw [found] at pin
+        · exact keeps_trans first (keeps_trans pin (keeps_remember _ _ _ _ _))
+        · exact keeps_trans first pin
+
+/-- What the arm hook has written when it returns, by the request alone (`DUR-4`). -/
+private theorem arm_from_intent (s : State) (input : Command) (spend : input.refresh = false)
+    (passed : s.ingressGate input = "ok") (entered : s.entryGate input = none) :
+    ∃ intent : Intent, intent.duress = (input.pin == 2) ∧ intent.firstSeen = min s.wall input.seen ∧
+      (intent.id, intent.escape) = s.retainedPair input ∧
+      KeepsIntents (s.consume input (input.elapsed + 1000 * (input.expiry - s.wall)) intent)
+        (s.arm input).1 := by
+  refine ⟨{ id := (s.retainedPair input).1, escape := (s.retainedPair input).2
+            duress := input.pin == 2, firstSeen := min s.wall input.seen, ruling := true },
+    rfl, rfl, rfl, ?_⟩
+  simp only [State.arm, passed, entered, spend, bne_self_eq_false, Bool.or_false, Bool.false_eq_true,
+    ite_false]
+  split
+  · exact keeps_remember _ _ _ _ _
+  · have pin := keeps_pin (s.consume input (input.elapsed + 1000 * (input.expiry - s.wall))
+      { id := (s.retainedPair input).1, escape := (s.retainedPair input).2
+        duress := input.pin == 2, firstSeen := min s.wall input.seen, ruling := true }) input
+    split <;> rename_i found <;> rw [found] at pin
+    · exact keeps_trans pin (keeps_remember _ _ _ _ _)
+    · exact pin
+
+/-- `SPN-23`, `DUR-4`: gate 12 refuses nothing. The first step of a Spend that reaches it records the
+intent, whatever the clocks, the PIN and the budget then say, and before anything asks the backend. -/
+theorem revision5_arm_records_the_intent (s : State) (input : Command) (spend : input.refresh = false)
+    (passed : s.ingressGate input = "ok") (entered : s.entryGate input = none) :
+    (∃ row ∈ (s.arm input).1.consumed, row.nonce = input.nonce ∧ row.expiry = input.expiry ∧
+      row.intent.duress = (input.pin == 2) ∧ row.intent.firstSeen = min s.wall input.seen ∧
+      ((s.retainedPair input).1 ≠ "" → (row.intent.id, row.intent.escape) = s.retainedPair input)) ∨
+      input.expiry ≤ (s.arm input).1.highWater := by
+  obtain ⟨intent, duress, seen, pair, keeps⟩ := arm_from_intent s input spend passed entered
+  have id : intent.id = (s.retainedPair input).1 := congrArg Prod.fst pair
+  have escape : intent.escape = (s.retainedPair input).2 := congrArg Prod.snd pair
+  rcases keeps.2 _ (List.mem_cons_self ..) with ⟨row, known, a, b, c, d, e⟩ | gone
+  · refine .inl ⟨row, known, a, b, c.trans duress, d.trans seen, fun named => ?_⟩
+    have := e (id ▸ named)
+    rw [this.1, this.2, id, escape]
+  · exact .inr gone
+
+theorem revision5_step_keeps_intents (s : State) (input : Command) :
+    KeepsIntents s (step s input).1 := by
+  have moved : KeepsIntents s (s.advance input.now) := keeps_same _ _ rfl rfl
+  have held : ∀ (u : State) (c : Candidate) (peer : Nat), KeepsIntents u (u.noteHolder c peer) := by
+    intro u c peer
+    unfold State.noteHolder
+    split <;> exact keeps_same _ _ rfl rfl
+  unfold step
+  dsimp only
+  split
+  case h_13 => exact keeps_same _ _ rfl rfl
+  all_goals refine keeps_trans moved ?_
+  case h_2 =>
+    unfold State.admit
+    dsimp only
+    repeat' split
+    all_goals first
+      | exact keeps_same _ _ rfl rfl
+      | exact keeps_trans (keeps_consume _ _ _ _) (keeps_remember _ _ _ _ _)
+      | exact keeps_finish _ _ _ _
+      | exact keeps_remember _ _ _ _ _
+  case h_3 =>
+    simp only [State.receipt, Id.run]
+    repeat' split
+    all_goals first
+      | exact keeps_same _ _ rfl rfl
+      | exact held _ _ _
+      | (refine keeps_trans ?_ (held _ _ _); exact keeps_same _ _ rfl rfl)
+  case h_4 =>
+    dsimp only
+    rw [revision5_release_leaves_no_trace]
+    split <;> exact keeps_same _ _ rfl rfl
+  case h_5 => simp only [State.exportParent]; split <;> exact keeps_same _ _ rfl rfl
+  case h_6 =>
+    simp only [State.channel, Id.run]
+    repeat' split
+    all_goals exact keeps_same _ _ rfl rfl
+  case h_12 =>
+    exact keeps_arm _ _
+  all_goals exact keeps_same _ _ rfl rfl
+
+/-- `DUR-5`, `SPN-23`: a holder decision reads the mark of a request for the same pair from gate 12
+on. Take a Spend with the Duress PIN whose exact bytes an acceptance retains, any run of steps after
+its first one, its own ruling among them or still to come, and any other Carrier of that commitment
+that then reaches its quorum in time. The decision arms, and no Hot spend is due from then on. -/
+theorem revision5_a_marked_pair_arms_at_every_decision (s : State) (duress : Command)
+    (later : List Command) (c : Candidate) (peer now : Nat) (kind : duress.kind = "arm")
+    (spend : duress.refresh = false) (pin : duress.pin = 2)
+    (passed : (s.advance duress.now).ingressGate duress = "ok")
+    (entered : (s.advance duress.now).entryGate duress = none)
+    (named : c.id ≠ "") (pair : ((s.advance duress.now).retainedPair duress).1 = c.id)
+    (expiry : c.expiry = duress.expiry) :
+    let t := (later.foldl (fun state input => (step state input).1) (step s duress).1).advance now
+    c.opened = false → c.holders.contains peer = false → t.wall < c.expiry →
+      t.config.threshold ≤ c.holders.length + 1 →
+      (t.noteHolder c peer).armed = true ∧
+        ∀ row elapsed, (t.noteHolder c peer).eligible row false elapsed = false := by
+  intro t closed fresh early quorum
+  have run : ∀ (inputs : List Command) (u : State),
+      KeepsIntents u (inputs.foldl (fun state input => (step state input).1) u) := by
+    intro inputs
+    induction inputs with
+    | nil => intro u; exact keeps_same _ _ rfl rfl
+    | cons input rest ih => intro u; exact keeps_trans (revision5_step_keeps_intents u input) (ih _)
+  have first : (step s duress).1 = ((s.advance duress.now).arm duress).1 := by simp [step, kind]
+  obtain ⟨intent, own, _, ids, keeps⟩ := arm_from_intent _ duress spend passed entered
+  rw [← first] at keeps
+  have kept := keeps_trans keeps (keeps_trans (run later _) (keeps_same _ t rfl rfl))
+  have id : intent.id = c.id := (congrArg Prod.fst ids).trans pair
+  have marked : t.pairDuress c = true := by
+    rcases kept.2 _ (List.mem_cons_self ..) with ⟨row, known, _, _, bit, _, same⟩ | gone
+    · have := (same (id ▸ named)).1
+      simp only [State.pairDuress, Bool.or_eq_true, List.any_eq_true]
+      exact .inr ⟨row, known, by simp [bit, own, pin, this, id, named]⟩
+    · have : t.highWater ≤ t.wall := Nat.le_max_left _ _
+      dsimp only at gone
+      omega
+  have arms : (t.noteHolder c peer).armed = true := by
+    have counted : ¬ c.expiry ≤ t.wall := Nat.not_le.mpr early
+    unfold State.noteHolder
+    simp only [closed, fresh, counted, decide_false, Bool.or_self, Bool.false_eq_true, ite_false,
+      List.length_cons, quorum, decide_true, marked, Bool.and_self, Bool.or_true]
+  exact ⟨arms, fun row elapsed => revision5_armed_blocks_hot _ row elapsed arms⟩
+
+/-- `SPN-18`: only a right PIN on a guardian that is not locked out gets as far as a ruling, and so as
+far as the backend. -/
+theorem revision5_only_a_right_pin_waits (s : State) (input : Command)
+    (waits : (s.arm input).2.code = "armed") :
+    input.pin ≠ 0 ∧ s.pinLockedUntil ≤ input.elapsed / 1000 := by
+  have coded : ∀ gate : Gate, gate.code ≠ "armed" := by
+    intro gate
+    cases gate <;> first | decide | (rename_i reason; cases reason <;> decide)
+  unfold State.arm at waits
+  dsimp only at waits
+  split at waits
+  · exfalso
+    revert waits
+    simp only [State.observe, State.ingressGate]
+    repeat' split
+    all_goals decide
+  · split at waits
+    · exact absurd ((revision5_remember_answers_by_gate _ _ _ _ _).2.symm.trans waits) (coded _)
+    · split at waits
+      · exact absurd ((revision5_remember_answers_by_gate _ _ _ _ _).2.symm.trans waits) (coded _)
+      · split at waits <;> rename_i found
+        · exact absurd ((revision5_remember_answers_by_gate _ _ _ _ _).2.symm.trans waits) (coded _)
+        · simp only [State.chargePin, State.consume] at found
+          by_cases open_ : input.elapsed / 1000 < s.pinLockedUntil
+          · simp [open_] at found
+          · by_cases wrong : input.pin = 0
+            · simp [open_, wrong] at found
+            · exact ⟨wrong, Nat.not_lt.mp open_⟩
+
+/-- The second step of a Spend judges no PIN: it reads neither the verdict nor the budget. -/
+theorem revision5_ruling_reads_no_pin (s : State) (input : Command) (pin until_ : Nat)
+    (failures : List Nat) (spend : input.refresh = false) :
+    ({ s with pinFailures := failures, pinLockedUntil := until_ }.admit { input with pin }).2 =
+      (s.admit input).2 := by
+  have ruled : ∀ (gate : Gate) (row : Consumed),
+      ({ s with pinFailures := failures, pinLockedUntil := until_ }.remember { input with pin }
+        gate row).2 = (s.remember input gate row).2 := by
+    intro gate row
+    unfold State.remember
+    dsimp only
+    split
+    · cases gate == .repeated <;> rfl
+    · rfl
+  cases input
+  dsimp only at spend
+  subst spend
+  unfold State.admit
+  simp only [Bool.false_eq_true, ite_false]
+  generalize found : s.ruling _ = waiting
+  have same : { s with pinFailures := failures, pinLockedUntil := until_ }.ruling _ = waiting := found
+  rw [same]
+  cases waiting with
+  | none => rfl
+  | some row =>
+    dsimp only
+    cases s.locked || s.poisoned with
+    | true => rfl
+    | false => exact ruled _ row
+
+/-- A relayed answer passed every gate that leaves the nonce unused, and the gate that answered it is
+one that may relay. The second step of a Spend finds the intent that its first step wrote. -/
+theorem revision5_admission_relay (s : State) (input : Command) :
+    ((s.arm input).2.relay = true → s.ingressGate input = "ok" ∧ ∃ gate : Gate,
+      gate.propagates input.refresh = true ∧ (s.arm input).2.code = gate.code) ∧
+    ((s.admit input).2.relay = true →
+      (if input.refresh then s.ingressGate input = "ok"
+        else ∃ row ∈ s.consumed, row.nonce = input.nonce ∧ row.intent.ruling = true) ∧
+      ∃ gate : Gate, gate.propagates input.refresh = true ∧ (s.admit input).2.code = gate.code) := by
+  have gated : ∀ accepts result, Settled s input accepts result → result.2.relay = true →
+      ∃ gate : Gate, gate.propagates input.refresh = true ∧ result.2.code = gate.code := by
+    intro _ result ⟨u, _, shape⟩ relayed
+    rcases shape with ⟨_, quiet, _⟩ | ⟨gate, row, delay, ruled, _⟩
+    · simp [quiet] at relayed
+    · have answer := revision5_remember_answers_by_gate u input gate row delay
+      rw [ruled] at relayed ⊢
+      exact ⟨gate, answer.1 ▸ relayed, answer.2⟩
+  refine ⟨fun relayed => ⟨?_, gated _ _ (revision5_arm_settles s input) relayed⟩,
+    fun relayed => ⟨?_, gated _ _ (revision5_admit_settles s input) relayed⟩⟩
+  · unfold State.arm at relayed
+    dsimp only at relayed
+    split at relayed
+    · simp [State.observe] at relayed
+    · rename_i passed
+      simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not] at passed
+      exact passed.1
+  · unfold State.admit at relayed
+    dsimp only at relayed
+    split
+    · rename_i refresh
+      simp only [refresh, ite_true] at relayed
+      split at relayed
+      · simp [State.observe] at relayed
+      · rename_i passed
+        simpa using passed
+    · rename_i refresh
+      simp only [refresh, Bool.false_eq_true, ite_false] at relayed
+      split at relayed
+      · simp [State.observe] at relayed
+      · rename_i row found
+        have known := List.find?_some found
+        simp only [Bool.and_eq_true, beq_iff_eq] at known
+        exact ⟨row, List.mem_of_find?_eq_some found, known⟩
 
 /-- End to end: a Spend with a policy violation gets that violation as its answer, reaches no
 peer and leaves this node outside the Carrier's holder set. -/
@@ -764,18 +1133,40 @@ theorem revision5_violating_spend_stays_local (s : State) (input : Command) (rea
     (timely : s.lateGate input = none) (unlocked : s.pinLockedUntil ≤ input.elapsed / 1000)
     (pin : input.pin ≠ 0) (decoded : input.malformed = false) (fresh : s.retained input = false)
     (evidence : input.present = true) (violated : input.violation s.config = some reason) :
-    (s.admit input).2.code = reason.code ∧ (s.admit input).2.relay = false ∧
-      (s.admit input).1.candidates = s.candidates := by
-  have charge : s.chargePin input = (s, none, 0) := by
-    simp [State.chargePin, Nat.not_lt.mpr unlocked, pin]
-  have ruled : s.ruleSpend input = .violation reason := by
-    simp [State.ruleSpend, decoded, fresh, evidence, violated]
-  have result : s.admit input = s.remember input (.violation reason) (input.pin == 2) := by
-    simp [State.admit, passed, entered, timely, spend, charge, ruled]
-  rw [result]
-  have hidden := revision5_policy_refusal_private s input (.violation reason) (input.pin == 2) 0
+    let armed := (s.arm input).1
+    (armed.admit input).2.code = reason.code ∧ (armed.admit input).2.relay = false ∧
+      (armed.admit input).1.candidates = s.candidates := by
+  let intent : Intent := { id := (s.retainedPair input).1, escape := (s.retainedPair input).2
+                           duress := input.pin == 2, firstSeen := min s.wall input.seen, ruling := true }
+  let endsAt := input.elapsed + 1000 * (input.expiry - s.wall)
+  let held := s.consume input endsAt intent
+  let row : Consumed := ⟨input.nonce, input.expiry, endsAt, intent⟩
+  have waits : (s.arm input).1 = held := by
+    have timely : held.lateGate input = none := timely
+    have charge : held.chargePin input = (held, none, 0) := by
+      simp [State.chargePin, held, State.consume, Nat.not_lt.mpr unlocked, pin]
+    simp only [State.arm, passed, entered, spend, bne_self_eq_false, Bool.or_false,
+      Bool.false_eq_true, ite_false]
+    simp only [held, endsAt, intent] at timely charge ⊢
+    simp only [timely, charge]
+  have free : (s.locked || s.poisoned) = false := by
+    cases shut : s.locked || s.poisoned with
+    | false => rfl
+    | true => simp [State.ingressGate, shut] at passed
+  have found : held.ruling input.nonce = some row := by
+    simp [State.ruling, held, row, State.consume, intent]
+  have ruled : held.ruleSpend input = .violation reason := by
+    have fresh : held.retained input = false := fresh
+    simp [State.ruleSpend, decoded, fresh, evidence, held, violated]
+  have result : held.admit input = held.remember input (.violation reason) row := by
+    have timely : held.lateGate input = none := timely
+    have free : (held.locked || held.poisoned) = false := free
+    simp [State.admit, spend, found, free, timely, ruled]
+  intro armed
+  simp only [armed, waits, result]
+  have hidden := revision5_policy_refusal_private held input (.violation reason) row 0
     (.inr (.inr (.inr (.inr ⟨reason, policy, rfl⟩))))
-  exact ⟨(revision5_remember_answers_by_gate s input _ _ 0).2, hidden⟩
+  exact ⟨(revision5_remember_answers_by_gate held input _ _ 0).2, hidden⟩
 
 /-- The first violation of a decodable, fresh Spend is the one the caller is told. -/
 theorem revision5_violation_preserved (s : State) (input : Command) (reason : Violation)
@@ -802,17 +1193,17 @@ theorem revision5_retained_key_repeats (s : State) (input : Command)
 
 /-- A repeated acceptance answers with the first one verbatim, charges nothing and is relayed. -/
 theorem revision5_repeat_is_verbatim (s : State) (input : Command) (first : Acceptance)
-    (duress : Bool) (delay : Nat) (known : s.acceptance input = some first) :
-    let result := s.remember input .repeated duress delay
+    (row : Consumed) (delay : Nat) (known : s.acceptance input = some first) :
+    let result := s.remember input .repeated row delay
     result.2.firstSeen = first.firstSeen ∧ result.2.remaining = first.remaining ∧
       result.2.relay = true ∧ result.1.charges = s.charges := by
   cases kind : input.refresh <;>
     simp [State.remember, State.observe, State.charged, Gate.stages, Gate.propagates, known, kind]
 
 /-- An acceptance is retained under its key, so the same request under a new nonce repeats it. -/
-theorem revision5_acceptance_retained (s : State) (input : Command) (duress : Bool) (delay : Nat)
+theorem revision5_acceptance_retained (s : State) (input : Command) (row : Consumed) (delay : Nat)
     (keyed : input.key.isEmpty = false) :
-    (s.remember input .accepted duress delay).1.retained input = true := by
+    (s.remember input .accepted row delay).1.retained input = true := by
   cases known : s.acceptances.any (·.key == input.key) <;>
     simp [State.remember, State.retained, keyed, known]
 

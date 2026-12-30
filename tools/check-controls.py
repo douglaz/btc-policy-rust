@@ -72,6 +72,22 @@ RUST_CONTROLS = [
         "rev5::tests::a_commitment_that_a_wrong_clock_removed_stays_out_and_keeps_its_duress_bit",
     ),
     (
+        "arm-hook-finds-no-pair",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        ".map_or_else(String::new, |id| id.to_string());",
+        ".map_or_else(String::new, |_| String::new());",
+        "rev5::runtime::drills::a_refused_duress_request_names_only_the_pair_of_its_exact_bytes",
+    ),
+    (
+        "backend-asked-before-the-arm-hook",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "            command.pin = 0;\n",
+        "            command.pin = 0;\n            self.examine(req, &mut command.clone());\n",
+        "rev5::runtime::drills::a_decision_during_the_preflight_reads_the_duress_mark",
+    ),
+    (
         "duress-alone-allocates-an-escape-history-slot",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
@@ -82,7 +98,8 @@ RUST_CONTROLS = [
         "                        selected: false,\n"
         "                    },\n"
         "                );",
-        "                if command.pin == 2 {\n"
+        "                let pin = self.held.pins.classify(req.pin().as_bytes())?;\n"
+        "                if matches!(pin, PinVerdict::Duress) {\n"
         "                    Arc::make_mut(&mut state.escape_history).insert(\n"
         "                        command.escape.clone(),\n"
         "                        EscapeMaterial { spend: Arc::clone(&escape.spend), selected: false },\n"
@@ -972,8 +989,17 @@ def main() -> int:
         (
             "similar-request-names-the-pair",
             "PolicyCore/Revision5.lean",
-            "    let bound := !gate.precedesLookup || s.retained input\n",
-            "    let bound := true\n",
+            '    | none => ("", "")\n\n/-- Gates 11 to 14',
+            "    | none => (input.id, input.escape)\n\n/-- Gates 11 to 14",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
+            "mark-read-from-staged-requests-alone",
+            "PolicyCore/Revision5.lean",
+            "    row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id) ||\n"
+            "  s.consumed.any fun row => row.intent.duress && !c.id.isEmpty && row.intent.id == c.id\n",
+            "    row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id)\n",
             ["lake", "build", "PolicyProofs.Revision5Proofs"],
             "Revision5Proofs",
         ),

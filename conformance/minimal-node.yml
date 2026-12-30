@@ -177,16 +177,24 @@ requirements:
   - id: SPN-23
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial
-    limits: the pair is bound and the intent written after the chain preflight and not at gate 12, so the gate 16 cases of CNF-158 do not pass; the guardian records no refusals to replay; the equal work under the three PINs is not measured
+    limits: the guardian records no refusals to replay; the equal work of the arm hook under the three PINs is not measured
     implementation: lean/PolicyCore/Revision5.lean
     theorems:
+      - PolicyProofs.revision5_arm_records_the_intent
+      - PolicyProofs.revision5_only_an_exact_key_binds
+      - PolicyProofs.revision5_a_marked_pair_arms_at_every_decision
       - PolicyProofs.revision5_early_refusal_names_only_a_retained_pair
+      - PolicyProofs.revision5_only_a_right_pin_waits
+      - PolicyProofs.revision5_ruling_reads_no_pin
       - PolicyProofs.revision5_retained_key_repeats
     tests:
       - crates/policy-ffi/src/rev5.rs
       - crates/policy-node/src/rev5/runtime/drills.rs
     controls:
       - similar-request-names-the-pair
+      - mark-read-from-staged-requests-alone
+      - arm-hook-finds-no-pair
+      - backend-asked-before-the-arm-hook
   - id: STO-14
     status: verified
     implementation: crates/policy-node/src/rev5/runtime/duties.rs
