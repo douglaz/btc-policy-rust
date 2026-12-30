@@ -65,7 +65,9 @@ time.
 
 A guardian acknowledges a peer's copy of a spend request only once it has ruled
 on the request and started to relay it. Until then it answers 429, and the peer
-retries. A request refused by policy is not relayed. An over-cap spend and
+retries. In Lockdown it admits no new request, but it still counts the copies of
+a request that it had passed on before: the last one can complete the quorum of an
+Escape. The answer is the same under both PINs. A request refused by policy is not relayed. An over-cap spend and
 refusals that depend on one guardian's own state, such as its clock, are.
 
 A guardian keeps every transaction that it accepted for as long as it runs, because a

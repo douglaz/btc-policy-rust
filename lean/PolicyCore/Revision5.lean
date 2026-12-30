@@ -193,8 +193,12 @@ structure Candidate where
   duress : Bool
   holders : List Nat
   opened : Bool
-  /-- The time that the latest holder decision that opened or selected this row started from. -/
+  /-- The time that the latest holder decision that opened or selected this row started from, or one
+  after the cutoff, which moves the window of every selected Escape (`DUR-20`). -/
   decidedAt : Nat := 0
+  /-- The window of this pair's Escape has closed on an armed node. No later `T` opens it again
+  (`SPN-41`). -/
+  closed : Bool := false
   /-- `D`, in milliseconds of the monotonic clock. No peer's receipt counts from then on (`DUR-6`). -/
   endsAt : Nat := 0
   refresh : Bool
@@ -289,6 +293,10 @@ structure Reply where
 def Candidate.close (c : Candidate) (cfg : Config) : Nat :=
   min c.expiry (c.fireAt + cfg.slack)
 
+/-- A holder decision has opened this pair or selected its Escape, under either PIN. -/
+def Candidate.decided (c : Candidate) : Bool :=
+  !c.refresh && (c.opened || 0 < c.decidedAt)
+
 def State.pending (s : State) : List String :=
   (s.candidates.filter fun c => c.admitted && !c.refresh && !c.settled && s.wall ≤ c.expiry).map (·.id)
 
@@ -330,7 +338,8 @@ def State.advance (s : State) (raw : Nat) : State :=
   -- A row that the registry drops stays as the record of its commitment and of its Duress bit
   -- while a corrected clock can still bring that commitment back (`SPN-32`, `NCH-40`).
   let candidates := (s.candidates.filter fun c => s.keeps now c || s.highWater < c.expiry).map fun c =>
-    if s.keeps now c then c else { c with admitted := false }
+    let closed := c.closed || (s.deadline + s.config.slack < now && s.armed && c.decided)
+    if s.keeps now c then { c with closed } else { c with closed, admitted := false }
   { s with
     wall := now
     locked := s.locked || (s.armed && s.deadline ≤ { s with wall := now }.latest)
@@ -389,6 +398,9 @@ def State.noteHolder (s : State) (c : Candidate) (peer : Nat) : State :=
     let deadline := if !opened then s.deadline
       else pick s.armed (max s.wall (min s.deadline computed)) computed
     let armed := if opened then either s.armed duress else s.armed
+    -- After the cutoff this decision writes a later `T`, and with it the window of every selected
+    -- Escape (`DUR-20`). No node gets here without Lockdown.
+    let moved := opened && s.deadline < s.wall && s.armed
     let candidates := s.candidates.map fun row =>
       if row.nonce == c.nonce then
         { row with
@@ -401,6 +413,7 @@ def State.noteHolder (s : State) (c : Candidate) (peer : Nat) : State :=
           opened := row.opened || (c.accepts && !c.id.isEmpty && row.id == c.id)
           duress := either row.duress duress
           decidedAt := s.latest }
+      else if moved && row.decided then { row with decidedAt := s.latest }
       else row
     { s with
       deadline
@@ -450,10 +463,14 @@ def State.finish (s : State) (nonce id escape : String) : State :=
             escape := if row.intent.id.isEmpty then escape else row.intent.escape } }
       else row }
 
+/-- Count a peer as a holder of a Carrier that this node has staged (`NCH-29`). Lockdown ends no
+decision that is still due (`SPN-23`): it can complete the quorum of an Escape and releases nothing
+Hot. A poisoned node decides nothing, and the exception for an old envelope ends with Lockdown
+(`NCH-37`). `decided` says that this receipt brought the decision, under both PINs alike. -/
 def State.receipt (s : State) (input : Command) : State × Reply := Id.run do
   let quiet := if input.outerStale then "stale" else "known"
   let reject := fun code => (s, s.observe code)
-  if s.poisoned || s.locked then return reject quiet
+  if s.poisoned || (s.locked && input.outerStale) then return reject quiet
   let some peer := input.peer | return reject quiet
   let some c := s.candidates.find? (fun c => c.nonce == input.nonce)
     | return reject (if s.knows input.nonce then quiet else "new")
@@ -464,14 +481,14 @@ def State.receipt (s : State) (input : Command) : State × Reply := Id.run do
   if c.signature == input.signature || alternate == some input.claim then
     if input.outerStale then return reject "retry"
     let next := s.noteHolder c peer
-    return (next, next.observe "known")
+    return (next, next.observe (if s.config.threshold ≤ c.holders.length + 1 then "decided" else "known"))
   if input.carrier.isEmpty then return reject (if alternate.isNone then "derive" else quiet)
   if c.carrier != input.carrier || alternate.isSome then return reject quiet
   let c := { c with alternateClaims := (peer, input.claim) :: c.alternateClaims }
   let next := { s with candidates := s.candidates.map (fun row => if row.nonce == c.nonce then c else row) }
   if input.outerStale then return (next, next.observe "retry")
   let next := next.noteHolder c peer
-  return (next, next.observe "known")
+  return (next, next.observe (if s.config.threshold ≤ c.holders.length + 1 then "decided" else "known"))
 
 /-- The retained answer for this request's exact pair. -/
 def State.acceptance (s : State) (input : Command) : Option Acceptance :=
@@ -708,7 +725,7 @@ Lockdown does not show that this window is open: it latches at the ratchet, and 
 clock is corrected to before `T` (`DUR-7`, `DUR-20`). -/
 def State.eligible (s : State) (c : Candidate) (escape : Bool) (elapsed : Nat) : Bool :=
   c.admitted && c.opened && !s.poisoned && s.closeRead c escape ≤ s.closesAt c escape &&
-    if escape then s.locked && c.duress && s.armed && s.deadline ≤ s.wall
+    if escape then s.locked && c.duress && !c.closed && s.armed && s.deadline ≤ s.wall
     else !c.settled && !s.locked && !s.armed && c.fireAt ≤ s.wall &&
       (if c.refresh then !s.refreshBlocked else c.holdAt ≤ elapsed)
 

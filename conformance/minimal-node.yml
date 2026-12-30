@@ -276,6 +276,22 @@ requirements:
       - equal-fee-refresh-replaces
       - replaced-refresh-reported-without-its-fee
       - replacement-treats-an-absent-parent-as-confirmed
+  - id: NCH-29
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: partial
+    limits: the holder count in Lockdown is covered here, not each reply of the table
+    implementation: lean/PolicyCore/Revision5.lean
+    theorems:
+      - PolicyProofs.revision5_lockdown_ends_no_pending_decision
+      - PolicyProofs.revision5_a_poisoned_node_counts_no_holder
+    tests:
+      - crates/policy-ffi/src/rev5.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - lockdown-ends-a-pending-decision
+      - poisoned-node-decides
+      - lockdown-drops-a-peers-copy
+      - repeated-copy-ends-the-escape-view
   - id: DUR-13
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial
@@ -289,6 +305,7 @@ requirements:
     controls:
       - unmarked-record-starts-the-countdown
   - id: DUR-20
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: verified
     implementation: lean/PolicyCore/Revision5.lean
     theorems:
@@ -301,3 +318,6 @@ requirements:
     controls:
       - escape-row-dies-with-its-commitment
       - later-decisions-keep-an-opened-row
+      - late-decision-leaves-the-other-windows
+      - late-decision-opens-a-closed-window
+      - moved-escape-window-forgotten

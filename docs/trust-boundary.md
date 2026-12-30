@@ -23,8 +23,10 @@ lists the theorems.
   - *Lockdown and Escape.* Lockdown is final, an armed guardian releases no Hot spend,
     an Escape needs Lockdown, is released only inside its window and stays due until that
     closes, the row of a selected Escape lives that long, every row leaves by its own
-    times, and an armed cutoff never moves later at a holder decision. Lockdown can come
-    before the window opens, when the clock ran ahead and was corrected.
+    times, and an armed cutoff never moves later at a holder decision, except to the present
+    time when it has passed. Lockdown ends no decision that is still due, and a window that
+    has closed stays closed. Lockdown can come before the window opens, when the clock ran
+    ahead and was corrected.
     How the cutoff is computed is tested, not proved.
   - *Admission.* Which outcomes are relayed, stored and repeated, which refusals name
     the pair of an accepted Spend, and that a request with the Duress PIN marks that pair in

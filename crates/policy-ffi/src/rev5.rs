@@ -771,6 +771,58 @@ mod tests {
         }
     }
 
+    /// `NCH-29`, `SPN-23`: Lockdown admits nothing new, but the last receipt of a Carrier staged before
+    /// it still brings that Carrier's decision. The reply is the same under both PINs.
+    #[test]
+    fn a_receipt_after_lockdown_brings_the_decision_that_is_still_due() {
+        let staged = |engine: &Guardian, nonce: &str, pin| {
+            let carrier = Command {
+                pin,
+                hot_charge: 0,
+                ..at(1001, spend(nonce))
+            };
+            assert_eq!(code(engine, &carrier), "accepted");
+            carrier
+        };
+        let run = |pin| {
+            let engine = engine();
+            // This one expires first of all, and its spend's window caps `T` at 1014.
+            let first = Command {
+                pin: 2,
+                expiry: 1025,
+                ..at(1000, spend("a"))
+            };
+            open(&engine, &first);
+            let last = staged(&engine, "b", pin);
+            let chain = ["c", "d", "e", "f", "g", "h"].map(|nonce| staged(&engine, nonce, 1));
+            let late = staged(&engine, "late", 2);
+            assert!(locked(&engine, 1014));
+            for new in [spend("new"), refresh("new", 5)] {
+                assert_eq!(code(&engine, &at(1015, new)), "lockdown");
+            }
+            assert_eq!(code(&engine, &release("escape-b", 1020)), "waiting");
+            let reply = engine.step(&relayed(1020, &last), true).unwrap();
+            // A decision after `T` writes the present time (`DUR-13`), and with it the window of
+            // every selected Escape (`DUR-20`).
+            let opened = engine.step(&release("escape-b", 1030), true).unwrap();
+            assert_eq!(code(&engine, &release("id-b", 1025)), "waiting");
+            for (carrier, now) in chain.iter().zip((1030..).step_by(10)) {
+                code(&engine, &relayed(now, carrier));
+            }
+            let kept = engine.step(&release("escape-a", 1090), true).unwrap();
+            assert_eq!((kept.code.as_str(), kept.release_until), ("release", 1090));
+            assert_eq!(code(&engine, &release("escape-a", 1091)), "unknown");
+            // No later decision opens a window that has closed (`SPN-41`).
+            code(&engine, &relayed(1100, &late));
+            assert_eq!(code(&engine, &release("escape-b", 1100)), "waiting");
+            assert_eq!(code(&engine, &release("escape-late", 1110)), "release");
+            (reply, opened.code)
+        };
+        let ((normal, closed), (duress, opened)) = (run(1), run(2));
+        assert_eq!((closed.as_str(), opened.as_str()), ("waiting", "release"));
+        assert_eq!(format!("{normal:?}"), format!("{duress:?}"));
+    }
+
     #[test]
     fn a_nonce_is_pruned_by_an_accept_after_both_its_clocks_and_never_returns() {
         let run = |elapsed| {

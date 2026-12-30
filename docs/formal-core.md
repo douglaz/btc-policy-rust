@@ -5,16 +5,16 @@ The verified policy kernel lives under `lean/` with zero Mathlib dependencies:
 - `PolicyCore/Revision5.lean`: the guardian calls this kernel for admission, replay checks, holder quorum, Lockdown, and signing eligibility.
 - `packages/btc-codec-lean/`: SegWit/legacy wire codec, BIP-143 preimages, and Bitcoin Core's script-specific dust thresholds.
 
-## Audited Theorem Inventory (61 Required Theorems)
+## Audited Theorem Inventory (65 Required Theorems)
 
-`lake exe policy-audit` enforces that all 61 required theorems are present and depend strictly on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound` — zero `sorryAx`, zero `Lean.ofReduceBool`), and `lake env leanchecker --fresh` independently replays `PolicyProofs` and `PolicyFfi`.
+`lake exe policy-audit` enforces that all 65 required theorems are present and depend strictly on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound` — zero `sorryAx`, zero `Lean.ofReduceBool`), and `lake env leanchecker --fresh` independently replays `PolicyProofs` and `PolicyFfi`.
 
 The audit also refuses what would let the programs run something else than the term that the kernel checked, in every module of the core, the codec, the proofs and the bridge: an `implemented_by`, `extern`, `init` or `csimp` attribute, an `unsafe`, `partial` or `opaque` declaration, and a definition with the name of another function's compiled body. It accepts two forms that Lean writes itself, a type's constructor number and the body of a structural recursion, after comparing them with the checked definition. A local `csimp` attribute leaves no trace in the compiled file, so no Lean source except the audit may contain that word. The audit does not see a program that runs while a module is compiled and puts the word together.
 
 The required theorems are:
 
 - **Codec:** `dust_*_exact` (5 script types), `dust_op_return_zero`, `bip143_all_signed_fields`, `parseTx_serializeSegwit` and `parseCompactSize_encodeCompactSize`.
-- **Guardian:** 51 theorems named `revision5_*`, described below, and `exhibit_repeated_decisions_keep_no_old_row`.
+- **Guardian:** 55 theorems named `revision5_*`, described below, and `exhibit_repeated_decisions_keep_no_old_row`.
 
 ## Proof boundary
 
@@ -37,9 +37,13 @@ The `revision5_*` theorems cover:
   keeps the sum of the booked charges within the limit over any run of steps;
 - that a corrected clock is followed down to the high-water of the pruned nonces,
   and that no clock step makes a pruned nonce valid again;
-- that an armed `T` never moves later at a holder decision, that the row of a
-  selected Escape lives until its window closes in every state that a run of steps
-  reaches, and that later decisions of other pairs keep no row;
+- that an armed `T` never moves later at a holder decision, except to the present time
+  when it has passed, that the row of a selected Escape lives until its window closes in
+  every state that a run of steps reaches, that later decisions of other pairs keep no row
+  before the cutoff, and that a window which has closed on an armed node stays closed;
+- that Lockdown ends no holder decision that is still due: the receipt that completes the
+  quorum of a resident Carrier counts there too and releases nothing Hot, but a poisoned
+  node counts none;
 - that a holder decision's Duress bit is the OR over every record of its commitment, and
   that its start is the earliest first sight among the marked ones. That both PINs do the
   same work there follows from how the two are written, and no theorem says it;

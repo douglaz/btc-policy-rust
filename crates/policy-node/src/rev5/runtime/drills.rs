@@ -952,7 +952,7 @@ fn check_escape_pass(extra_due: bool) {
                 peer: Some(1),
                 ..admit
             };
-            assert_eq!(state.apply(&receipt, true).unwrap().code, "known");
+            assert_eq!(state.apply(&receipt, true).unwrap().code, "decided");
         }
         let candidate = Candidate::new(spend, now + 300, true, 0);
         let material = EscapeMaterial {
@@ -1300,7 +1300,8 @@ fn a_hot_spend_that_the_network_loses_is_not_sent_again() {
     assert_eq!(script.count("sendrawtransaction"), sent);
 }
 
-/// `DUR-20`: with a long delay, an Escape's window can close hours after its commitment expired.
+/// `DUR-20`: with a long delay, an Escape's window can close hours after its commitment expired. A
+/// decision after the cutoff can move it further, and only the policy core knows that.
 #[test]
 fn an_escape_is_kept_until_the_last_window_it_can_have() {
     LONGER.set(7200);
@@ -1318,6 +1319,17 @@ fn an_escape_is_kept_until_the_last_window_it_can_have() {
     }
     let _ = runtime.release_pass(&mut MempoolRead::default());
     assert!(runtime.state().candidates.keys().eq(["kept"]));
+
+    LONGER.set(0);
+    let script = Arc::new(Script::default());
+    let federation = script.prepared(SLACK);
+    let runtime = &federation.members[0].0;
+    due_escape_at(runtime, &federation, &script, ESCAPE_FEE);
+    let mut state = runtime.state();
+    state.candidates.get_mut("escape").unwrap().expires = wall() - 7400;
+    drop(state);
+    let _ = runtime.release_pass(&mut MempoolRead::default());
+    assert!(runtime.state().candidates.contains_key("escape"));
 }
 
 /// Pass a transaction through the policy checks, which also derive what a guardian signs.
@@ -1423,7 +1435,8 @@ fn select_escape(
             peer: Some(peer),
             ..admit.clone()
         };
-        assert_eq!(state.apply(&receipt, true).unwrap().code, "known");
+        let counted = state.apply(&receipt, true).unwrap().code;
+        assert!(["known", "decided"].contains(&counted.as_str()), "{counted}");
     }
     assert!(
         state
@@ -1808,6 +1821,71 @@ fn a_decision_during_the_preflight_reads_the_duress_mark() {
             }
         });
     }
+}
+
+/// `NCH-29`, `SPN-23`: a pair is one holder short when Lockdown latches. The last peer's copy still
+/// counts and brings the pair's decision, with the same reply under both PINs. Nothing new gets in,
+/// and `NCH-37` keeps a stale envelope out.
+#[test]
+fn a_copy_that_comes_after_lockdown_still_counts_its_sender() {
+    // No time of this test may reach `T`.
+    LONGER.set(1000);
+    let opened = [NORMAL_PIN, DURESS_PIN].map(|pin| {
+        let script = Arc::new(Script::default());
+        let federation = script.prepared(SLACK);
+        let runtime = &federation.members[0].0;
+        let request = |vout, pin| {
+            let coin = (COIN.0, vout, COIN.2);
+            let (spend, _) = federation.psbt(coin, &federation.hot, HOT_FEE);
+            let (escape, txid) = federation.psbt(coin, &federation.escape, ESCAPE_FEE);
+            let fields = json!({"spend": spend, "escape": escape, "pin": pin});
+            let body = federation.request("spend", fields, wall() + 100 + LONGER.get());
+            (Request::parse(body.as_bytes()).unwrap(), txid)
+        };
+        let ask = |request: &Request, peer, stale| -> Value {
+            let reply = runtime.request(request, peer, stale).unwrap();
+            serde_json::from_slice(&reply.body).unwrap()
+        };
+        let peer = Some(1 - runtime.local);
+        let [(duress, _), (last, escape)] = [(0, DURESS_PIN), (1, pin)].map(|(vout, pin)| {
+            let (request, escape) = request(vout, pin);
+            let reply = ask(&request, None, false);
+            assert!(reply["accepted"].is_object(), "{reply}");
+            runtime.finish(&mut runtime.state(), request.nonce());
+            (request, escape)
+        });
+        assert_eq!(ask(&duress, peer, false)["status"], "ACCEPTED");
+        let later = |name: &str| {
+            let mut command = runtime.command(name);
+            command.now += DURESS + LONGER.get() + 1;
+            command
+        };
+        let cutoff = runtime.state().apply(&later("tick"), true);
+        assert!(cutoff.unwrap().locked_down);
+        let due = || {
+            let mut state = runtime.state();
+            let mut rows = state.candidates.iter();
+            let row = rows.find(|(_, row)| row.spend.tx.txid_display_hex() == escape);
+            let mut release = later("release");
+            (release.id, release.present) = (row.unwrap().0.clone(), true);
+            state.apply(&release, false).unwrap().code == "release"
+        };
+        let (new, _) = request(2, DURESS_PIN);
+        assert_eq!(ask(&new, None, false)["refusal"]["check"], "lockdown");
+        assert_eq!(ask(&new, peer, false)["status"], "ACCEPTED");
+        assert_eq!(ask(&last, peer, true)["reason"], "STALE_TIMESTAMP");
+        let rows = runtime.state().candidates.len();
+        assert_eq!(rows, 4, "nothing new is registered");
+        assert!(!due(), "the pair is one holder short");
+        let reply = ask(&last, peer, false);
+        assert_eq!(reply, json!({"status": "ACCEPTED"}));
+        let epoch = runtime.state().authority_epoch;
+        assert_eq!(ask(&last, peer, false), reply);
+        let after = runtime.state().authority_epoch;
+        assert_eq!(after, epoch, "a second copy changes no view");
+        due()
+    });
+    assert_eq!(opened, [false, true]);
 }
 
 /// `CNF-33`: a Refresh meets a Spend that waits for its previous outputs, then the same Spend once it

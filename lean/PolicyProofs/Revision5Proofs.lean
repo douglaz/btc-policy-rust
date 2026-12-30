@@ -176,7 +176,7 @@ theorem revision5_escape_row_lives_to_its_close (s : State) (c : Candidate) (now
   have kept : s.keeps (max s.highWater now) c = true := by
     simp [State.keeps, spend, opened, inside, still]
   simp only [State.advance, List.mem_map, List.mem_filter]
-  exact ⟨c, ⟨known, by simp [kept]⟩, by simp [kept]⟩
+  exact ⟨c, ⟨known, by simp [kept]⟩, by simp [kept, still]⟩
 
 /-- A row leaves the registry by its own times, however often other decisions move `T`. What stays
 is a record that releases nothing, and only while its commitment could come back (`SPN-32`). -/
@@ -191,12 +191,25 @@ theorem revision5_row_leaves_by_its_own_times (s : State) (c : Candidate) (now :
     simp only [held, ite_true] at same
     subst same
     simp only [State.keeps, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at held
+    dsimp only
     omega
   | false =>
     simp only [held, Bool.false_eq_true, ite_false] at same
     subst same
     simp only [held, Bool.false_or, decide_eq_true_eq] at stays
     exact .inr ⟨rfl, stays⟩
+
+/-- `SPN-41`: once the window of an armed node has closed, no later state sends the Escape of a pair
+that a decision had opened or selected by then, whatever a later decision does to `T`. -/
+theorem revision5_a_closed_window_stays_closed (s : State) (c : Candidate) (now : Nat)
+    (armed : s.armed = true) (over : s.deadline + s.config.slack < max s.highWater now)
+    (kept : c ∈ (s.advance now).candidates) (decided : c.decided = true) :
+    c.closed = true ∧ ∀ (later : State) (elapsed : Nat), later.eligible c true elapsed = false := by
+  have closed : c.closed = true := by
+    simp only [State.advance, List.mem_map] at kept
+    obtain ⟨old, _, same⟩ := kept
+    split at same <;> subst same <;> simp_all [Candidate.decided]
+  exact ⟨closed, fun later elapsed => by simp [State.eligible, closed]⟩
 
 /-- `SPN-13`: a clock that ran ahead and is corrected leaves this node at the corrected time, or at
 the expiry of the last nonce that an accept pruned meanwhile. -/
@@ -248,9 +261,10 @@ theorem revision5_computed_deadline_bound (s : State) (c : Candidate) :
   exact Nat.le_trans (lowered _ _ _ _) (Nat.add_le_add_right
     (Nat.le_trans (lowered _ _ _ _) (lowered _ _ _ _)) _)
 
+/-- `DUR-20`: every decision, one after the cutoff too, leaves each selected Escape a bound that its
+window does not pass. -/
 theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
-    (held : WindowsHeld s) (early : s.armed = true → s.latest < s.deadline) :
-    WindowsHeld (s.noteHolder c peer) := by
+    (held : WindowsHeld s) : WindowsHeld (s.noteHolder c peer) := by
   have reached : s.wall ≤ s.latest := Nat.le_max_right _ _
   have computed := revision5_computed_deadline_bound s c
   unfold State.noteHolder
@@ -266,17 +280,20 @@ theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
     by_cases quorum : s.config.threshold ≤ (peer :: c.holders).length
     · cases armed : s.armed with
       | true =>
-        have ahead := early armed
         simp only [quorum, decide_true, Bool.true_or, Bool.not_true, ite_true,
           Bool.false_eq_true, ite_false, true_and]
-        simp only [quorum, decide_true, ite_true, Bool.true_and] at same
+        simp only [quorum, armed, decide_true, ite_true, Bool.true_and, Bool.and_true] at same
         split at same
         · subst same; dsimp only; omega
         · split at same
           · subst same; dsimp only; omega
-          · subst same
-            have := (before spend opened selected).2
-            omega
+          · split at same
+            · subst same; dsimp only; omega
+            · rename_i still
+              subst same
+              have := (before spend opened selected).2
+              simp [Candidate.decided, spend, opened] at still
+              omega
       | false =>
         have unselected : old.refresh = false → old.opened = true → old.duress = false := by
           intro a b
@@ -285,7 +302,8 @@ theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
           | true => simp [armed] at before; exact absurd d (by simp [before a b])
         simp only [quorum, decide_true, Bool.false_or, Bool.not_true,
           Bool.false_eq_true, ite_true, ite_false]
-        simp only [quorum, decide_true, ite_true, Bool.true_and] at same
+        simp only [quorum, armed, decide_true, ite_true, Bool.true_and, Bool.and_false,
+          Bool.false_and, Bool.false_eq_true, ite_false] at same
         split at same
         · subst same; exact ⟨selected, computed⟩
         · split at same
@@ -439,6 +457,39 @@ theorem revision5_armed_cutoff_never_extends (s : State) (c : Candidate) (peer :
     · exact Nat.le_max_left _ _
     · omega
 
+/-- `NCH-29`, `SPN-23`: Lockdown ends no decision that is still due. A receipt that completes the
+quorum of a resident Carrier counts there as anywhere, unless the node is poisoned, and it releases
+nothing Hot. -/
+theorem revision5_lockdown_ends_no_pending_decision (s : State) (input : Command) (c : Candidate)
+    (peer : Nat) (locked : s.locked = true) (whole : s.poisoned = false)
+    (current : input.outerStale = false) (sender : input.peer = some peer)
+    (staged : s.candidates.find? (fun c => c.nonce == input.nonce) = some c)
+    (waits : c.refresh = false ∧ c.opened = false ∧ c.holders.contains peer = false)
+    (exact : input.expiry = c.expiry ∧ c.signature = input.signature)
+    (timely : s.wall < c.expiry ∧ input.elapsed < c.endsAt)
+    (quorum : s.config.threshold ≤ c.holders.length + 1) :
+    (s.receipt input).1 = s.noteHolder c peer ∧ (s.receipt input).2.code = "decided" ∧
+      ∀ row elapsed, (s.receipt input).1.eligible row false elapsed = false := by
+  have kept : (s.noteHolder c peer).locked = true := by
+    unfold State.noteHolder
+    split <;> simp [locked]
+  have counted : (s.receipt input).1 = s.noteHolder c peer ∧ (s.receipt input).2.code = "decided" := by
+    have wall := Nat.not_le.mpr timely.1
+    have elapsed := Nat.not_le.mpr timely.2
+    have holder : peer ∉ c.holders := by simpa using waits.2.2
+    simp [State.receipt, Id.run, State.observe, whole, current, sender, staged, waits.1, waits.2.1,
+      holder, exact.1, exact.2, wall, elapsed, quorum]
+    exact ⟨rfl, rfl⟩
+  refine ⟨counted.1, counted.2, fun row elapsed => ?_⟩
+  rw [counted.1]
+  simp [State.eligible, kept]
+
+/-- `DUR-9`: a poisoned node decides nothing, whatever a receipt says. -/
+theorem revision5_a_poisoned_node_counts_no_holder (s : State) (input : Command)
+    (poisoned : s.poisoned = true) : (s.receipt input).1 = s := by
+  simp [State.receipt, Id.run, poisoned]
+  rfl
+
 /-! ## Signing -/
 
 /-- What a released commitment proves. The authorization is its own: the row holds this id, is due
@@ -568,11 +619,7 @@ theorem revision5_step_holds_windows (s : State) (input : Command) (held : Windo
     simp only [State.receipt, Id.run]
     split
     · exact advanced
-    · rename_i passed
-      have free : t.locked = false := by
-        simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at passed
-        exact passed.2
-      split
+    · split
       · split
         · rename_i c found
           have claimed : ∀ claims, WindowsHeld { t with
@@ -588,8 +635,8 @@ theorem revision5_step_holds_windows (s : State) (input : Command) (held : Windo
           all_goals first
             | exact advanced
             | exact claimed _
-            | exact revision5_holder_holds_windows _ _ _ advanced (early free)
-            | exact revision5_holder_holds_windows _ _ _ (claimed _) (early free)
+            | exact revision5_holder_holds_windows _ _ _ advanced
+            | exact revision5_holder_holds_windows _ _ _ (claimed _)
         · split <;> exact advanced
       · exact advanced
   split

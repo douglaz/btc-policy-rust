@@ -631,10 +631,14 @@ impl State {
             .step(command, true)
             .map_err(|err| err.to_string())
             .inspect_err(|_| self.poison(command))?;
-        if matches!(
-            command.kind.as_str(),
-            "admit" | "receipt" | "release" | "settle" | "sent"
-        ) {
+        let changed = match command.kind.as_str() {
+            "admit" | "release" | "settle" | "sent" => true,
+            // Only the decision moves a window or selects. A peer that repeats its copy under
+            // Lockdown must not end the view of an Escape that is on its way (`DUR-7`).
+            "receipt" => decision.code == "decided",
+            _ => false,
+        };
+        if changed {
             self.authority_changed();
         }
         Ok(decision)
@@ -843,7 +847,10 @@ impl Runtime {
             None => Reply::error(429, "sign capacity exhausted"),
         };
         let summary = self.state().apply(&self.command("tick"), true)?;
-        if summary.locked_down {
+        // A peer's copy goes on to its receipt: it can still complete the quorum of an Escape. The
+        // policy core admits nothing under Lockdown (`NCH-29`, `SPN-23`).
+        let carried = peer.is_some() && req.escape().is_some();
+        if summary.locked_down && (stale || !carried) {
             return Ok(response("lockdown"));
         }
         let digest = req.digest(&self.checked.wallet);
@@ -867,7 +874,6 @@ impl Runtime {
         command.signature = hex::encode(signature);
         command.claim = hex::encode(stale_claim(&signature));
         command.outer_stale = stale;
-        let carried = peer.is_some() && !command.refresh;
         if stale && !carried {
             return Ok(response("replay"));
         }
@@ -1822,35 +1828,39 @@ impl Runtime {
             if self.poisoned() {
                 return Ok(());
             }
+            // Ask the core before spending any backend time on an Escape. Amounts and the
+            // current view are checked again at assembly and at the final fence.
+            let due = |engine: &Engine, id: &str| {
+                let mut command = self.command("release");
+                command.id = id.into();
+                command.present = true;
+                engine
+                    .step(&command, false)
+                    .is_ok_and(|answer| answer.code == "release")
+            };
             state.acceptance_keys.retain(|_, keys| {
                 keys.retain(|key| now <= key.expires);
                 !keys.is_empty()
             });
-            state.candidates.retain(|id, candidate| {
+            let State {
+                engine, candidates, ..
+            } = &mut *state;
+            candidates.retain(|id, candidate| {
                 if !candidate.is_escape && !candidate.settled && candidate.expires < now {
                     candidate.refuse(id, "closed");
                 }
                 candidate.tell(id);
+                // A decision after the cutoff can have moved a window past that time (`DUR-20`).
                 now <= candidate.expires.saturating_add(kept)
+                    || (candidate.is_escape && due(engine, id))
             });
-            // Ask the core before spending any backend time on an Escape. Amounts and the
-            // current view are checked again at assembly and at the final fence.
-            let due = |id: &str| {
-                let mut command = self.command("release");
-                command.id = id.into();
-                command.present = true;
-                state
-                    .engine
-                    .step(&command, false)
-                    .is_ok_and(|answer| answer.code == "release")
-            };
             let (mut work, mut observe) = (Vec::new(), Vec::new());
             for (id, candidate) in &state.candidates {
                 if candidate.is_escape != decision.locked_down || now < candidate.release_after {
                     continue;
                 }
                 let ready = if candidate.is_escape {
-                    due(id)
+                    due(&state.engine, id)
                 } else {
                     !candidate.settled && now <= candidate.expires
                 };

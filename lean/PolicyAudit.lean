@@ -36,8 +36,12 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_windows_held
   , ``PolicyProofs.revision5_row_leaves_by_its_own_times
   , ``PolicyProofs.revision5_armed_cutoff_never_extends
+  , ``PolicyProofs.revision5_a_closed_window_stays_closed
+  , ``PolicyProofs.revision5_holder_holds_windows
   , ``PolicyProofs.revision5_pair_bit_reads_every_record
   , ``PolicyProofs.revision5_deadline_reads_every_record
+  , ``PolicyProofs.revision5_lockdown_ends_no_pending_decision
+  , ``PolicyProofs.revision5_a_poisoned_node_counts_no_holder
   , ``PolicyProofs.revision5_a_corrected_clock_is_followed
   , ``PolicyProofs.revision5_pruned_nonce_stays_expired
   , ``PolicyProofs.revision5_refresh_refusal_ignores_the_arm
