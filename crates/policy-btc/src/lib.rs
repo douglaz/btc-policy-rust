@@ -4,6 +4,7 @@
 //! it, vault scripts and transactions.
 
 pub mod address;
+pub mod amount;
 pub mod chain;
 pub mod compose;
 pub mod inventory;
@@ -616,7 +617,7 @@ impl BitcoinRpcClient {
         };
 
         if batch && status == 200 {
-            return serde_json::from_slice(&body_bytes)
+            return amount::read(&body_bytes)
                 .map_err(|e| BtcError::Protocol(format!("invalid JSON-RPC batch: {e}")));
         }
         rpc_result(status, &body_bytes, None)
@@ -810,7 +811,7 @@ fn operator_status(line: &[u8]) -> Option<u16> {
 fn rpc_result(status: u16, body_bytes: &[u8], id: Option<&str>) -> Result<Value, BtcError> {
     let refused = || BtcError::HttpStatus(status, String::from_utf8_lossy(body_bytes).into_owned());
     // Core answers some refusals, such as a full work queue, in plain text.
-    let parsed: Value = serde_json::from_slice(body_bytes).map_err(|e| match status {
+    let parsed = amount::read(body_bytes).map_err(|e| match status {
         400.. => refused(),
         _ => BtcError::Protocol(format!("invalid JSON-RPC response: {e}")),
     })?;

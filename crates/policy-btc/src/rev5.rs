@@ -1,3 +1,4 @@
+pub use crate::amount::sats;
 use crate::descriptor::append_descriptor_checksum;
 use crate::psbt::PsbtV0;
 use crate::tx::{BitcoinTx, TxInput, SIGHASH_ALL};
@@ -649,18 +650,6 @@ pub fn display_prev(input: &TxInput) -> String {
     let mut bytes = input.prev_txid_le;
     bytes.reverse();
     hex::encode(bytes)
-}
-
-/// The satoshis of an amount that Bitcoin Core states in whole coins.
-pub fn sats(number: &Value) -> Option<u64> {
-    let number = format!("{:.8}", number.as_f64()?);
-    let (integer, fraction) = number.split_once('.').unwrap_or((&number, ""));
-    let coins = integer.parse::<u64>().ok()?;
-    if fraction.len() > 8 {
-        return None;
-    }
-    let extra = format!("{fraction:0<8}").parse::<u64>().ok()?;
-    coins.checked_mul(100_000_000)?.checked_add(extra)
 }
 
 pub fn rpc_from_auth(endpoint: &str, auth: &str) -> Result<BitcoinRpcClient, String> {

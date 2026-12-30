@@ -4,7 +4,7 @@ use super::*;
 use crate::compose::{self, Facts, Form, Pair, Payment};
 use crate::inventory::Fees;
 use crate::psbt::PsbtV0;
-use crate::rev5::{vault_descriptor, Rules, Vault};
+use crate::rev5::{sats, vault_descriptor, Rules, Vault};
 use crate::signer::{Group, Policy, Stage};
 use crate::tx::SIGHASH_ALL;
 use crate::view::{Refusal, View};
@@ -352,7 +352,7 @@ fn a_view_that_is_not_proved_is_refused_with_the_first_reason_that_applies() {
         })
     };
     let zero: fn(&mut Value) = |row| row["confirmations"] = json!(0);
-    let dearer: fn(&mut Value) = |row| row["value"] = json!(row["value"].as_f64().unwrap() + 0.1);
+    let dearer: fn(&mut Value) = |row| row["value"] = json!((sats(&row["value"]).unwrap() + 1) as f64 / 1e8);
     let foreign: fn(&mut Value) = |row| row["scriptPubKey"]["hex"] = json!("51");
     let (shape, authority) = ("unsupported unconfirmed vault shape", "unconfirmed vault authority not proved");
     let (evidence, gone) = ("unconfirmed vault evidence inconsistent", "vault coin unavailable");

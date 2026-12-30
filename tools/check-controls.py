@@ -483,6 +483,14 @@ RUST_CONTROLS = [
         "tests::an_operator_reply_ends_at_its_one_content_length_or_with_the_stream",
     ),
     (
+        "amount-read-as-a-binary-fraction",
+        "policy-btc",
+        "policy-btc/src/amount.rs",
+        "    fraction && read().unwrap_or(false)\n",
+        "    false && fraction && read().unwrap_or(false)\n",
+        "amount::tests::an_amount_is_read_exactly_or_not_at_all",
+    ),
+    (
         "operator-takes-a-reply-without-a-length",
         "policy-btc",
         "policy-btc/src/lib.rs",

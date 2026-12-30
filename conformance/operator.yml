@@ -3,6 +3,7 @@ spec_commit: 4874f9fdc192a111b008133ea25958b1633aa8c0
 target: btc-policy-operator-rs
 requirements:
   - id: OPR-50
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial
     limits: backend exchanges only; the full UTXO-set scan of watch, balance and recover is the only long call
     implementation: crates/policy-btc/src/lib.rs
@@ -15,6 +16,16 @@ requirements:
       - operator-uses-the-guardians-framing
       - operator-takes-a-reply-without-a-length
       - operator-takes-bytes-past-the-declared-length
+  - id: OPR-32
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: partial
+    limits: the callers keep to the closed set of methods, and no type of the client does
+    implementation: crates/policy-btc/src/view.rs
+    tests:
+      - crates/policy-btc/src/amount.rs
+      - crates/policy-btc/src/scripted/spend.rs
+    controls:
+      - amount-read-as-a-binary-fraction
   - id: OPR-82
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial
