@@ -349,10 +349,17 @@ impl BitcoinRpcClient {
         }
     }
 
-    /// The same backend at the endpoint of one of its wallets.
-    pub(crate) fn at_wallet(&self, name: &str) -> Self {
+    /// The same backend at the endpoint of one of its wallets. A name may hold any character.
+    pub fn at_wallet(&self, name: &str) -> Self {
+        let mut wallet_path = "/wallet/".to_owned();
+        for byte in name.bytes() {
+            match byte {
+                b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' => wallet_path.push(byte.into()),
+                _ => wallet_path += &format!("%{byte:02X}"),
+            }
+        }
         Self {
-            wallet_path: format!("/wallet/{name}"),
+            wallet_path,
             ..self.clone()
         }
     }

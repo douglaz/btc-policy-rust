@@ -19,8 +19,11 @@ guardian has wiped the secret before it prints the bundle.
 btc-policy-operator-rs ceremony assemble --spec ceremony.json --out ASSEMBLY
 btc-policy-node-rs --v2 --endorse DIR ASSEMBLY/node-0.unsigned.toml   # each guardian's host
 btc-policy-operator-rs ceremony seal --assembly ASSEMBLY
-btc-policy-operator-rs backup-verify-v2 ASSEMBLY/sealed
+btc-policy-operator-rs backup verify ASSEMBLY/sealed
 ```
+
+`backup verify` ends with status 3 here, because the recovery keys and the escape wallet are
+[proved later](operator-guide.md#1-the-backups-backup-challenge-backup-verify).
 
 `assemble` checks the whole input, then shows the recovery timelock in days, in units of 512 seconds and as the raw
 value it seals, with the earliest maturity for coins confirmed now. It writes nothing before you confirm. Type `yes`. On
@@ -56,8 +59,8 @@ and with the escape wallet's. A recovery key's device may not hold the Hot walle
 
 `seal` adds `wallet-policy.json`, the file that the devices register. It is public. No endorsement covers it, because the
 descriptor does: a file passes only if the `/0/0` child of each of its keys is the descriptor's key at that place and its
-bytes are the canonical ones. `seal`, `backup-verify-v2` and `btc-policy-verify-rs ceremony-v2` check that. Only a command
-that writes the devices' fields into a PSBT needs the file, so a damaged one stops nothing else. `backup-verify-v2` says
+bytes are the canonical ones. `seal`, `backup verify` and `btc-policy-verify-rs ceremony-v2` check that. Only a command
+that writes the devices' fields into a PSBT needs the file, so a damaged one stops nothing else. `backup verify` says
 whether the set has it.
 
 Before the first deposit, [each device registers the vault](operator-guide.md#register-the-vault-on-each-device).
@@ -104,7 +107,7 @@ would exceed one writes nothing. Folders are created with mode 0700 and files wi
 - **Timing:** every relation the guardian checks at start is checked at `assemble`
   and `seal`.
 - **Descriptors:** nesting deeper than 32 levels.
-- **Templates:** `assemble`, `seal` and `backup-verify-v2` render the canonical
+- **Templates:** `assemble`, `seal` and `backup verify` render the canonical
   text again and compare bytes. A carriage return, comment, byte order mark,
   different number spelling, value from another ceremony or filled credential is
   refused.

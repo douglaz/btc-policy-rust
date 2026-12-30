@@ -560,7 +560,7 @@ pub fn seal(assembly: &Path, allow_shared: bool) -> Result<(), String> {
     tell_shared(shared)?;
     let stage = assembly.join(format!(".sealed-staging-{}", hex::encode(random::<16>()?)));
     publish(&stage, files)?;
-    check_backup(&stage)?;
+    check_backup(&stage, None)?;
     fs::rename(&stage, &out).map_err(|err| err.to_string())?;
     fs::File::open(assembly)
         .and_then(|file| file.sync_all())
@@ -573,9 +573,16 @@ pub fn seal(assembly: &Path, allow_shared: bool) -> Result<(), String> {
     tell(std::io::stdout(), &report).map_err(|error| format!("{error}. The files were written"))
 }
 
-pub fn check_backup(directory: &Path) -> Result<Manifest, String> {
-    let index: Index = artifact_json(&read_artifact(directory, "backup-index.json")?)
-        .map_err(|err| format!("backup-index.json: {err}"))?;
+/// The end of most refusals of a backup (`OPR-92`).
+const AGAIN: &str = "Fix: restore this file from another copy of the same sealed set";
+
+/// The offline part of `backup verify` in the order of `OPR-92`. The first failure names the file and the fix.
+/// `generation` is the manifest hash that the caller expects.
+pub fn check_backup(directory: &Path, generation: Option<&str>) -> Result<Manifest, String> {
+    let name = "backup-index.json";
+    let read = |name: &str| read_artifact(directory, name).map_err(|reason| format!("{reason}. {AGAIN}"));
+    let index: Index = artifact_json(&read(name)?).map_err(|reason| format!("{name}: {reason}. {AGAIN}"))?;
+    let wrong = |reason: String| Err(format!("{name}: {reason}. {AGAIN}"));
     // The federation size fixes the file names, and the index is judged before the set is loaded.
     let templates = index
         .files
@@ -588,65 +595,66 @@ pub fn check_backup(directory: &Path) -> Result<Manifest, String> {
         .map(str::to_owned)
         .chain((0..templates.max(1)).map(|id| format!("node-{id}.toml")))
         .collect();
-    if let Some(name) = required
-        .iter()
-        .find(|name| !index.files.contains_key(*name))
-    {
-        return Err(format!("backup index is missing {name}"));
+    if let Some(missing) = required.iter().find(|name| !index.files.contains_key(*name)) {
+        return wrong(format!("it is missing {missing}"));
     }
-    if let Some(name) = index.files.keys().find(|name| !required.contains(*name) && *name != WALLET_POLICY) {
-        return Err(format!("backup index names an unknown file: {name:?}"));
+    // So no name of the index leaves the folder.
+    if let Some(other) = index.files.keys().find(|name| !required.contains(*name) && *name != WALLET_POLICY) {
+        return wrong(format!("it names an unknown file: {other:?}"));
     }
     for (name, expected) in &index.files {
-        let text = read_artifact(directory, name)?;
-        if hex::encode(sha256(text.as_bytes())) != *expected {
-            return Err(format!("backup file hash mismatch: {name}"));
+        if hex::encode(sha256(read(name)?.as_bytes())) != *expected {
+            return Err(format!("{name}: its hash is not the one in backup-index.json. {AGAIN}"));
         }
     }
-    for entry in fs::read_dir(directory).map_err(|err| err.to_string())? {
-        let name = entry.map_err(|err| err.to_string())?.file_name();
+    let unread = |error: std::io::Error| format!("the folder cannot be listed: {error}. Fix: copy the sealed set again");
+    for entry in fs::read_dir(directory).map_err(unread)? {
+        let name = entry.map_err(unread)?.file_name();
         let known = name
             .to_str()
             .is_some_and(|name| name == "backup-index.json" || index.files.contains_key(name));
         if !known {
-            return Err(format!("unexpected backup directory entry: {name:?}"));
+            return Err(format!(
+                "{name:?}: it is not a file of the sealed set. Fix: move it out of this folder. If it is a secret, \
+                 replace that secret"
+            ));
         }
     }
-    let manifest = read_ceremony(directory)?;
+    let manifest = read_ceremony(directory)
+        .map_err(|reason| format!("{reason}. Fix: restore every file from one copy of the sealed set"))?;
     if templates != usize::from(manifest.n) {
-        return Err("backup index does not name one template per node".into());
+        return wrong("it does not name one template per node".into());
     }
-    if index.generation != manifest.manifest_hash {
-        return Err("backup index generation differs from the sealed manifest".into());
+    let hash = &manifest.manifest_hash;
+    if index.generation != *hash {
+        return Err(format!(
+            "{name}: its generation is not the hash of the manifest, {hash}. Fix: restore every file from one copy \
+             of the sealed set"
+        ));
     }
-    let backup: Backup = artifact_json(&read_artifact(directory, "descriptor-backup.json")?)
-        .map_err(|err| format!("descriptor-backup.json: {err}"))?;
+    if generation.is_some_and(|expected| expected != hash) {
+        return Err(format!(
+            "manifest.json: this is the backup of generation {hash}, and not of the one that --expect-generation \
+             names. Fix: find the backup of the vault that you use"
+        ));
+    }
+    let name = "descriptor-backup.json";
+    let backup: Backup = artifact_json(&read(name)?).map_err(|reason| format!("{name}: {reason}. {AGAIN}"))?;
     if backup.vault_descriptor != manifest.vault_descriptor || backup.network != manifest.network {
-        return Err("descriptor backup differs from the sealed vault descriptor or network".into());
+        return Err(format!("{name}: its descriptor or network differs from the manifest. {AGAIN}"));
     }
     for id in 0..u16::from(manifest.n) {
         let name = format!("node-{id}.toml");
-        check_template(&read_artifact(directory, &name)?, &manifest, id)
-            .map_err(|err| format!("{name}: {err}"))?;
+        check_template(&read(&name)?, &manifest, id).map_err(|reason| {
+            format!(
+                "{name}: {reason}. {AGAIN}. If this copy was filled in on a guardian, it holds that host's \
+                 credentials: remove it from every backup and replace them"
+            )
+        })?;
     }
-    verify_policy(directory, &manifest)?;
+    // Every index of the escape and Hot descriptors was derived when the set was read.
+    verify_policy(directory, &manifest).map_err(|reason| format!("{reason}. {AGAIN}"))?;
     Ok(manifest)
-}
-
-/// `backup-verify-v2`: check a copy of the sealed set, and say what it holds.
-pub fn backup_verify(directory: &Path) -> Result<(), String> {
-    let manifest = check_backup(directory)?;
-    // The set is closed, so the file is there if and only if the index has it.
-    let policy = if directory.join(WALLET_POLICY).exists() {
-        "yes, and it is this vault's"
-    } else {
-        "none. If the ceremony took wallet_policy, this copy has lost the file"
-    };
-    let report = format!(
-        "ok: sealed descriptor backup for {} on {}\nwallet policy file: {policy}\n",
-        manifest.manifest_hash, manifest.network
-    );
-    tell(std::io::stdout(), &report)
 }
 
 #[cfg(test)]
@@ -729,7 +737,7 @@ mod tests {
             let text = fs::read_to_string(&path).unwrap();
             change(&path, &text);
             let result = if backup {
-                check_backup(sealed)
+                check_backup(sealed, None)
             } else {
                 read_ceremony(sealed)
             };
@@ -760,10 +768,9 @@ mod tests {
             ("backup-index.json", &fifo, true),
             ("descriptor-backup.json", &fifo, true),
         ] {
-            assert_eq!(
-                read(name, change, backup),
-                format!("{name}: artifact must be a regular file")
-            );
+            let found = read(name, change, backup);
+            assert!(found.starts_with(&format!("{name}: artifact must be a regular file")), "{found}");
+            assert_eq!(found.contains("Fix: "), backup, "{found}");
         }
 
         let values = |text: &str| {
@@ -786,7 +793,7 @@ mod tests {
             .unwrap();
         };
         assert!(read("backup-index.json", &twice, true).contains("duplicate name"));
-        check_backup(sealed).unwrap();
+        check_backup(sealed, None).unwrap();
 
         let mut listed: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(spec).unwrap()).unwrap();
@@ -888,7 +895,7 @@ mod tests {
         }
         seal(&assembly, false).unwrap();
         let sealed = assembly.join("sealed");
-        let mut manifest = check_backup(&sealed).unwrap();
+        let mut manifest = check_backup(&sealed, None).unwrap();
         let original = manifest.json();
         check_artifact_forms(&sealed, &path);
         manifest.hot_max_per_tx += 1;
@@ -905,9 +912,9 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&index).unwrap()).unwrap();
         data["files"]["descriptor-backup.json"] = json!(hex::encode(sha256(backup.as_bytes())));
         fs::write(index, data.to_string()).unwrap();
-        assert!(check_backup(&sealed)
+        assert!(check_backup(&sealed, None)
             .err()
             .unwrap()
-            .contains("backup differs"));
+            .starts_with("descriptor-backup.json: its descriptor or network differs"));
     }
 }

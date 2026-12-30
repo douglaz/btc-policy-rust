@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use policy_btc::psbt::PsbtV0;
+use policy_operator::backup;
 use policy_operator::delivery::Monotonic;
 use policy_operator::funding;
 use policy_operator::recover::{self, At};
@@ -12,7 +12,6 @@ use policy_operator::submit::Io;
 use policy_operator::timelock::Timelock;
 use policy_operator::watch;
 use policy_operator::workflow::{plan_escape_with_optional_cpfp, SpendInputRef};
-use policy_operator::verify_descriptor_backup_file;
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -53,8 +52,7 @@ fn usage() -> String {
            key new --out FILE\n  \
            ceremony assemble --spec FILE --out DIR [--allow-shared-parent]\n  \
            ceremony seal --assembly DIR [--allow-shared-parent]\n  \
-           backup-verify-v2 DIR\n  \
-           backup-verify <descriptor-backup.json>\n  \
+           backup challenge | backup verify DIR (see backup --help)\n  \
            escape-cpfp <prev_txid> <prev_vout> <prev_sats> <cold_script_hex> <parent_fee> <max_parent_fee> <child_fee> <max_child_fee>\n  \
            receive --sealed DIR (see receive --help)\n  \
            balance (--sealed DIR | --backup FILE) --core IP:PORT --core-auth FILE (see balance --help)\n  \
@@ -65,8 +63,7 @@ fn usage() -> String {
            status --sealed DIR (see status --help)\n  \
            pending --sealed DIR --journal FILE (see pending --help)\n  \
            watch --sealed DIR (see watch --help)\n  \
-           test-sign (see test-sign --help)\n  \
-           psbt-inspect <psbt_hex_file>\n",
+           test-sign (see test-sign --help)\n",
     )
 }
 
@@ -74,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     let name = raw.first().and_then(|name| name.to_str()).unwrap_or_default();
     let ours = [
-        "receive", "balance", "recover", "spend", "freeze", "refresh", "status", "pending", "watch", "test-sign",
+        "receive", "balance", "backup", "recover", "spend", "freeze", "refresh", "status", "pending", "watch", "test-sign",
     ];
     if ours.contains(&name) {
         // The dust check needs it, and nobody should have to know that in an emergency.
@@ -92,6 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "recover" => {
                     "the file of --out may exist, and a broadcast that was asked for may have been sent"
                 }
+                "backup" => "the file of --out may exist, and nothing was sent",
                 _ => "the folder of --out may exist and may be unfinished, and nothing was sent",
             };
             exit_on_interrupt(Arc::clone(&at), written)?;
@@ -115,6 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     clock: &Monotonic,
                 };
                 match name {
+                    "backup" => backup::backup(args, &mut io),
                     "spend" => spend::spend(args, &mut io),
                     "refresh" => refresh::refresh(args, &mut io),
                     "status" => status::status(args, &mut io),
@@ -151,17 +150,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ["ceremony", "seal", "--assembly", path] => {
             return Ok(policy_operator::rev5::seal(Path::new(path), shared)?);
         }
-        ["backup-verify-v2", path] => {
-            return Ok(policy_operator::rev5::backup_verify(Path::new(path))?);
-        }
         _ => {}
     }
     match args[0].as_str() {
-        "backup-verify" if args.len() == 2 => {
-            let backup = verify_descriptor_backup_file(&args[1])?;
-            println!("{}", serde_json::to_string_pretty(&backup)?);
-            Ok(())
-        }
         "escape-cpfp" if args.len() == 9 => {
             let input = SpendInputRef {
                 txid_display_hex: args[1].clone(),
@@ -186,21 +177,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 serde_json::to_string_pretty(&json!({
                     "parent_txid": parent.txid_display_hex(),
                     "child_txid": child.map(|c| c.txid_display_hex()),
-                }))?
-            );
-            Ok(())
-        }
-        "psbt-inspect" if args.len() == 2 => {
-            let raw_hex = std::fs::read_to_string(&args[1])?;
-            let bytes = hex::decode(raw_hex.trim())?;
-            let psbt = PsbtV0::deserialize(&bytes)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "inputs": psbt.inputs.len(),
-                    "outputs": psbt.outputs.len(),
-                    "partial_sig_counts": psbt.inputs.iter().map(|i| i.partial_sigs.len()).collect::<Vec<_>>(),
-                    "finalized_inputs": psbt.inputs.iter().filter(|i| i.final_script_witness.is_some()).count(),
                 }))?
             );
             Ok(())

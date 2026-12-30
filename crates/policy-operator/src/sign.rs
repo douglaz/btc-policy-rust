@@ -20,13 +20,14 @@ Usage:
 const TEST_SIGN_HELP: &str = "
 Signs with a key in a file. It is for rehearsals: a vault on mainnet is refused, and no setting changes that.
 
-Give the two files of one payment, one batch of a refresh, or files of `recover plan`. The command checks them
-against the sealed folder and shows them. Only then it opens --key, which is the user key for a payment or a
-refresh, and one of the recovery keys for a Recovery. Each file is rewritten with its signatures once all of
+Give the two files of one payment, one batch of a refresh, or files of `recover plan` or `backup challenge`. The
+command checks them against the sealed folder and shows them. Only then it opens --key, which is the user key for
+a payment or a refresh, and one of the recovery keys for a Recovery or a challenge. Each file is rewritten with its signatures once all of
 them are signed.
 
 It asks no Bitcoin Core. Before you sign a Recovery, check there that each coin is a coin of the vault, and
-compare the address with the one that you were told in another way.
+compare the address with the one that you were told in another way. Before you sign a challenge, check there that
+its input is unknown.
 
 --key is a file with 64 hexadecimal digits that only you can read, as `key new` makes it.
 
@@ -79,7 +80,7 @@ fn command(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     drop(text);
     let point = key.public_key();
     if cold && !vault.recovery_keys.contains(&point) {
-        return Err("the key is not one of this vault's recovery keys, which sign a Recovery".into());
+        return Err("the key is not one of this vault's recovery keys, which sign a Recovery or a challenge".into());
     }
     if !cold && point != vault.script.user_pubkey {
         return Err("the key is not this vault's user key, which signs a payment or a refresh".into());
@@ -90,24 +91,34 @@ fn command(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     say(io.out, &format!("signed {} file(s)\n", paths.len()))
 }
 
-/// Whether the first file says that it is a Recovery: its first input has the sealed lock, which no Spend
-/// and no Refresh has.
+/// Whether the first file says that it is a Recovery or a backup challenge: its first input has the sealed
+/// lock, which no Spend and no Refresh has.
 fn recovers(live: &Live, files: &[Vec<u8>]) -> bool {
-    let first = PsbtV0::read_artifact(&files[0]).ok();
-    let tx = first.and_then(|psbt| BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).ok());
-    let input = tx.as_ref().and_then(|tx| tx.inputs.first());
-    input.is_some_and(|input| input.sequence == live.checked.vault.recovery_lock)
+    let lock = live.checked.vault.recovery_lock;
+    transaction(&files[0]).is_some_and(|tx| tx.inputs.first().is_some_and(|input| input.sequence == lock))
 }
 
-/// The artifacts of `recover plan` after the checks that need no chain (`OPR-73`).
+/// What an artifact would sign, before any check.
+fn transaction(file: &[u8]) -> Option<BitcoinTx> {
+    let psbt = PsbtV0::read_artifact(file).ok()?;
+    BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).ok()
+}
+
+/// The artifacts of `recover plan` and `backup challenge` after the checks that need no chain (`OPR-73`).
 fn cold(live: &Live, files: &[Vec<u8>]) -> Result<(Vec<PsbtV0>, String, bool), Stop> {
     let vault = &live.checked.vault;
     let mut display = heading(&live.checked.wallet);
     let mut artifacts = Vec::new();
     for file in files {
-        let (psbt, read) = vault.read_recovery(file)?;
-        let fee = read.payment.fee;
-        display += &describe("recovery transaction", &read.tx, fee, &vault.script, &live.manifest.network);
+        // A Recovery has no lock time. That of a challenge says when it was made.
+        let (label, psbt, tx, fee) = if transaction(file).is_some_and(|tx| tx.locktime != 0) {
+            let (psbt, tx, fee) = vault.read_challenge(file)?;
+            ("backup challenge, whose input is to be a random number and no coin", psbt, tx, fee)
+        } else {
+            let (psbt, read) = vault.read_recovery(file)?;
+            ("recovery transaction", psbt, read.tx, read.payment.fee)
+        };
+        display += &describe(label, &tx, fee, &vault.script, &live.manifest.network);
         artifacts.push(psbt);
     }
     Ok((artifacts, display, true))

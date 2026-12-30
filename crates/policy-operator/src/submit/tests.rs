@@ -3,6 +3,7 @@
 
 use super::*;
 use base64::Engine;
+use crate::backup::backup;
 use crate::copies::copies;
 use crate::delivery::tests::Held;
 use crate::recover::tests::{decode, run_all, serve, unsigned, Deposit, Fault, TIP, TO};
@@ -47,10 +48,10 @@ pub(crate) struct Desk {
     pub(crate) folder: PathBuf,
     pub(crate) user: Key,
     /// The recovery keys of a vault with the option of `MAN-47`.
-    cold: Vec<Key>,
+    pub(crate) cold: Vec<Key>,
     coordinator: Arc<Key>,
     pub(crate) live: Live,
-    core: String,
+    pub(crate) core: String,
     pub(crate) fault: Arc<Mutex<Fault>>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     answer: Arc<Mutex<Answer>>,
@@ -128,7 +129,7 @@ impl Desk {
     }
 
     /// With accounts, those of the user and of the recovery keys, the ceremony takes the option of `MAN-47`.
-    fn build(coins: &[(u64, u64)], accounts: Option<[(String, Key); 4]>, change: &dyn Fn(&mut Value)) -> Self {
+    pub(crate) fn build(coins: &[(u64, u64)], accounts: Option<[(String, Key); 4]>, change: &dyn Fn(&mut Value)) -> Self {
         let folder = std::env::temp_dir().join(format!("sub-{}", hex::encode(random::<8>().unwrap())));
         std::fs::create_dir(&folder).unwrap();
         let coordinator = Key::generate().unwrap();
@@ -312,6 +313,7 @@ impl Desk {
         let shared = ["--sealed", &sealed, "--core", &self.core, "--core-auth", &cookie];
         let (words, shared) = match args[0] {
             "freeze" => (1, &shared[..]),
+            "backup" => (2, if args[1] == "verify" { &[][..] } else { &shared[..2] }),
             "test-sign" | "status" | "pending" | "watch" => (1, &shared[..2]),
             _ => (2, &shared[..]),
         };
@@ -330,6 +332,7 @@ impl Desk {
         };
         let status = match args[0] {
             "freeze" => freeze(&given, &mut io),
+            "backup" => backup(&given, &mut io),
             "refresh" => refresh(&given, &mut io),
             "test-sign" => test_sign(&given, &mut io),
             "status" => status(&given, &mut io),
@@ -406,7 +409,7 @@ fn typed(pin: &str) -> String {
 }
 
 /// A device's account on a test network with this fingerprint, and the vault's key below it.
-fn account(fingerprint: &str) -> (String, Key) {
+pub(crate) fn account(fingerprint: &str) -> (String, Key) {
     let (parent, chain) = (Key::generate().unwrap(), random::<32>().unwrap());
     let head = [4, 53, 135, 207, 1, 7, 7, 7, 7, 128, 0, 0, 0];
     let text = base58check_encode(&[&head[..], &chain, &parent.public_key()].concat());

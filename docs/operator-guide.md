@@ -4,19 +4,43 @@ How to check a backup, watch the guardians of a vault, fund it, pay from it, and
 its wallet and its Recovery. The [ceremony files](revision-five-ceremony.md) describe how to create a vault,
 and the [transport guide](revision-five-transport.md) how to run its guardians.
 
-`backup-verify` refuses a backup for mainnet. `recover` takes one: it is the way out of a
-vault and it runs no guardian. So do `receive` and `balance`, which only read, and the commands that
-send a request to the guardians. All of them are tested on a live chain on regtest only.
+Every command takes a vault on mainnet except `test-sign`. All of them are tested on a live chain on regtest only.
 
-## 1. Backup verification (`backup-verify`, `WIR-43`)
+## 1. The backups (`backup challenge`, `backup verify`)
 
-Verify that `descriptor-backup.json` contains strictly `vault_descriptor` and `network`:
+A backup is good when the copy of the sealed folder, the recovery keys and the escape wallet can all be used. Prove it
+before the first deposit, and again as often as your custody plan says (`OPS-24`, `OPS-60`).
 
 ```bash
-btc-policy-operator-rs backup-verify descriptor-backup.json
+btc-policy-operator-rs backup verify copy-of-sealed
 ```
 
-`backup-verify-v2` checks a whole sealed set.
+This part needs no network and no key. It names the file and the fix at the first failure. It also says whether the
+set has `wallet-policy.json`: nothing else would tell you that a copy has lost the file and its entry in the index
+together. Give `--expect-generation` with the `manifest_hash` of your vault, so that a good backup of another vault is
+refused. The exit status is 3 as long as one of the next two proofs is missing.
+
+**The recovery keys.** Make a challenge, have two holders sign it, each on their own machine, and give it back:
+
+```bash
+btc-policy-operator-rs backup challenge --sealed sealed --out challenge.psbt
+btc-policy-operator-rs backup verify copy-of-sealed --cold-proof challenge.psbt \
+  --escape-wallet escape --core 127.0.0.1:8332 --core-auth ~/.bitcoin/.cookie
+```
+
+The challenge looks like a Recovery and can move nothing: its input is a random number and no coin, and it pays 546 sat
+to the vault. It is good for a day (`--max-age-secs`). A holder signs it as in [step 2 of a Recovery](#step-2-two-holders-sign),
+with one difference: `gettxout` must find **nothing** for the one input. If it finds a coin, the file is no challenge and
+the holder refuses.
+
+A tool that wants the whole previous transaction of every input cannot sign a challenge, because there is none. Such a
+device can show that it still signs in the rehearsal on a test network (`OPS-76`), with a Recovery of a real coin.
+
+**The escape wallet.** `--escape-wallet` names it in the Bitcoin Core of `--core`. That one is the escape wallet's own, on
+its own machine, and not the coordinator's. The wallet must hold private keys and own the escape address of every index
+that a guardian admits. The command does not show how many other people hold those keys.
+
+`backup: verified` and the exit status 0 mean that all three were proved in this one run.
 
 ## 2. Fleet health
 
@@ -159,7 +183,8 @@ Bitcoin Core release that you have verified, note its version, and run it on a m
 network. It needs no blocks and no wallet. `-chain` is `main`, `signet` or `regtest`, as the vault is.
 
 ```bash
-address=$(btc-policy-operator-rs backup-verify-v2 sealed >&2 && btc-policy-operator-rs receive --sealed sealed)
+btc-policy-operator-rs backup verify sealed
+address=$(btc-policy-operator-rs receive --sealed sealed)
 
 mkdir core
 bitcoind -chain=main -datadir="$PWD/core" -networkactive=0 -connect=0 -listen=0 -disablewallet -daemonwait
@@ -176,7 +201,7 @@ core stop
    `bc1` on mainnet.
 2. In the output of `getdescriptorinfo`, `older(N)` is the lock of the recovery keys. It lasts
    `(N - 4194304) * 512` seconds: 4224679 is 180 days. It must be the lock that you chose.
-3. Write the address down with the backup, but not inside the sealed folder: `backup-verify-v2` refuses
+3. Write the address down with the backup, but not inside the sealed folder: `backup verify` refuses
    an extra file there. Compare each later output of `receive` with it.
 
 | Property | Oracle | Its library | What it finds | What it cannot find |
@@ -184,7 +209,7 @@ core stop
 | The address is that of `descriptor.txt` on this network | Bitcoin Core, `deriveaddresses` | Bitcoin Core's own C++ descriptor and address code. This program has its own Rust code | A wrong script, hash, address encoding or network in this program | Wrong keys in the descriptor, the folder of another vault, a fault that both programs share |
 | The descriptor is well formed and has the lock that you chose | Bitcoin Core, `getdescriptorinfo`, and you | The same | A damaged descriptor, and a wrong lock if you read it | A key that nobody holds |
 
-This finds a faulty tool, not an attacker who replaces the sealed folder. `backup-verify-v2` and
+This finds a faulty tool, not an attacker who replaces the sealed folder. `backup verify` and
 `btc-policy-verify-rs` share this program's code, so they are no independent check of the address. The
 tests make the same comparison with Bitcoin Core on regtest, and hold fixed addresses from Bitcoin Core
 31.1 and 32.1 for all three networks.
@@ -205,7 +230,7 @@ that they mean this one. **Do not fund the vault until all four have.**
    federation's. Every guardian reads `expected_manifest_hash` on its own host, in the file that it started from. All of them
    must name the hash of `sealed/manifest-hash.txt`. One that does not is enough to stop: a hostile coordinator can seal one
    guardian's real keys beside keys of its own.
-2. Run `btc-policy-operator-rs backup-verify-v2 sealed`. It must say `wallet policy file: yes`. Then print the address with
+2. Run `btc-policy-operator-rs backup verify sealed`. It must say `wallet policy file: yes`. Then print the address with
    `btc-policy-operator-rs receive --sealed sealed`.
 3. In the vendor's own tool, give the device a name for the vault, and the `descriptor_template` and the `keys` of
    `sealed/wallet-policy.json`. A device that keeps no registration returns a code, which its tool needs for each signature.
@@ -244,7 +269,7 @@ confirmed. A confirmed coin whose spend is in the mempool keeps counting until t
 
 `--backup descriptor-backup.json` takes the place of `--sealed`, also for a vault of an older revision.
 `--sealed` checks the manifest and the four files beside it that say which vault this is, as `receive`
-does. Only `backup-verify-v2` checks every file of the folder.
+does. Only `backup verify` checks every file of the folder.
 
 ## 4. Recovery without guardians
 

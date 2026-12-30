@@ -315,7 +315,7 @@ fn planned(
     signer: Option<&Account>,
 ) -> Result<(PsbtV0, BitcoinTx), Refusal> {
     let signers = signer.map_or(&[][..], std::slice::from_ref);
-    let (mut psbt, tx) = unsigned(vault, coins, SEQUENCE, outputs, signers).map_err(Refusal::Other)?;
+    let (mut psbt, tx) = unsigned(vault, coins, (SEQUENCE, 0), outputs, signers).map_err(Refusal::Other)?;
     for (fields, output) in psbt.outputs.iter_mut().zip(&tx.outputs) {
         if output.script_pubkey == vault.script_pubkey {
             fields.extend(signer.map(Account::field));

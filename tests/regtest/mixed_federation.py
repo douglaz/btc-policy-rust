@@ -273,9 +273,11 @@ def loopback(core, inventory):
         kit.run([LEAN / "btc-policy-verify", "verify", vault.sealed])
         # These Rust commands initialize the Lean artifact bridge in their own process.
         env = os.environ | {"LEAN_ABORT_ON_PANIC": "1"}
-        for command in ([RUST / "btc-policy-verify-rs", "ceremony-v2", vault.sealed],
-                        [RUST / "btc-policy-operator-rs", "backup-verify-v2", vault.sealed]):
-            subprocess.run(command, env=env, stdout=subprocess.DEVNULL, check=True, timeout=15)
+        # The second one ends with 3, because this run gives it neither of its two proofs.
+        for command, status in (([RUST / "btc-policy-verify-rs", "ceremony-v2", vault.sealed], 0),
+                                ([RUST / "btc-policy-operator-rs", "backup", "verify", vault.sealed], 3)):
+            done = subprocess.run(command, env=env, stdout=subprocess.DEVNULL, timeout=15)
+            assert done.returncode == status, (command, done.returncode)
         assert vault.manifest["t"] == 3 and vault.manifest["n"] == 5
         rust = [index for index, g in enumerate(vault.guardians) if g.spawn_index in RUST_SPAWN]
         lean = [index for index in range(5) if index not in rust]

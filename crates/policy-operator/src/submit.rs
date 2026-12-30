@@ -62,11 +62,20 @@ impl Live {
         self.manifest.policy(&self.checked)
     }
 
-    /// The user key's account for a device, if the set has a wallet policy file. Only a command that
-    /// plans reads it, and a file that fails its check ends that command (`OPR-94`).
+    /// The accounts of the keys for their devices, in the order of the descriptor, if the set has a wallet policy
+    /// file. Only a command that writes a PSBT reads it, and a file that fails its check ends that command
+    /// (`OPR-94`).
+    fn accounts(&self) -> Result<Option<Vec<Account>>, String> {
+        read_policy(&self.folder, &self.checked.vault, self.manifest.network == "bitcoin", false)
+    }
+
     pub(crate) fn signer(&self) -> Result<Option<Account>, String> {
-        let accounts = read_policy(&self.folder, &self.checked.vault, self.manifest.network == "bitcoin", false)?;
-        Ok(accounts.map(|mut accounts| accounts.swap_remove(0)))
+        Ok(self.accounts()?.map(|mut accounts| accounts.swap_remove(0)))
+    }
+
+    /// Those of the three recovery keys, and none without the file.
+    pub(crate) fn recovery_signers(&self) -> Result<Vec<Account>, String> {
+        Ok(self.accounts()?.map_or(vec![], |mut accounts| accounts.split_off(1 + self.manifest.nodes.len())))
     }
 
     /// Whether the largest request with members of these lengths fits a guardian (`OPR-46`).

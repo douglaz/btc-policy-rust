@@ -4,12 +4,7 @@ target: btc-policy-operator-rs
 requirements:
   - id: WIR-43
     status: verified
-    implementation: crates/policy-operator/src/lib.rs
+    implementation: crates/policy-operator/src/rev5.rs
     tests:
-      - crates/policy-operator/src/lib.rs
-  - id: V9-MAINNET-REFUSAL
-    status: verified
-    limits: backup-verify; recover reads a mainnet backup, and the guardian has its pilot flag
-    implementation: crates/policy-operator/src/lib.rs
-    tests:
-      - crates/policy-operator/src/lib.rs
+      - crates/policy-operator/src/rev5.rs
+      - crates/policy-operator/tests/ceremony.rs

@@ -75,52 +75,6 @@ pub fn append_descriptor_checksum(desc_body: &str) -> Result<String, BtcError> {
     Ok(format!("{stripped}#{chk}"))
 }
 
-/// Verify an output descriptor's BIP-380 checksum (if present) and strict `wsh(...)` parenthesis balance.
-pub fn validate_vault_descriptor(desc: &str) -> Result<(), BtcError> {
-    let body = if let Some((b, chk)) = desc.split_once('#') {
-        if chk.len() != 8 {
-            return Err(BtcError::Protocol("BIP-380 checksum must be 8 chars".into()));
-        }
-        let expected = descriptor_checksum(b)?;
-        if expected != chk {
-            return Err(BtcError::Protocol(format!(
-                "BIP-380 checksum mismatch: expected {expected}, got {chk}"
-            )));
-        }
-        b
-    } else {
-        desc
-    };
-
-    if !body.starts_with("wsh(") || !body.ends_with(')') {
-        return Err(BtcError::Protocol(
-            "vault descriptor must be a canonical wsh(...) expression".into(),
-        ));
-    }
-    let mut depth = 0i32;
-    for (idx, ch) in body.chars().enumerate() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(BtcError::Protocol("unbalanced ')' in descriptor".into()));
-                }
-                if depth == 0 && idx + 1 != body.len() {
-                    return Err(BtcError::Protocol(
-                        "trailing characters after top-level wsh(...)".into(),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return Err(BtcError::Protocol("unclosed '(' in descriptor".into()));
-    }
-    Ok(())
-}
-
 /// Pure-Rust Base58Check encoder (`payload || SHA256d(payload)[..4]`).
 pub fn base58check_encode(payload: &[u8]) -> String {
     let h1 = Sha256::digest(payload);
@@ -195,17 +149,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bip380_descriptor_checksum_golden_and_validation() {
+    fn bip380_descriptor_checksum_golden() {
         // Official Bitcoin Core BIP-380 test vector:
         // wpkh(02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9)#8zl0zxma
         let desc = "wpkh(02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9)";
         assert_eq!(descriptor_checksum(desc).unwrap(), "8zl0zxma");
-
-        let wsh = "wsh(multi(2,0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798,02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5))";
-        let with_chk = append_descriptor_checksum(wsh).unwrap();
-        validate_vault_descriptor(&with_chk).unwrap();
-        let bad_chk = format!("{}a", &with_chk[..with_chk.len() - 1]);
-        assert!(validate_vault_descriptor(&bad_chk).is_err());
     }
 
     #[test]

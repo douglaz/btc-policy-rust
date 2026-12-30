@@ -452,11 +452,11 @@ requirements:
       - next-batch-sent-after-an-unseen-one
       - second-read-bound-by-the-id-alone
   - id: OPR-30
-    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
-    status: partial
-    limits: a backup challenge is refused, because no command here writes one yet
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
     implementation: crates/policy-operator/src/sign.rs
     tests:
+      - crates/policy-operator/src/backup/tests.rs
       - crates/policy-operator/src/sign/tests.rs
       - crates/policy-operator/tests/ceremony.rs
     controls:
@@ -490,15 +490,40 @@ requirements:
       - crates/policy-operator/tests/ceremony.rs
   - id: OPR-94
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
-    status: partial
-    limits: there is no backup challenge, and the fields' values for the published accounts are checked in the ceremony's test
+    status: verified
+    limits: the fields' values for the published accounts are checked in the ceremony's test
     implementation: crates/policy-btc/src/account.rs
     tests:
+      - crates/policy-operator/src/backup/tests.rs
       - crates/policy-operator/src/submit/tests.rs
       - crates/policy-operator/tests/ceremony.rs
     controls:
       - derivation-field-reaches-the-wire
       - global-extended-key-taken
+  - id: OPR-92
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    implementation: crates/policy-operator/src/backup.rs
+    tests:
+      - crates/policy-operator/src/backup/tests.rs
+      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - challenge-that-a-broadcast-would-accept
+      - challenge-over-a-real-coin
+      - challenge-has-a-fixed-input
+      - backup-verified-with-a-part-unread
+      - one-recovery-key-proves-recovery
+      - watch-only-escape-wallet-is-a-backup
+      - one-escape-address-stands-for-all
+      - backup-of-another-generation
+  - id: OPS-76
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: partial
+    limits: the program's part only, which is the challenge and its check; the rehearsal with real devices is a step of people
+    implementation: crates/policy-operator/src/backup.rs
+    tests:
+      - crates/policy-operator/src/backup/tests.rs
   - id: OPR-78
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified

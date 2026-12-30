@@ -3,8 +3,10 @@
 
 use super::*;
 use policy_btc::address::address_of;
+use policy_operator::backup::backup;
 use policy_operator::delivery::Clock;
 use policy_operator::refresh::refresh;
+use policy_operator::sign::test_sign;
 use policy_operator::spend::{freeze, spend};
 use policy_operator::status::{pending, status};
 use policy_operator::submit::Io;
@@ -56,6 +58,11 @@ impl Office {
     fn open(live: usize, coins: &[f64]) -> Option<Self> {
         let core = live_core()?;
         core.mine(101);
+        core.call("", "createwallet", json!(["escape"]));
+        let held = core.call("escape", "listdescriptors", json!([]))["descriptors"].take();
+        let own = |row: &&Value| row["internal"] == false && row["desc"].as_str().unwrap().starts_with("wpkh(");
+        let own = held.as_array().unwrap().iter().find(own).unwrap()["desc"].as_str().unwrap();
+        ESCAPE.replace(Some(json!(own.split('#').next().unwrap())));
         GUARDIANS.set(5);
         let federation = Federation::prepared(core.address.parse().unwrap(), live, 20);
         // So that one of them can stop listening and start again while its old connections end.
@@ -74,6 +81,9 @@ impl Office {
         };
         private("cookie", &format!("{CORE_USER}:{CORE_PASSWORD}"));
         private("key", &hex::encode(office.federation.coordinator.secret_bytes()));
+        for (index, key) in office.federation.cold.iter().enumerate() {
+            private(&format!("cold-{index}"), &hex::encode(key.secret_bytes()));
+        }
         Some(office)
     }
 
@@ -90,10 +100,12 @@ impl Office {
         let [sealed, cookie, key, journal] =
             ["assembly/sealed", "cookie", "key", "journal"].map(|name| self.path(name));
         let mut args = args.to_vec();
-        args.extend(["--sealed", &sealed]);
+        if args[1..].first() != Some(&"verify") {
+            args.extend(["--sealed", &sealed]);
+        }
         if ["status", "pending", "watch"].contains(&args[0]) {
             args.extend(["--journal", &journal]);
-        } else {
+        } else if !["backup", "test-sign"].contains(&args[0]) {
             args.extend(["--core", &self.core.address, "--core-auth", &cookie]);
         }
         if args[0] == "freeze" || args[1] == "submit" {
@@ -113,6 +125,8 @@ impl Office {
         };
         let status = match args[0] {
             "freeze" => freeze(&given, &mut io),
+            "backup" => backup(&given, &mut io),
+            "test-sign" => test_sign(&given, &mut io),
             "refresh" => refresh(&given, &mut io),
             "status" => status(&given, &mut io),
             "pending" => pending(&given, &mut io),
@@ -347,4 +361,43 @@ fn live_bitcoind_the_operator_watches_the_guardians() {
     assert_eq!(told(3), every("raised UNREQUESTED_PENDING_COMMITMENT"));
     let locked = every("raised LOCKED_DOWN");
     assert!(locked.iter().all(|line| told(4).contains(line)), "{out}");
+}
+
+/// `OPR-92` and `OPS-24`: two holders sign the challenge, the escape wallet owns its addresses, and the backup is
+/// verified. A broadcast refuses the signed challenge, whose input the chain does not know.
+#[test]
+fn live_bitcoind_the_operator_proves_a_backup() {
+    let Some(office) = Office::open(1, &[]) else { return };
+    let run = |args: &[&str]| office.run(args, "", &AtomicBool::new(false));
+    let (sealed, file, cookie) = (office.path("assembly/sealed"), office.path("challenge"), office.path("cookie"));
+    let (status, _, err) = run(&["backup", "challenge", "--out", &file]);
+    assert_eq!(status, 0, "{err}");
+    for key in ["cold-2", "cold-0"] {
+        let (status, _, err) = run(&["test-sign", "--key", &office.path(key), "--psbt", &file]);
+        assert_eq!(status, 0, "{err}");
+    }
+    let core = &office.core;
+    let verify = |wallet: &str| {
+        let proofs = ["--cold-proof", &file, "--escape-wallet", wallet, "--core", &core.address, "--core-auth", &cookie];
+        run(&[&["backup", "verify", &sealed], &proofs[..]].concat())
+    };
+    core.call("", "createwallet", json!(["old and watched", true]));
+    for (wallet, says) in [("miner", "it does not own the escape address"), ("old and watched", "it holds no private keys")] {
+        let (status, _, err) = verify(wallet);
+        assert!(status == 1 && err.contains(says), "{err}");
+    }
+    let (status, out, err) = verify("escape");
+    assert!(status == 0 && out.ends_with("\nbackup: verified\n"), "{out}{err}");
+
+    let text = std::fs::read_to_string(&file).unwrap();
+    let psbt = PsbtV0::deserialize(&STANDARD.decode(text.trim()).unwrap()).unwrap();
+    let mut tx = BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).unwrap();
+    let signature = |key: usize| psbt.inputs[0].partial_sigs[&office.federation.cold[key].public_key()].clone();
+    let script = office.federation.vault.witness_script.clone();
+    tx.inputs[0].witness = vec![vec![], signature(0), signature(2), vec![], script];
+    // Past its lock time, so that nothing but the coin is missing.
+    core.call("", "setmocktime", json!([u64::from(tx.locktime) + 7_200]));
+    core.mine(12);
+    let verdict = core.call("", "testmempoolaccept", json!([[hex::encode(tx.serialize_wire())]]));
+    assert_eq!(verdict[0]["reject-reason"], "missing-inputs", "{verdict}");
 }

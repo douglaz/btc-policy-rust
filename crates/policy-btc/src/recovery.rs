@@ -1,10 +1,11 @@
 //! The Recovery spend of a vault (`CHN-10`, `OPR-72`, `OPR-73`): its composition, its signing
-//! artifact, and the checks that turn two recovery signatures an input into a final transaction.
+//! artifact, and the checks that turn two recovery signatures an input into a final transaction. Also the
+//! backup challenge, which has the same shape and spends nothing (`OPR-92`).
 
 use crate::account::Account;
 use crate::inventory::split_outpoint;
-use crate::psbt::PsbtV0;
-use crate::rev5::{display_prev, Vault};
+use crate::psbt::{PsbtInput, PsbtV0};
+use crate::rev5::{display_prev, hex_bytes, Vault};
 use crate::signer::{input_coin, reason};
 use crate::tx::{legacy_size, BitcoinTx, TxInput, SIGHASH_ALL};
 use crate::vault_script::VaultScript;
@@ -16,6 +17,10 @@ use std::rc::Rc;
 
 /// The largest transaction that Bitcoin Core relays, in virtual bytes.
 pub const LARGEST: u64 = 100_000;
+
+/// What the input of a backup challenge states, and what it pays back to the vault. A signature is good for this
+/// amount alone, so it moves no coin that holds another.
+const CHALLENGE: (u64, u64) = (1_000, 546);
 
 /// What the owner pays for a Recovery.
 #[derive(Clone, Copy, Debug)]
@@ -130,8 +135,76 @@ impl Vault {
         let funds = funds.ok_or("the coins overflow")?;
         let payment = self.recovery_payment(coins.len(), funds, to, price)?;
         let outputs = vec![payment.output.clone()];
-        let (psbt, tx) = unsigned(&self.script, coins, self.recovery_lock, outputs, signers)?;
+        let (psbt, tx) = unsigned(&self.script, coins, (self.recovery_lock, 0), outputs, signers)?;
         Ok((psbt, tx, payment))
+    }
+
+    /// A challenge for the holders of the recovery keys, made at `stamp` (`OPR-92`). `nonce` is fresh and random,
+    /// and takes the place of a transaction id, so no chain output is spent. That is also why there is no
+    /// previous transaction to give.
+    pub fn challenge(&self, nonce: [u8; 32], stamp: u32, signers: &[Account]) -> Result<(PsbtV0, BitcoinTx), String> {
+        let (amount, back) = CHALLENGE;
+        let coin = Funds {
+            point: format!("{}:0", hex::encode(nonce)),
+            amount,
+            parent: Rc::default(),
+        };
+        let output = TxOut {
+            amount: back,
+            script_pubkey: self.script.script_pubkey.clone(),
+        };
+        let (mut psbt, tx) = unsigned(&self.script, &[coin], (self.recovery_lock, stamp), vec![output], signers)?;
+        psbt.inputs[0].non_witness_utxo = None;
+        Ok((psbt, tx))
+    }
+
+    /// Read a backup challenge, signed or not. It must be the very transaction that `challenge` makes for this
+    /// vault. Its lock time says when it was made. The number is its fee.
+    pub fn read_challenge(&self, file: &[u8]) -> Result<(PsbtV0, BitcoinTx, u64), String> {
+        let psbt = PsbtV0::read_artifact(file).map_err(reason)?;
+        let tx = BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).map_err(reason)?;
+        let ([input], [given]) = (&tx.inputs[..], &psbt.inputs[..]) else {
+            return Err("a backup challenge has one input".into());
+        };
+        let nonce = hex_bytes(&display_prev(input))?;
+        let (made, _) = self.challenge(nonce, tx.locktime, &[])?;
+        if made.unsigned_tx_bytes != psbt.unsigned_tx_bytes {
+            return Err("it is not a backup challenge of this vault".into());
+        }
+        if given.non_witness_utxo.is_some() {
+            return Err("its input has a previous transaction, and a backup challenge spends no coin".into());
+        }
+        input_coin(&self.script, input, given, false)?;
+        if given.witness_utxo != made.inputs[0].witness_utxo {
+            return Err("its input states another amount than a backup challenge".into());
+        }
+        Ok((psbt, tx, CHALLENGE.0 - CHALLENGE.1))
+    }
+
+    /// The places of the recovery keys that signed this challenge.
+    pub fn challenged(&self, psbt: &PsbtV0, tx: &BitcoinTx) -> Result<Vec<usize>, String> {
+        let valid = self.recovery_signatures(tx, 0, &psbt.inputs[0], CHALLENGE.0)?;
+        Ok(valid.into_iter().map(|(place, _)| place).collect())
+    }
+
+    /// The valid signatures of the recovery keys on one input, in the order of the descriptor, which
+    /// `OP_CHECKMULTISIG` needs. Each has the place of its key.
+    fn recovery_signatures(
+        &self,
+        tx: &BitcoinTx,
+        index: usize,
+        given: &PsbtInput,
+        amount: u64,
+    ) -> Result<Vec<(usize, Vec<u8>)>, String> {
+        let digest = tx.bip143_sighash(index as u32, &self.script.witness_script, amount, SIGHASH_ALL);
+        let digest = digest.map_err(|err| err.to_string())?;
+        let present = self.recovery_keys.iter().enumerate();
+        let present = present.filter_map(|(place, key)| Some((place, key, given.partial_sigs.get(key)?)));
+        let valid = present.filter(|(_, key, signature)| {
+            let parts = signature.split_last();
+            parts.is_some_and(|(kind, der)| u32::from(*kind) == SIGHASH_ALL && verify(*key, &digest, der))
+        });
+        Ok(valid.map(|(place, _, signature)| (place, signature.clone())).collect())
     }
 
     /// Read an artifact, signed or not. It must be a Recovery of this vault and nothing else: every input
@@ -187,34 +260,21 @@ impl Vault {
         let Recovery { tx, coins, .. } = &mut read;
         let mut witnesses = Vec::new();
         for (index, (given, (_, amount))) in psbt.inputs.iter().zip(&*coins).enumerate() {
-            let script = &self.script.witness_script;
-            let digest = tx
-                .bip143_sighash(index as u32, script, *amount, SIGHASH_ALL)
-                .map_err(|err| err.to_string())?;
-            let present: Vec<_> = self
-                .recovery_keys
-                .iter()
-                .filter_map(|key| Some((key, given.partial_sigs.get(key)?)))
-                .collect();
-            let valid = present.iter().filter(|(key, signature)| {
-                signature.split_last().is_some_and(|(kind, der)| {
-                    u32::from(*kind) == SIGHASH_ALL && verify(*key, &digest, der)
-                })
-            });
-            // The descriptor's order, which `OP_CHECKMULTISIG` needs.
-            let mut chosen: Vec<_> = valid.map(|(_, signature)| signature.to_vec()).collect();
+            let valid = self.recovery_signatures(tx, index, given, *amount)?;
+            let mut chosen: Vec<_> = valid.into_iter().map(|(_, signature)| signature).collect();
             if chosen.len() < 2 {
+                let present = self.recovery_keys.iter().filter(|key| given.partial_sigs.contains_key(*key));
                 return Err(format!(
                     "input {index}: {} valid recovery signatures of {} present, and Recovery needs 2",
                     chosen.len(),
-                    present.len()
+                    present.count()
                 ));
             }
             chosen.truncate(2);
             let mut witness = vec![vec![]];
             witness.append(&mut chosen);
             // The empty selector takes the Recovery branch (`CHN-9`).
-            witness.extend([vec![], script.clone()]);
+            witness.extend([vec![], self.script.witness_script.clone()]);
             witnesses.push(witness);
         }
         for (input, witness) in tx.inputs.iter_mut().zip(witnesses) {
@@ -224,13 +284,13 @@ impl Vault {
     }
 }
 
-/// The artifact that a signer takes (`CHN-18`, `CHN-22`): version 2, no lock time, and on every input
-/// the whole creating transaction, the coin, the vault's script, `SIGHASH_ALL` and the fields
-/// for these signers' devices.
+/// The artifact that a signer takes (`CHN-18`, `CHN-22`): version 2, these locks, the sequence of every input
+/// and the transaction's lock time, and on every input the whole creating transaction, the coin, the vault's
+/// script, `SIGHASH_ALL` and the fields for these signers' devices.
 pub(crate) fn unsigned(
     vault: &VaultScript,
     coins: &[Funds],
-    sequence: u32,
+    (sequence, lock_time): (u32, u32),
     outputs: Vec<TxOut>,
     signers: &[Account],
 ) -> Result<(PsbtV0, BitcoinTx), String> {
@@ -240,7 +300,7 @@ pub(crate) fn unsigned(
         let input = TxInput::from_display_txid_hex(txid, vout, sequence);
         inputs.push(input.map_err(|err| err.to_string())?);
     }
-    let tx = BitcoinTx::new_v2(inputs, outputs, 0);
+    let tx = BitcoinTx::new_v2(inputs, outputs, lock_time);
     let mut psbt = PsbtV0::from_unsigned_tx(&tx);
     for (input, coin) in psbt.inputs.iter_mut().zip(coins) {
         input.non_witness_utxo = Some(coin.parent.to_vec());

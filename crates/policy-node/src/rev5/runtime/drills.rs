@@ -32,6 +32,8 @@ thread_local! {
     /// Added to the hold of those federations alone.
     static HOLD_LONGER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The guardians of the federations that this test prepares.
+    /// The escape descriptor of the next federation, for a wallet that the test holds.
+    static ESCAPE: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
     static GUARDIANS: std::cell::Cell<u16> = const { std::cell::Cell::new(3) };
 }
 const HOT_FEE: u64 = 3000;
@@ -173,6 +175,8 @@ struct Federation {
     /// The test's own copies of the parent secrets that the guardians drew.
     parents: Vec<Key>,
     user: Key,
+    /// The recovery keys.
+    cold: [Key; 3],
     coordinator: Key,
     wallet: [u8; 32],
     vault: VaultScript,
@@ -238,7 +242,7 @@ impl Federation {
             .map(|socket| socket.local_addr().unwrap().port())
             .collect();
         drop(free);
-        let key = || hex::encode(Key::generate().unwrap().public_key());
+        let cold = [(); 3].map(|()| Key::generate().unwrap());
         let sample = include_str!("../../../../policy-operator/tests/data/ceremony.json");
         let mut spec: Value = serde_json::from_str(sample).unwrap();
         spec["network"] = json!("regtest");
@@ -256,7 +260,10 @@ impl Federation {
             .collect();
         spec["user_pubkey"] = json!(hex::encode(user.public_key()));
         spec["coordinator_auth_pubkey"] = json!(hex::encode(coordinator.public_key()));
-        spec["recovery_pubkeys"] = json!([key(), key(), key()]);
+        spec["recovery_pubkeys"] = json!(cold.each_ref().map(|key| hex::encode(key.public_key())));
+        if let Some(descriptor) = ESCAPE.take() {
+            spec["escape_descriptor"] = descriptor;
+        }
         spec["read_auth"] = json!(false);
         spec.as_object_mut().unwrap().remove("escape_operator");
         for (name, value) in [
@@ -316,6 +323,7 @@ impl Federation {
             members,
             parents,
             user,
+            cold,
             coordinator,
             wallet,
             vault,

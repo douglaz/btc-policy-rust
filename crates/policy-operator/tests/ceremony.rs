@@ -509,7 +509,7 @@ fn a_changed_wallet_policy_is_refused_and_binds_no_other_command() {
     ] {
         assert_ne!(changed, text, "{reason}");
         replace(&sealed, WALLET_POLICY, &changed);
-        for refused in [check_backup(&sealed).map(drop).unwrap_err(), verify(&sealed).unwrap_err()] {
+        for refused in [check_backup(&sealed, None).map(drop).unwrap_err(), verify(&sealed).unwrap_err()] {
             assert!(refused.starts_with("wallet-policy.json: ") && refused.contains(reason), "{refused}: {reason}");
         }
         // The commands that need nothing of the file still take the vault.
@@ -517,17 +517,18 @@ fn a_changed_wallet_policy_is_refused_and_binds_no_other_command() {
     }
     // Nothing binds the fingerprint of a person's origin.
     replace(&sealed, WALLET_POLICY, &text.replace("3442193e", "3442193f"));
-    check_backup(&sealed).unwrap();
+    check_backup(&sealed, None).unwrap();
     verify(&sealed).unwrap();
 
     let says = |part: &str| {
         let output = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
-            .args([Path::new("backup-verify-v2"), &sealed])
+            .args([Path::new("backup"), Path::new("verify"), &sealed])
             .output()
             .unwrap();
         let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
         assert!(text.contains(part), "{text}");
-        output.status.success()
+        // The two proofs were not given.
+        output.status.code() == Some(3)
     };
     assert!(says("wallet policy file: yes"));
     fs::remove_file(sealed.join(WALLET_POLICY)).unwrap();
@@ -559,7 +560,7 @@ fn a_changed_wallet_policy_is_refused_and_binds_no_other_command() {
     fs::write(&path, index.to_string()).unwrap();
     assert!(says("wallet policy file: none"));
     fs::write(sealed.join(WALLET_POLICY), text).unwrap();
-    assert!(!says("unexpected backup directory entry"));
+    assert!(!says("\"wallet-policy.json\": it is not a file of the sealed set. Fix: "));
 }
 
 /// The constants are what `deriveaddresses` of an offline Bitcoin Core 31.1 and 32.1 gives for the
@@ -731,7 +732,7 @@ fn the_independence_record_belongs_to_the_assembly_only() {
     ];
     assert_eq!(names(&sealed), expected);
     fs::write(sealed.join("independence.txt"), &record).unwrap();
-    assert!(check_backup(&sealed).err().unwrap().contains("unexpected"));
+    assert!(check_backup(&sealed, None).err().unwrap().contains("not a file of the sealed set"));
 
     expected.retain(|name| *name != "backup-index.json" && *name != "descriptor-backup.json");
     let mut assembled: Vec<_> = expected
@@ -1102,17 +1103,15 @@ fn size_limits_bind_what_the_ceremony_reads_and_writes() {
             format!("{text}{}", " ".repeat(limit + 1 - text.len())),
         )
         .unwrap();
-        assert_eq!(
-            check_backup(&sealed).err().unwrap(),
-            format!("{name}: artifact exceeds its size limit of {limit} bytes")
-        );
+        let refused = check_backup(&sealed, None).err().unwrap();
+        assert!(refused.starts_with(&format!("{name}: artifact exceeds its size limit of {limit} bytes")), "{refused}");
         fs::write(&path, text).unwrap();
     }
-    check_backup(&sealed).unwrap();
+    check_backup(&sealed, None).unwrap();
     // A sibling and the index each pass with whitespace up to the limit.
     let id = fs::read_to_string(sealed.join("wallet-id.txt")).unwrap();
     replace(&sealed, "wallet-id.txt", &format!("{id:<256}"));
-    check_backup(&sealed).unwrap();
+    check_backup(&sealed, None).unwrap();
 }
 
 #[test]
@@ -1124,7 +1123,7 @@ fn a_backup_holds_the_canonical_template_of_each_node() {
     });
     ceremony.spec["policy"]["combine_slack_secs"] = json!(200);
     let sealed = ceremony.sealed("assembly");
-    check_backup(&sealed).unwrap();
+    check_backup(&sealed, None).unwrap();
     let name = "node-1.toml";
     let text = fs::read_to_string(sealed.join(name)).unwrap();
     let other = fs::read_to_string(sealed.join("node-2.toml")).unwrap();
@@ -1199,14 +1198,18 @@ fn a_backup_holds_the_canonical_template_of_each_node() {
         ),
     ] {
         replace(&sealed, name, &changed);
-        let refused = check_backup(&sealed).err().unwrap_or_default();
+        let refused = check_backup(&sealed, None).err().unwrap_or_default();
         assert!(
-            refused.starts_with("node-1.toml: ") && refused.contains(reason),
+            refused.starts_with("node-1.toml: ") && refused.contains(reason) && refused.contains("Fix: "),
             "{refused}: {reason}"
         );
     }
+    // Another vault's backup is named before any fault of its own (`OPR-92`).
+    let generation = read_ceremony(&sealed).unwrap().manifest_hash;
+    let refused = check_backup(&sealed, Some(&"00".repeat(32))).err().unwrap();
+    assert!(refused.starts_with(&format!("manifest.json: this is the backup of generation {generation}")), "{refused}");
     replace(&sealed, name, &text);
-    check_backup(&sealed).unwrap();
+    check_backup(&sealed, Some(&generation)).unwrap();
 }
 
 #[test]
@@ -1217,7 +1220,7 @@ fn the_backup_index_is_closed() {
     let original = fs::read_to_string(&path).unwrap();
     let refused = |text: &str| {
         fs::write(&path, text).unwrap();
-        check_backup(&sealed).err().unwrap_or_default()
+        check_backup(&sealed, None).err().unwrap_or_default()
     };
     let changed = |change: &dyn Fn(&mut Value)| {
         let mut index: Value = serde_json::from_str(&original).unwrap();
@@ -1225,7 +1228,7 @@ fn the_backup_index_is_closed() {
         refused(&index.to_string())
     };
     assert!(changed(&|index| index["note"] = json!(1)).contains("unknown field"));
-    assert!(changed(&|index| index["generation"] = json!("00".repeat(32))).contains("generation"));
+    assert!(changed(&|index| index["generation"] = json!("00".repeat(32))).contains("its generation is not the hash"));
     for name in [
         "backup-index.json",
         "independence.txt",
@@ -1260,7 +1263,7 @@ fn the_backup_index_is_closed() {
     let line = backup.lines().nth(1).unwrap();
     let twice = backup.replacen(line, &format!("{line}\n{line}"), 1);
     replace(&sealed, "descriptor-backup.json", &twice);
-    let found = check_backup(&sealed).err().unwrap();
+    let found = check_backup(&sealed, None).err().unwrap();
     assert!(found.contains("descriptor-backup.json: duplicate name"));
 }
 
@@ -1328,6 +1331,6 @@ fn ceremony_output_is_owner_only_under_any_umask() {
             fs::set_permissions(sealed.join(name), Permissions::from_mode(0o644)).unwrap();
         }
         fs::set_permissions(&sealed, Permissions::from_mode(0o755)).unwrap();
-        run(umask, &["backup-verify-v2", sealed.to_str().unwrap()]);
+        check_backup(&sealed, None).unwrap();
     }
 }
