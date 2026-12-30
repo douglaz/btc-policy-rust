@@ -50,8 +50,9 @@ fn backend() -> String {
     address
 }
 
+/// Nobody may read standard error any more, and the command still ends.
 #[test]
-fn an_interrupted_scan_says_what_it_leaves() {
+fn an_interrupted_scan_ends_and_says_what_it_leaves() {
     let mut keys: Vec<_> = (0..7)
         .map(|_| hex::encode(Key::generate().unwrap().public_key()))
         .collect();
@@ -65,32 +66,41 @@ fn an_interrupted_scan_says_what_it_leaves() {
     std::fs::write(&backup, text).unwrap();
     std::fs::write(&cookie, "user:pass").unwrap();
     std::fs::set_permissions(&cookie, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
-        .args(["balance", "--core", &backend(), "--backup"])
-        .arg(&backup)
-        .arg("--core-auth")
-        .arg(&cookie)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut errors = BufReader::new(child.stderr.take().unwrap());
-    let mut line = String::new();
-    while !line.contains("scanning") {
-        line.clear();
-        assert!(
-            errors.read_line(&mut line).unwrap() > 0,
-            "the scan was not reported"
-        );
+    for heard in [true, false] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
+            .args(["balance", "--core", &backend(), "--backup"])
+            .arg(&backup)
+            .arg("--core-auth")
+            .arg(&cookie)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut errors = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("scanning") {
+            line.clear();
+            assert!(
+                errors.read_line(&mut line).unwrap() > 0,
+                "the scan was not reported"
+            );
+        }
+        let errors = heard.then_some(errors);
+        kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+        let ended = (0..600).any(|_| {
+            thread::sleep(Duration::from_millis(50));
+            child.try_wait().unwrap().is_some()
+        });
+        if !ended {
+            child.kill().unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!((output.status.code(), output.stdout.len()), (Some(1), 0), "heard: {heard}");
+        let mut rest = String::new();
+        if let Some(mut errors) = errors {
+            errors.read_to_string(&mut rest).unwrap();
+            assert!(rest.contains("may still be finishing this program's full scan"), "{rest}");
+        }
     }
-    kill_process(Pid::from_child(&child), Signal::INT).unwrap();
-    let output = child.wait_with_output().unwrap();
-    let mut rest = String::new();
-    errors.read_to_string(&mut rest).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
-    assert_eq!((output.status.code(), output.stdout.len()), (Some(1), 0));
-    assert!(
-        rest.contains("may still be finishing this program's full scan"),
-        "{rest}"
-    );
 }

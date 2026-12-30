@@ -28,19 +28,17 @@ fn exit_on_interrupt(at: Arc<Mutex<At>>, written: &'static str) -> std::io::Resu
     std::thread::spawn(move || {
         if signals.forever().next().is_some() {
             let at = *at.lock().expect("the command's place");
-            eprintln!(
-                "interrupted: {}",
-                match at {
-                    At::Writing => written,
-                    _ => "the command did not finish, nothing was written or sent",
-                }
-            );
+            let left = match at {
+                At::Writing => written,
+                _ => "the command did not finish, nothing was written or sent",
+            };
+            let mut text = format!("interrupted: {left}\n");
             if at == At::Scanning {
-                eprintln!(
-                    "Bitcoin Core may still be finishing this program's full scan. Its result is \
-                     lost. A later run waits for it to end, then starts its own."
-                );
+                text += "Bitcoin Core may still be finishing this program's full scan. Its result is \
+                         lost. A later run waits for it to end, then starts its own.\n";
             }
+            // The command ends also when nobody can read this.
+            let _ = std::io::stderr().write_all(text.as_bytes());
             std::process::exit(1);
         }
     });

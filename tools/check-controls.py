@@ -1610,6 +1610,14 @@ RUST_CONTROLS = [
         "rotate::tests::a_routine_rotation_waits_for_its_successor_and_keeps_the_watch",
     ),
     (
+        "unheard-interrupt-is-ignored",
+        "policy-operator",
+        "policy-operator/src/main.rs",
+        "let _ = std::io::stderr().write_all(text.as_bytes());",
+        "std::io::stderr().write_all(text.as_bytes()).unwrap();",
+        "interrupt.rs::an_interrupted_scan_ends_and_says_what_it_leaves",
+    ),
+    (
         "peer-displaces-a-spend-alert",
         "policy-node",
         "policy-node/src/rev5/runtime/alerts.rs",
