@@ -97,8 +97,7 @@ Bitcoin Core release that you have verified, note its version, and run it on a m
 network. It needs no blocks and no wallet. `-chain` is `main`, `signet` or `regtest`, as the vault is.
 
 ```bash
-btc-policy-operator-rs backup-verify-v2 sealed
-address=$(btc-policy-operator-rs receive --sealed sealed)
+address=$(btc-policy-operator-rs backup-verify-v2 sealed >&2 && btc-policy-operator-rs receive --sealed sealed)
 
 mkdir core
 bitcoind -chain=main -datadir="$PWD/core" -networkactive=0 -connect=0 -listen=0 -disablewallet -daemonwait
@@ -110,8 +109,9 @@ printf '%s\n' "$address" "$core_address"
 core stop
 ```
 
-1. The comparison must print `same`. Otherwise send nothing, and keep the whole output. Look also at
-   the two addresses: they must be equal, and begin with `bc1` on mainnet.
+1. The first command must print `ok:`, and the comparison must print `same`. Otherwise send
+   nothing, and keep the whole output. Look also at the two addresses: they must be equal, and begin with
+   `bc1` on mainnet.
 2. In the output of `getdescriptorinfo`, `older(N)` is the lock of the recovery keys. It lasts
    `(N - 4194304) * 512` seconds: 4224679 is 180 days. It must be the lock that you chose.
 3. Write the address down with the backup, but not inside the sealed folder: `backup-verify-v2` refuses
@@ -187,7 +187,8 @@ later run waits for it.
 
 The report has one line for each coin. The lock of each coin runs by itself, from the median time
 past of the block before the coin's own. "Median time past" is the clock of the chain, which is
-about an hour behind yours. A coin line says `mature`, or how much chain time is left.
+about an hour behind yours. A coin line says `mature`, or how much chain time is left, and
+for a young coinbase output how many blocks.
 
 - Without `--coin`, the plan is for every coin of the vault. The program refuses and writes nothing
   if one of them is immature, if they are too many for one transaction (100,000 vB, and 64 MiB of

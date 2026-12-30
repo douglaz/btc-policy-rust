@@ -315,7 +315,7 @@ fn receive_and_balance_take_only_a_live_vault() {
         ),
         // The revision is judged before the fields, which another revision may name otherwise.
         ("manifest.json", json!({"protocol_version": 4, "user": other}).to_string(), "of revision 4"),
-        ("manifest.json", json!({"protocol_version": 6, "share": 0.5}).to_string(), "of revision 6"),
+        ("manifest.json", r#"{"share": [1e400], "protocol_version": 6}"#.into(), "of revision 6"),
         ("manifest.json", "[4]".into(), "invalid type"),
     ] {
         let kept = fs::read_to_string(sealed.join(name)).unwrap();

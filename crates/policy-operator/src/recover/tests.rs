@@ -597,7 +597,7 @@ fn the_earliest_maturity_is_by_time_and_shows_the_blocks_of_a_coinbase_output() 
     assert!(summary(&[(TIP, true), (TIP, false)], 10_512).ends_with(" 10512, reached"));
     // The line of a coin has both waits, because the last line can speak of another coin.
     let both = report(&[(TIP, false), (TIP - 98, true)], 10_500);
-    assert!(both.contains(" 10512: matures in 12 s (0 d 0 h 0 min), but a coinbase output also needs 1 more blocks\n"), "{both}");
+    assert!(both.contains("1:0: 1000 sat, height 202, due at median time past 10512: matures in 12 s (0 d 0 h 0 min), but a coinbase output also needs 1 more blocks\n"), "{both}");
 }
 
 #[test]

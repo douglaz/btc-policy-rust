@@ -102,7 +102,7 @@ fn show_coins(
     let args = Args::read(args, &CHAIN)?;
     let (source, core) = (args.source()?, args.core()?);
     let cold = match source {
-        // Only Recovery may leave out a check of a sealed set (`OPR-12`).
+        // Only Recovery may leave out a check of a live vault (`OPR-12`, `OPR-13`).
         Source::Sealed(folder) => {
             let manifest = read_ceremony(&folder)?;
             Cold {

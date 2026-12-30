@@ -429,11 +429,14 @@ pub fn canonical_der(text: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        protocol_version: u64,
+    }
     let text = read_public_file(path, MANIFEST_LIMIT)?;
-    // Before any field or number that another revision may have (`OPR-11`).
-    let envelope: Option<serde_json::Map<_, _>> = serde_json::from_str(&text).ok();
-    let revision = envelope.and_then(|envelope| envelope.get("protocol_version")?.as_u64());
-    if let Some(protocol_version) = revision {
+    // Before anything that another revision may hold (`OPR-11`): the other members are passed over.
+    let envelope = serde_json::from_str(&text).ok().filter(|_| text.trim_start().starts_with('{'));
+    if let Some(Envelope { protocol_version }) = envelope {
         if protocol_version != u64::from(REVISION) {
             return Err(format!("the vault is of revision {protocol_version}, and only {REVISION} is taken here"));
         }

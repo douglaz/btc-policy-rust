@@ -81,9 +81,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let at = Arc::new(Mutex::new(At::Reading));
         exit_on_interrupt(Arc::clone(&at))?;
         let (args, now) = (&raw[1..], |now: At| *at.lock().expect("the command's place") = now);
-        // `Stdout` calls a write to a descriptor that takes none a success. A plain file does not.
+        // `Stdout` and `Stderr` call a write to a descriptor that takes none a success. A plain file does not.
         let mut out = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
-        let (out, err) = (&mut out, &mut std::io::stderr());
+        let mut err = File::from(std::io::stderr().as_fd().try_clone_to_owned()?);
+        let (out, err) = (&mut out, &mut err);
         let status = match name {
             "receive" => funding::receive(args, out, err),
             "balance" => funding::balance(args, out, err, &now),
