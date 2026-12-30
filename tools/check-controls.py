@@ -491,6 +491,14 @@ RUST_CONTROLS = [
         "amount::tests::an_amount_is_read_exactly_or_not_at_all",
     ),
     (
+        "unknown-refusal-number-is-printed",
+        "policy-btc",
+        "policy-btc/src/lib.rs",
+        "_ => (0, ",
+        "_ => (code, ",
+        "tests::a_refusal_shows_only_a_number_that_this_program_knows",
+    ),
+    (
         "spender-lookup-with-a-field-twice",
         "policy-btc",
         "policy-btc/src/lib.rs",

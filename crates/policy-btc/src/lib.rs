@@ -91,8 +91,9 @@ impl BtcError {
         matches!(self, Self::Rpc { code: -1, message } if message.starts_with(MISSING_BLOCK))
     }
 
-    /// The same failure in this program's words. The backend chose the text of a refusal, so none
-    /// of it may reach a diagnostic (`OPR-8`). The status and a code of Core's range stay.
+    /// The same failure in this program's words. The backend chose the text of a refusal and its number, so
+    /// no text of it may reach a diagnostic, and only a number that this program knows (`OPR-8`). Another
+    /// one becomes 0, which no refusal has.
     fn in_own_words(self) -> Self {
         match self {
             Self::HttpStatus(status, _) => {
@@ -101,6 +102,7 @@ impl BtcError {
                     503 => "the backend is too busy",
                     _ => "the backend refused the request",
                 };
+                let status = Some(status).filter(known).unwrap_or(0);
                 Self::HttpStatus(status, reason.into())
             }
             error if error.missing_block() => Self::Rpc {
@@ -108,14 +110,16 @@ impl BtcError {
                 message: MISSING_BLOCK.into(),
             },
             Self::Rpc { code, .. } => {
-                let code = if (-999..0).contains(&code) { code } else { -1 };
-                let message = match code {
-                    -5 => "not found",
-                    -8 => "a parameter was refused, or a scan is running",
-                    -25 | -26 => "the transaction was refused",
-                    -27 => "the transaction is already in the chain",
-                    -28 => "the backend is starting",
-                    _ => "the backend refused the call",
+                let (code, message) = match code {
+                    -1 => (code, "the backend refused the call"),
+                    -5 => (code, "not found"),
+                    -8 => (code, "a parameter was refused, or a scan is running"),
+                    -22 => (code, "the backend cannot decode the transaction"),
+                    -25 | -26 => (code, "the transaction was refused"),
+                    -27 => (code, "the transaction is already in the chain"),
+                    -28 => (code, "the backend is starting"),
+                    -32601 => (code, "the backend has no such call"),
+                    _ => (0, "the backend refused the call, with a number that this program does not know"),
                 };
                 let message = message.into();
                 Self::Rpc { code, message }
@@ -125,19 +129,23 @@ impl BtcError {
     }
 }
 
+/// The HTTP statuses that Bitcoin Core gives.
+fn known(status: &u16) -> bool {
+    [200, 400, 401, 403, 404, 405, 500, 503].contains(status)
+}
+
 impl std::fmt::Display for BtcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BtcError::Network(s) => write!(f, "RPC network error: {s}"),
+            BtcError::HttpStatus(0, s) => write!(f, "RPC HTTP: {s}"),
             BtcError::HttpStatus(c, s) => write!(f, "RPC HTTP {c}: {s}"),
             BtcError::Framing {
                 status: Some(code),
                 reason,
-            } => write!(f, "RPC HTTP {code}: {reason}"),
-            BtcError::Framing {
-                status: None,
-                reason,
-            } => write!(f, "RPC response: {reason}"),
+            } if known(code) => write!(f, "RPC HTTP {code}: {reason}"),
+            BtcError::Framing { reason, .. } => write!(f, "RPC response: {reason}"),
+            BtcError::Rpc { code: 0, message } => write!(f, "Bitcoin Core RPC error: {message}"),
             BtcError::Rpc { code, message } => {
                 write!(f, "Bitcoin Core RPC error {code}: {message}")
             }
@@ -1132,6 +1140,24 @@ mod tests {
                 reason: "RPC response exceeds bound"
             })
         );
+    }
+
+    #[test]
+    fn a_refusal_shows_only_a_number_that_this_program_knows() {
+        let shown = |error: BtcError| error.in_own_words().to_string();
+        let rpc = |code| shown(BtcError::Rpc { code, message: "7".into() });
+        let http = |status| shown(BtcError::HttpStatus(status, "7".into()));
+        let framing = |status| shown(BtcError::Framing { status: Some(status), reason: OVER_CAP });
+        let digits = |text: &str| text.bytes().filter(u8::is_ascii_digit).count();
+        for text in [rpc(-777), rpc(-4_321), rpc(77), rpc(i64::MIN), http(418), http(599), framing(418)] {
+            assert_eq!(digits(&text), 0, "{text}");
+        }
+        for (text, number) in [(rpc(-8), "-8"), (rpc(-32601), "-32601"), (http(401), "401"), (framing(200), "200")] {
+            assert!(text.contains(number) && digits(&text) < 6, "{text}");
+        }
+        // Framing keeps the status itself (`OPR-50`).
+        let framed = BtcError::Framing { status: Some(418), reason: OVER_CAP };
+        assert_eq!(framed.clone().in_own_words(), framed);
     }
 
     #[test]
