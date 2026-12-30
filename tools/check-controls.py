@@ -510,8 +510,8 @@ RUST_CONTROLS = [
         "reply-of-a-guardian-is-decoded",
         "policy-operator",
         "policy-fed/src/rev5/wire.rs",
-        "serde_json::from_slice::<serde::de::IgnoredAny>(body).ok()?;",
-        "serde_json::from_slice::<std::collections::BTreeMap<String, serde::de::IgnoredAny>>(body).ok()?;",
+        "serde_json::from_str::<serde::de::IgnoredAny>(",
+        "serde_json::from_str::<std::collections::BTreeMap<String, serde::de::IgnoredAny>>(",
         "delivery::tests::an_echo_in_a_reply_is_copied_nowhere",
     ),
     (
