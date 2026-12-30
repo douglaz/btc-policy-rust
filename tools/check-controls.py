@@ -23,14 +23,27 @@ class Theorem(str):
     that no longer compiles, shows nothing."""
 
 
+def declaration_at(source: str, line: int) -> list[str]:
+    """The declaration of a Lean source that holds this line, if there is one."""
+    above = "\n".join(source.splitlines()[:line])
+    head = r"^(?:@\[[^\]\n]*\] *)*(?:(?:private|protected|noncomputable) +)*"
+    return re.findall(head + r"(?:theorem|def|abbrev|instance|example)\b *(\S*)", above, re.MULTILINE)[-1:]
+
+
+def check_attribution() -> None:
+    """An error must not count for the declaration before the one that holds it."""
+    source = "theorem first : p := by\n  simp\n@[simp] private theorem second : q := by\n  simp\n"
+    named = [declaration_at(source, line) for line in (1, 2, 3, 4)]
+    if named != [["first"], ["first"], ["second"], ["second"]]:
+        raise RuntimeError(f"errors are credited to the wrong declaration: {named}")
+
+
 def broken_theorems(work: Path, output: str) -> set[str]:
     """The declarations that hold the errors of a Lean build."""
     broken = set()
     for name, line in re.findall(r"^error: (\S+\.lean):(\d+):\d+:", output, re.MULTILINE):
         for source in work.rglob(name):
-            above = "\n".join(source.read_text().splitlines()[: int(line)])
-            named = re.findall(r"^(?:private )?(?:theorem|def) (\S+)", above, re.MULTILINE)
-            broken.update(named[-1:])
+            broken.update(declaration_at(source.read_text(), int(line)))
     return broken
 
 
@@ -1120,6 +1133,7 @@ FAIL: ./PolicyFfi.lean names csimp"""
 
 
 def main() -> int:
+    check_attribution()
     controls = [
         (
             "flat-dust-floor",
