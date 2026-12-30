@@ -1,7 +1,7 @@
 //! What a revision-five guardian refuses in its start configuration, on real processes.
 
 use policy_btc::PUBLIC_SIGNET_CHALLENGE;
-use policy_crypto::rev5::{random, Key};
+use policy_crypto::rev5::{public_child, random, Key, GUARDIAN_CHAIN_CODE};
 use policy_operator::rev5::{assemble, seal};
 use rustix::process::{getrlimit, prlimit, Pid, Resource, Rlimit};
 use serde_json::{json, Value};
@@ -157,7 +157,7 @@ fn a_new_guardian_takes_the_folder_of_one_that_ended() {
     input.write_all(b"1111\n2222\n").unwrap();
     let printed: Vec<_> = BufReader::new(second.stdout.take().unwrap())
         .lines()
-        .take(4)
+        .take(5)
         .map(Result::unwrap)
         .collect();
     second.kill().unwrap();
@@ -166,6 +166,14 @@ fn a_new_guardian_takes_the_folder_of_one_that_ended() {
     let written = fs::read_to_string(root.0.join("bundle.json")).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), printed);
     assert_ne!(printed, ended);
+    // `WIR-13`: exactly these three, and the signing key is the published parent's `/0/0` child.
+    assert_eq!(printed.as_object().unwrap().len(), 3);
+    let point = |name: &str| hex::decode(printed[name].as_str().unwrap()).unwrap();
+    let parent = point("parent_pubkey").try_into().unwrap();
+    let (middle, chain) = public_child(&parent, &GUARDIAN_CHAIN_CODE, 0).unwrap();
+    let signing = public_child(&middle, &chain, 0).unwrap().0;
+    assert_eq!(signing.to_vec(), point("signing_pubkey"));
+    assert_eq!(point("channel_pubkey").len(), 33);
 }
 
 #[test]

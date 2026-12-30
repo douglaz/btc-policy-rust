@@ -28,6 +28,22 @@ pub fn random<const N: usize>() -> Result<[u8; N], String> {
     Ok(bytes)
 }
 
+/// `MAN-16`'s guardian chain code: the SHA-256 of the text `btc-policy/guardian-chain-code/v0`.
+pub const GUARDIAN_CHAIN_CODE: [u8; 32] = [
+    0xc4, 0xfd, 0x89, 0x4e, 0xbf, 0xf0, 0xae, 0x22, 0x9b, 0xdc, 0xaa, 0x59, 0x8b, 0x9c, 0x70, 0xf9,
+    0x1e, 0x67, 0xe3, 0xc9, 0x04, 0xe2, 0x63, 0xf1, 0x66, 0x4b, 0xdf, 0xd0, 0x92, 0x02, 0x5f, 0x7d,
+];
+
+/// BIP-32's HMAC for an unhardened child: its left half and its chain code. All its input is public.
+pub fn child_mac(chain: &[u8; 32], point: &[u8; 33], index: u32) -> [[u8; 32]; 2] {
+    let mut mac = Hmac::<Sha512>::new_from_slice(chain).expect("any key length");
+    mac.update(point);
+    mac.update(&index.to_be_bytes());
+    let output = mac.finalize().into_bytes();
+    let half = |half: &[u8]| half.try_into().expect("half of 64 bytes");
+    [half(&output[..32]), half(&output[32..])]
+}
+
 /// A private key. Its bytes are in locked memory from the draw on, and each use parses them again, so
 /// no parsed key outlives the use.
 pub struct Key {
@@ -53,6 +69,44 @@ impl Key {
                 return Ok(Self { secret, public });
             }
         }
+    }
+
+    /// A guardian's signing key, the `/0/0` child of the parent secret that `draw` gives, and the
+    /// parent's public key (`MAN-16`). The parent and the first step's child are wiped before this
+    /// returns (`MAN-17`). An invalid child discards everything and draws another parent; no other
+    /// child number is ever taken.
+    pub fn guardian(
+        mut draw: impl FnMut() -> Result<Self, String>,
+        mut mac: impl FnMut(&[u8; 32], &[u8; 33], u32) -> [[u8; 32]; 2],
+    ) -> Result<(Self, [u8; 33]), String> {
+        loop {
+            let parent = draw()?;
+            let Some((middle, chain)) = parent.child(&GUARDIAN_CHAIN_CODE, &mut mac)? else {
+                continue;
+            };
+            if let Some((signing, _)) = middle.child(&chain, &mut mac)? {
+                return Ok((signing, parent.public));
+            }
+        }
+    }
+
+    /// BIP-32's private child of number 0, unhardened, and its chain code. There is none if BIP-32
+    /// declares the child invalid.
+    pub fn child(
+        &self,
+        chain: &[u8; 32],
+        mut mac: impl FnMut(&[u8; 32], &[u8; 33], u32) -> [[u8; 32]; 2],
+    ) -> Result<Option<(Self, [u8; 32])>, String> {
+        let [left, chain] = mac(chain, &self.public, 0);
+        let Some(tweak) = Option::<Scalar>::from(Scalar::from_repr(left.into())) else {
+            return Ok(None);
+        };
+        let mut secret = Locked::<[u8; 32]>::new()?;
+        wiped(|| {
+            let own = Option::<Scalar>::from(Scalar::from_repr((*self.secret).into()));
+            secret.copy_from_slice(&(own.expect("a private key") + tweak).to_repr());
+        });
+        Ok(public_of(&secret).map(|public| (Self { secret, public }, chain)))
     }
 
     /// Read a key from its file text: 64 hexadecimal digits, with white space around them (`OPR-88`).
@@ -156,19 +210,12 @@ pub fn public_child(
         return None;
     }
     let key = public_key(point)?;
-    let mut mac = Hmac::<Sha512>::new_from_slice(chain).ok()?;
-    mac.update(point);
-    mac.update(&index.to_be_bytes());
-    let output = mac.finalize().into_bytes();
-    let bytes: [u8; 32] = output[..32].try_into().ok()?;
-    let scalar = Option::<Scalar>::from(Scalar::from_repr(bytes.into()))?;
+    let [left, chain] = child_mac(chain, point, index);
+    let scalar = Option::<Scalar>::from(Scalar::from_repr(left.into()))?;
     let child = (ProjectivePoint::GENERATOR * scalar + ProjectivePoint::from(*key.as_affine()))
         .to_affine()
         .to_encoded_point(true);
-    Some((
-        child.as_bytes().try_into().ok()?,
-        output[32..].try_into().ok()?,
-    ))
+    Some((child.as_bytes().try_into().ok()?, chain))
 }
 
 #[derive(Default, Zeroize)]
@@ -340,18 +387,70 @@ mod tests {
         }
     }
 
+    fn digits(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// `WIR-33`: from the published parent secret to the guardian's two keys. The public derivation
+    /// comes to the same signing key.
+    #[test]
+    fn a_guardians_keys_are_the_published_ones() {
+        let text = "btc-policy/guardian-chain-code/v0";
+        assert_eq!(crate::sha256(text.as_bytes()), GUARDIAN_CHAIN_CODE);
+        let secret = b"59e2c043559bbbaae31b083dbba234492b8fffe773d3a42f086dbdbd5cf335d0";
+        let (signing, parent) = Key::guardian(|| Key::from_hex(secret), child_mac).unwrap();
+        let channel = signing.channel_key().unwrap();
+        for (bytes, published) in [
+            (&parent[..], "0324ad215a4f29dc89510cb2c3a161802fbb37ea1d0bd656dae6facb0dce6e01da"),
+            (&*signing.secret, "14031577d7e4fa03385800dede224363ee05b032d7e92a65b8c9691fb01bd8bb"),
+            (&signing.public, "03f08b56dc360334574144ab2d439e34e02e4674f226ac27667710b59afa16eea5"),
+            (&*channel.secret, "75e4372a5f25b7c519eea7e3ac43e14d735a4d17c22f6bc42076cca7d68d9ace"),
+            (&channel.public, "026873ca82f10c22807fbb08ffa06234cff3223d40653c1f83b2ebc9c6d3782c5d"),
+        ] {
+            assert_eq!(digits(bytes), published);
+        }
+        let (middle, chain) = public_child(&parent, &GUARDIAN_CHAIN_CODE, 0).unwrap();
+        assert_eq!(public_child(&middle, &chain, 0).unwrap().0, signing.public);
+    }
+
+    /// `CNF-102`: at either step the HMAC's left half is once the group order, and once what makes the
+    /// child key zero.
+    #[test]
+    fn an_invalid_child_draws_a_new_parent_and_takes_no_other_number() {
+        let numbered = |number| Key::from_hex(format!("{number:064x}").as_bytes());
+        let mut order: [u8; 32] = (-Scalar::ONE).to_repr().into();
+        order[31] += 1;
+        for (step, zero) in [(1, false), (1, true), (2, false), (2, true)] {
+            // The first parent secret is 1, and each step adds its answer to it.
+            let (mut drawn, mut asked, mut own) = (0, 0, Scalar::ONE);
+            let draw = || {
+                drawn += 1;
+                numbered(drawn)
+            };
+            let (signing, _) = Key::guardian(draw, |chain, point, index| {
+                assert_eq!(index, 0);
+                asked += 1;
+                let mut answer = child_mac(chain, point, index);
+                if asked == step {
+                    answer[0] = if zero { (-own).to_repr().into() } else { order };
+                }
+                own += Scalar::from_repr(answer[0].into()).unwrap_or(Scalar::ZERO);
+                answer
+            })
+            .unwrap();
+            assert_eq!((drawn, asked), (2, step + 2));
+            let (second, _) = Key::guardian(|| numbered(2), child_mac).unwrap();
+            assert_eq!(signing.public, second.public);
+        }
+    }
+
     /// The tenth digest of the specification, `WIR-26`. The other nine are in `policy-fed`.
     #[test]
     fn the_channel_key_is_the_published_one() {
         let mut key = Key::generate().unwrap();
         *key.secret = [0x11; 32];
         let channel = key.channel_key().unwrap();
-        let digits: String = channel
-            .secret
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
         let published = "39d6dee9b0db353e509ef6daa3885eccb21dc01b4b471369b98cd6f3253f20c7";
-        assert_eq!(digits, published);
+        assert_eq!(digits(&*channel.secret), published);
     }
 }

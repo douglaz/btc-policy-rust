@@ -65,6 +65,10 @@ own, which was locked against paging and left out of a dump before. A guardian t
 page ends its ceremony with status 128 and publishes nothing. It needs 12 KiB of the memory-lock limit
 (`ulimit -l`, or `LimitMEMLOCK` of a service). Each page is wiped before it is given back.
 
+The parent secret that a guardian draws and the first step's child of it have such pages too, until the signing
+key is derived. Both are gone before the bundle is printed. This hides nothing from somebody who takes the signing
+key: the parent public key is public, and with it the parent secret can be computed.
+
 A signature or a PIN check copies its secret to the stack for as long as it takes. That stack is not
 locked, and is overwritten before the result is used, after a panic too. No parsed key and no copy in a
 worker stays.

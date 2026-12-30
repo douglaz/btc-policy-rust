@@ -118,9 +118,8 @@ requirements:
       - missing-value-verified-as-zero
       - empty-outputs-answered-before-the-signature
   - id: SPN-27
-    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified
-    limits: the comparison of the coins is the last check of the clause in the text that follows this commit
     implementation: lean/PolicyCore/Revision5.lean
     theorems:
       - PolicyProofs.revision5_accepted_pair_spends_the_same_coins
@@ -335,3 +334,26 @@ requirements:
       - late-decision-leaves-the-other-windows
       - late-decision-opens-a-closed-window
       - moved-escape-window-forgotten
+  - id: MAN-16
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    implementation: crates/policy-crypto/src/rev5.rs
+    tests:
+      - crates/policy-crypto/src/rev5.rs
+      - crates/policy-node/tests/guardian_start.rs
+    controls:
+      - guardian-key-is-another-child
+      - invalid-child-taken-with-the-same-parent
+      - memory-lock-failure-ignored
+  - id: MAN-17
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    limits: the wipe is seen in the memory of the program's test, since the kernel lets nobody read that of a guardian
+    implementation: crates/policy-node/src/rev5.rs
+    tests:
+      - crates/policy-crypto/src/rev5.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+      - crates/policy-node/tests/guardian_start.rs
+    controls:
+      - parent-outlives-the-bundle
+      - running-keys-in-pages-that-can-be-swapped

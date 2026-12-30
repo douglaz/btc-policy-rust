@@ -3,7 +3,7 @@ mod log;
 mod runtime;
 mod transport;
 
-use policy_crypto::rev5::{Key, Pins};
+use policy_crypto::rev5::{child_mac, Key, Pins};
 use policy_fed::rev5::{read_public_file, GuardianConfig, CONFIG_LIMIT, MAX_BODY};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -27,6 +27,21 @@ struct Held {
 }
 
 impl Held {
+    /// The keys of a guardian whose parent secret `draw` gives, and its public bundle (`WIR-13`). Only
+    /// these two keys are left of what was drawn (`MAN-17`).
+    fn keys(draw: impl FnMut() -> std::result::Result<Key, String>) -> Result<(Key, Key, String)> {
+        let refused = |err| fail(128, err);
+        let (signing, parent) = Key::guardian(draw, child_mac).map_err(refused)?;
+        let channel = signing.channel_key().map_err(refused)?;
+        let bundle = format!(
+            "{{\n  \"parent_pubkey\": \"{}\",\n  \"signing_pubkey\": \"{}\",\n  \"channel_pubkey\": \"{}\"\n}}",
+            hex::encode(parent),
+            hex::encode(signing.public_key()),
+            hex::encode(channel.public_key())
+        );
+        Ok((signing, channel, bundle))
+    }
+
     fn check_local(
         &self,
         cfg: &GuardianConfig,
@@ -276,8 +291,7 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     if allow_durable {
         log::ERR.say("WARNING: storage that survives a reboot is allowed (--allow-durable-config): test guardians only".into());
     }
-    let signing = Key::generate().map_err(|err| fail(128, err))?;
-    let channel = signing.channel_key().map_err(|err| fail(128, err))?;
+    let (signing, channel, bundle) = Held::keys(Key::generate)?;
     let pins = read_pins(weak)?;
     let held = Held {
         signing,
@@ -285,11 +299,6 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
         pins,
         allow_durable,
     };
-    let bundle = format!(
-        "{{\n  \"signing_pubkey\": \"{}\",\n  \"channel_pubkey\": \"{}\"\n}}",
-        hex::encode(held.signing.public_key()),
-        hex::encode(held.channel.public_key())
-    );
     publish(&folder, &bundle).map_err(|err| fail(128, err))?;
     writeln!(io::stdout(), "{bundle}")
         .and_then(|()| io::stdout().flush())

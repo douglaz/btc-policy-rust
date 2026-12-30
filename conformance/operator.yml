@@ -268,7 +268,7 @@ requirements:
       - crates/policy-operator/src/guardian.rs
       - crates/policy-node/src/rev5/runtime/drills/operator.rs
   - id: OPR-49
-    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified
     implementation: crates/policy-operator/src/delivery.rs
     tests:

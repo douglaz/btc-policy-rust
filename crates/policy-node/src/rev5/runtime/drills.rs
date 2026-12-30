@@ -6,7 +6,7 @@ use policy_btc::chain::SyncState;
 use policy_btc::psbt::PsbtV0;
 use policy_btc::tx::TxInput;
 use policy_btc::vault_script::VaultScript;
-use policy_crypto::rev5::Pins;
+use policy_crypto::rev5::{child_mac, Pins, GUARDIAN_CHAIN_CODE};
 use policy_ffi::TxOut;
 use policy_operator::rev5::{assemble, seal};
 use std::collections::HashMap;
@@ -170,6 +170,8 @@ struct Federation {
     ports: Vec<u16>,
     live: usize,
     members: Vec<(Arc<Runtime>, TcpListener, Workers)>,
+    /// The test's own copies of the parent secrets that the guardians drew.
+    parents: Vec<Key>,
     user: Key,
     coordinator: Key,
     wallet: [u8; 32],
@@ -212,11 +214,15 @@ impl Federation {
     ) -> Self {
         let folder = Folder::new("federation");
         let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
+        let mut parents = Vec::new();
         let mut held: Vec<_> = (0..GUARDIANS.get())
             .map(|_| {
-                let signing = Key::generate().unwrap();
+                let parent = Key::generate().unwrap();
+                parents.push(Key::from_hex(hex::encode(parent.secret_bytes()).as_bytes()).unwrap());
+                let mut drawn = Some(parent);
+                let (signing, channel, _) = Held::keys(|| Ok(drawn.take().unwrap())).unwrap();
                 Held {
-                    channel: signing.channel_key().unwrap(),
+                    channel,
                     signing,
                     pins: Pins::enroll(NORMAL_PIN.as_bytes(), DURESS_PIN.as_bytes(), true).unwrap(),
                     allow_durable: true,
@@ -308,6 +314,7 @@ impl Federation {
             ports,
             live,
             members,
+            parents,
             user,
             coordinator,
             wallet,
@@ -663,8 +670,8 @@ fn one_failed_read_discards_no_cache_and_no_deadline() {
     assert!(wall() >= submitted + DURESS);
 }
 
-/// `MAN-16`, `MAN-17`: guardians that have endorsed, started, relayed and signed hold each key once, in
-/// locked pages. The relay to the guardian that is not there goes on, so a scan can meet the copy of a
+/// `MAN-16`, `MAN-17`, `CNF-102`: guardians that have endorsed, started, relayed and signed hold each
+/// key once, in locked pages, and nothing of the parent secret or of the first step's child. The relay to the guardian that is not there goes on, so a scan can meet the copy of a
 /// signature that is being made, which is gone at the next.
 #[test]
 fn a_running_guardian_holds_its_keys_in_locked_memory_alone() {
@@ -673,13 +680,20 @@ fn a_running_guardian_holds_its_keys_in_locked_memory_alone() {
     federation.submit(COIN, NORMAL_PIN);
     let (_, hot) = federation.psbt(COIN, &federation.hot, HOT_FEE);
     federation.until_row("its partials", &hot, |row| row.released);
+    let alone = |key: &Key| {
+        let secret = key.secret_bytes();
+        until(20, "one locked copy of a key", || {
+            (copies(secret) == [(secret.as_ptr() as usize, true)]).then_some(())
+        });
+    };
     for (runtime, ..) in &federation.members {
-        for key in [&runtime.held.signing, &runtime.held.channel] {
-            let secret = key.secret_bytes();
-            until(20, "one locked copy of a key", || {
-                (copies(secret) == [(secret.as_ptr() as usize, true)]).then_some(())
-            });
-        }
+        alone(&runtime.held.signing);
+        alone(&runtime.held.channel);
+    }
+    // The one copy of each of these is the test's own.
+    for parent in &federation.parents {
+        alone(parent);
+        alone(&parent.child(&GUARDIAN_CHAIN_CODE, child_mac).unwrap().unwrap().0);
     }
 }
 

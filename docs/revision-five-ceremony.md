@@ -7,9 +7,13 @@ Each guardian starts first, on its own host, as `btc-policy-node-rs --v2 --cerem
 `DIR` is a folder on tmpfs that the guardian's user owns, with mode 0700, and no symbolic link, with
 or without a slash after its name. The guardian opens it once and uses what it opened, through
 `/proc`, so a folder put in its place later changes nothing. It reads the Normal and the Duress PIN
-as two lines on standard input, keeps its keys and PIN slots in [locked memory](trust-boundary.md#memory-that-is-locked), prints its public bundle, writes it to `DIR/bundle.json`
-and waits for `--endorse` and `--start`. `--enroll` is the same command under its older
-name. A new guardian replaces the bundle of one that ended in the same folder.
+as two lines on standard input, keeps its keys and PIN slots in [locked memory](trust-boundary.md#memory-that-is-locked),
+prints its public bundle, writes it to `DIR/bundle.json` and waits for `--endorse` and `--start`. `--enroll` is the
+same command under its older name. A new guardian replaces the bundle of one that ended in the same folder.
+
+The bundle has three public keys. Copy `signing_pubkey` and `channel_pubkey` into the guardian's entry of `ceremony.json`.
+`parent_pubkey` belongs to the secret that the guardian drew. The signing key is that secret's BIP-32 child `/0/0`, and the
+guardian has wiped the secret before it prints the bundle.
 
 ```sh
 btc-policy-operator-rs ceremony assemble --spec ceremony.json --out ASSEMBLY
