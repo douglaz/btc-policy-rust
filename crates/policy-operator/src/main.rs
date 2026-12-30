@@ -152,7 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let peers = parse_peers(&args[2]);
             let backup = verify_descriptor_backup_file(&args[3])?;
             let rpc = match args.get(4..6) {
-                Some([host, cookie]) => Some(BitcoinRpcClient::from_cookie_file(host, cookie, None)?),
+                Some([host, cookie]) => Some(BitcoinRpcClient::from_cookie_file(host, cookie)?),
                 _ => None,
             };
             let at = Arc::new(Mutex::new(At::Reading));

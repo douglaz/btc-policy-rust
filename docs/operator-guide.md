@@ -44,7 +44,8 @@ Lockdown and stops every Hot spend, the guardian prints that the Escape covers t
 coins stay in the vault until the recovery keys can move them. Let every Escape spend all the coins
 of the vault, seal a percentage below 100, and make a new request after each deposit.
 
-With a Bitcoin Core address and cookie file, `watch` also counts the vault's confirmed coins:
+With a Bitcoin Core address and cookie file, `watch` also counts the vault's confirmed coins. It
+refuses a cookie file that anyone but its owner can read:
 
 - It runs one full scan inside the command, which can take hours on a public chain. Progress goes to stderr. If another program's scan is running, it waits for that scan first.
 - Blocks that arrive during the scan are read afterwards and checked against their hash, parent and merkle root. The command starts a new scan if the inventory’s anchor leaves the active chain.

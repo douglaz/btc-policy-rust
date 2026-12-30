@@ -68,6 +68,7 @@ fn watch_reads_the_coins_and_an_interrupted_scan_says_what_it_leaves() {
     let text = json!({"vault_descriptor": descriptor, "network": "regtest"}).to_string();
     std::fs::write(&backup, text).unwrap();
     std::fs::write(&cookie, "user:pass").unwrap();
+    std::fs::set_permissions(&cookie, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let watch = |address: String| {
         Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
             .args(["watch", "0", "127.0.0.1:1"])

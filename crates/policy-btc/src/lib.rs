@@ -249,7 +249,7 @@ impl Drop for LongCall {
 #[derive(Clone)]
 enum Login {
     /// The value of the authorization header.
-    Held(Zeroizing<String>),
+    Held(Zeroizing<Vec<u8>>),
     /// A cookie file that is read again for each call and held for none (`OPR-17`).
     Cookie(PathBuf),
 }
@@ -272,8 +272,10 @@ impl BitcoinRpcClient {
         password: &str,
         wallet_name: Option<&str>,
     ) -> Self {
-        let raw = Zeroizing::new(format!("{user}:{password}"));
-        let encoded = Zeroizing::new(format!("Basic {}", base64_encode(raw.as_bytes())));
+        let mut line = Zeroizing::new(Vec::with_capacity(user.len() + 1 + password.len()));
+        for part in [user, ":", password] {
+            line.extend_from_slice(part.as_bytes());
+        }
         let wallet_path = match wallet_name {
             Some(w) if !w.is_empty() => format!("/wallet/{w}"),
             _ => "/".to_string(),
@@ -281,27 +283,27 @@ impl BitcoinRpcClient {
         Self {
             host_port: host_port.into(),
             wallet_path,
-            login: Login::Held(encoded),
+            login: Login::Held(basic(&line)),
             timeout: QUICK_CALL,
             operator_framing: false,
         }
     }
 
-    /// Connect using a Bitcoin Core `.cookie` file (`__cookie__:<hex>`).
+    /// Connect using a Bitcoin Core `.cookie` file, which each call reads anew. One that this user
+    /// does not hold alone is refused at once (`OPR-16`).
     pub fn from_cookie_file(
         host_port: impl Into<String>,
-        cookie_path: impl AsRef<Path>,
-        wallet_name: Option<&str>,
+        cookie: impl Into<PathBuf>,
     ) -> Result<Self, BtcError> {
-        let content = Zeroizing::new(
-            std::fs::read_to_string(cookie_path)
-                .map_err(|e| BtcError::Network(format!("read cookie: {e}")))?,
-        );
-        let trimmed = content.trim();
-        let (user, pass) = trimmed
-            .split_once(':')
-            .ok_or_else(|| BtcError::Protocol("malformed .cookie file".into()))?;
-        Ok(Self::with_credentials(host_port, user, pass, wallet_name))
+        let cookie = cookie.into();
+        cookie_login(&cookie)?;
+        Ok(Self {
+            host_port: host_port.into(),
+            wallet_path: "/".into(),
+            login: Login::Cookie(cookie),
+            timeout: QUICK_CALL,
+            operator_framing: false,
+        })
     }
 
     /// The Operator's client with a private cookie file, which each call reads anew. So a restart
@@ -498,7 +500,7 @@ impl BitcoinRpcClient {
         let batch = request.is_array();
         let payload = request.to_string();
         let login = match &self.login {
-            Login::Held(value) => Zeroizing::new(value.as_bytes().to_vec()),
+            Login::Held(value) => value.clone(),
             Login::Cookie(path) => cookie_login(path)?,
         };
         let head = format!(
@@ -660,6 +662,11 @@ fn cookie_login(path: &Path) -> Result<Zeroizing<Vec<u8>>, BtcError> {
     {
         return Err(refused("must hold one short user:password line"));
     }
+    Ok(basic(line))
+}
+
+/// The authorization header's value for a `user:password` line, written into one buffer (`OPR-17`).
+fn basic(line: &[u8]) -> Zeroizing<Vec<u8>> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     const BASIC: &[u8] = b"Basic ";
     let mut login = Zeroizing::new(vec![0; BASIC.len() + line.len().div_ceil(3) * 4]);
@@ -667,7 +674,7 @@ fn cookie_login(path: &Path) -> Result<Zeroizing<Vec<u8>>, BtcError> {
     STANDARD
         .encode_slice(line, &mut login[BASIC.len()..])
         .expect("the buffer has the encoded size");
-    Ok(login)
+    login
 }
 
 /// Read one raw reply, its headers included, into a buffer of one byte more than the cap (`OPR-50`).
@@ -892,30 +899,6 @@ fn read_chunked_bounded<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<
     Ok(out)
 }
 
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,7 +1089,7 @@ mod tests {
                 let mut request = vec![0; 8_192];
                 let size = stream.read(&mut request).unwrap();
                 let request = String::from_utf8_lossy(&request[..size]).into_owned();
-                let line = format!("\r\nAuthorization: Basic {}\r\n", shared.lock().unwrap());
+                let line = format!("\r\nAuthorization: {}\r\n", shared.lock().unwrap());
                 let body = if request.contains(&line) {
                     r#"{"id":"btc-policy-rust","error":{"code":-5,"message":"CHOSEN-BY-THE-BACKEND"}}"#
                 } else {
@@ -1123,7 +1106,8 @@ mod tests {
         let call = || rpc.call("getblockcount", json!([])).unwrap_err();
         for login in ["user:first", "user:second\n"] {
             write(login.as_bytes(), 0o600);
-            *expected.lock().unwrap() = base64_encode(login.trim().as_bytes());
+            let header = basic(login.trim().as_bytes());
+            *expected.lock().unwrap() = String::from_utf8(header.to_vec()).unwrap();
             let error = call();
             assert!(matches!(error, BtcError::Rpc { code: -5, .. }), "{error}");
             assert!(!error.to_string().contains("CHOSEN"), "{error}");
@@ -1143,6 +1127,7 @@ mod tests {
         ] {
             write(text, mode);
             assert!(matches!(call(), BtcError::Protocol(_)), "{text:?}");
+            assert!(BitcoinRpcClient::from_cookie_file(address.to_string(), &cookie).is_err());
         }
         let link = folder.join("link");
         std::os::unix::fs::symlink(&cookie, &link).unwrap();
