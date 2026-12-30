@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::compose::{self, Facts, Form, Pair, Payment};
-use crate::inventory::Fees;
+use crate::inventory::{Budget, Fees, Meter};
 use crate::psbt::PsbtV0;
 use crate::rev5::{sats, vault_descriptor, Rules, Vault};
 use crate::signer::{Group, Policy, Stage};
@@ -90,17 +90,28 @@ impl Desk {
     }
 
     fn read<T>(&self, read: impl FnOnce(&mut Reader<'_, Rc<World>>) -> T) -> (T, String) {
+        let (found, said, _) = self.metered(None, read);
+        (found, said)
+    }
+
+    fn metered<T>(
+        &self,
+        budget: Option<Budget>,
+        read: impl FnOnce(&mut Reader<'_, Rc<World>>) -> T,
+    ) -> (T, String, Option<Meter>) {
         let mut said = String::new();
-        let found = read(&mut Reader {
+        let mut reader = Reader {
             backend: &self.world,
             script: &self.vault.script.script_pubkey,
             network: "regtest",
             limits: Limits::FIXED,
             say: &mut |line| said += &(line + "\n"),
             stage: &|_| (),
-            meter: None,
-        });
-        (found, said)
+            meter: budget.map(Meter::new),
+        };
+        let found = read(&mut reader);
+        let meter = reader.meter;
+        (found, said, meter)
     }
 
     fn spend(&self, amount: u64, fees: Fees) -> Result<Pair, Refusal> {
@@ -465,8 +476,8 @@ fn a_bracket_stays_within_its_budgets() {
     let from = calls.iter().rposition(|call| call.starts_with("getblockchaininfo")).unwrap();
     assert_eq!(calls.len() - from, 7 * 5 + 4);
     drop(calls);
-    let rows = crate::inventory::Meter::ROWS as u64;
-    assert_eq!(crate::inventory::Meter::CALLS, 7 * rows + 4 + 2 - 1);
+    let Budget { rows, calls, .. } = Budget::FIXED;
+    assert_eq!(calls, 7 * rows as u64 + 4 + 2 - 1);
     // One coin more than the limit is refused before any coin is read.
     let mut tx = pay(&coin_of(&desk.world), &desk.vault.script.script_pubkey);
     tx.outputs = vec![tx.outputs[0].clone(); 1_020];
@@ -475,6 +486,39 @@ fn a_bracket_stays_within_its_budgets() {
     let refusal = why(desk.view());
     assert_eq!(refusal, "composition budget exhausted: 1 024 confirmed coins at the vault address");
     assert_eq!(desk.world.count("gettxout"), reads);
+}
+
+#[test]
+fn each_budget_is_enough_at_its_limit_and_refused_one_below() {
+    // A coin of each kind, so that every call of a bracket is made.
+    let (desk, _) = pending();
+    let within = |budget: Budget| {
+        let before = desk.world.received.get();
+        let (view, _, meter) = desk.metered(Some(budget), |reader| reader.view(&desk.vault.script));
+        (view, meter.unwrap(), desk.world.received.get() - before)
+    };
+    let (view, used, all) = within(Budget::FIXED);
+    let exact = Budget {
+        rows: view.unwrap().inventory.coins.len(),
+        calls: used.calls,
+        raw: used.raw,
+        decoded: used.decoded,
+        parents: used.parents,
+    };
+    assert!(within(exact).0.is_ok());
+    let fixed = Budget::FIXED;
+    for (name, budget, read) in [
+        ("1 024 confirmed coins at the vault address", Budget { rows: exact.rows - 1, ..fixed }, false),
+        ("7 173 calls of Bitcoin Core", Budget { calls: exact.calls - 1, ..fixed }, false),
+        ("1 GiB of replies", Budget { raw: exact.raw - 1, ..fixed }, false),
+        ("256 MiB of decoded data", Budget { decoded: exact.decoded - 1, ..fixed }, false),
+        // This one is charged before its text is decoded and held.
+        ("128 MiB of creating transactions", Budget { parents: exact.parents - 1, ..fixed }, true),
+    ] {
+        let (view, _, received) = within(budget);
+        assert_eq!(why(view), format!("composition budget exhausted: {name}"));
+        assert!(read || received < all, "{name}: the reply over the limit was taken");
+    }
 }
 
 /// Every set of the coins, priced as the composer prices it, to compare with what the search found.

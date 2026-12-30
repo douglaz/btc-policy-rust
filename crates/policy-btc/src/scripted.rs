@@ -6,7 +6,7 @@ use crate::inventory::{Evidence, Inventory, Reader};
 use crate::scan::{Backend, Limits, Pending};
 use crate::tx::{push_compact_size, BitcoinTx, TxInput};
 use crate::wallet::VaultWallet;
-use crate::BtcError;
+use crate::{BtcError, OVER_CAP};
 use policy_ffi::TxOut;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -90,6 +90,8 @@ struct World {
     vault: RefCell<Vec<u8>>,
     /// The mempool.
     pool: RefCell<Vec<BitcoinTx>>,
+    /// The bytes of the replies so far.
+    received: Cell<u64>,
 }
 
 struct Call {
@@ -148,11 +150,21 @@ impl Backend for Rc<World> {
         self.now.set(self.now.get() + time);
     }
 
-    fn call(&self, method: &str, params: Value, _: usize) -> Result<Value, BtcError> {
+    fn call(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
         if method == "scantxoutset" && params[0] == "status" {
             self.sleep(self.status_delay.get());
         }
-        self.reply(method, params)
+        let reply = self.reply(method, params)?;
+        let size = reply.to_string().len();
+        if size > limit {
+            return Err(BtcError::Framing { status: Some(200), reason: OVER_CAP });
+        }
+        self.received.set(self.received.get() + size as u64);
+        Ok(reply)
+    }
+
+    fn received(&self) -> u64 {
+        self.received.get()
     }
 
     fn call_quick(&self, method: &str, params: Value) -> Call {
@@ -308,6 +320,7 @@ impl World {
             wallet: RefCell::default(),
             vault: RefCell::new(VAULT.to_vec()),
             pool: RefCell::default(),
+            received: Cell::default(),
         });
         for _ in 0..blocks {
             world.mine(&OTHER, vec![]);

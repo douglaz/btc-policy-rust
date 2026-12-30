@@ -499,6 +499,14 @@ RUST_CONTROLS = [
         "scripted::spend::refresh_batches_hold_the_oldest_coins_and_leave_what_no_guardian_releases",
     ),
     (
+        "decoded-data-charged-after-decoding",
+        "policy-btc",
+        "policy-btc/src/inventory.rs",
+        "            (decoded, Some(DECODED)),\n",
+        "            (decoded.max(OPERATOR_RESPONSE_BYTES), Some(DECODED)),\n",
+        "scripted::spend::each_budget_is_enough_at_its_limit_and_refused_one_below",
+    ),
+    (
         "any-failure-is-no-fee-estimate",
         "policy-operator",
         "policy-btc/src/inventory.rs",

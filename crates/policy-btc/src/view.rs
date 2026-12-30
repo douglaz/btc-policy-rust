@@ -2,7 +2,7 @@
 //! included, and for a Spend at most one resident parent, proved from its own witness.
 
 use crate::inventory::{
-    outpoint_order, split_outpoint, witnessed, Evidence, Inventory, Meter, Reader, Witnessed,
+    outpoint_order, split_outpoint, witnessed, Budget, Evidence, Inventory, Meter, Reader, Witnessed,
     RESTLESS,
 };
 use crate::rev5::backend_output;
@@ -156,7 +156,7 @@ impl Faults {
 impl<B: Backend> Reader<'_, B> {
     /// The view that one Spend is composed from. The budgets of `OPR-84` hold in each bracket.
     pub fn view(&mut self, vault: &VaultScript) -> Result<View, Refusal> {
-        self.meter = Some(Meter::default());
+        self.meter.get_or_insert_with(|| Meter::new(Budget::FIXED));
         self.composed(vault, true)
     }
 
@@ -221,7 +221,7 @@ impl<B: Backend> Reader<'_, B> {
         if inventory.coins.is_empty() {
             return Err(Refusal::Other("the vault holds no confirmed coin".into()));
         }
-        if pays && inventory.coins.len() > Meter::ROWS {
+        if self.meter.as_ref().is_some_and(|meter| inventory.coins.len() > meter.budget.rows) {
             return Err(Refusal::Budget("1 024 confirmed coins at the vault address"));
         }
         let tip = &inventory.anchor.hash;

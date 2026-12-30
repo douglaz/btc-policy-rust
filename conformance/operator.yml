@@ -201,10 +201,15 @@ requirements:
       - crates/policy-btc/src/scripted/spend.rs
   - id: OPR-84
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
-    status: verified
-    implementation: crates/policy-btc/src/view.rs
+    status: partial
+    limits: >-
+      no test reaches the 512 MiB of live memory. The build checks them as a sum of the other limits, and
+      nothing measures or refuses them while the program runs
+    implementation: crates/policy-btc/src/inventory.rs
     tests:
       - crates/policy-btc/src/scripted/spend.rs
+    controls:
+      - decoded-data-charged-after-decoding
   - id: OPR-85
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: verified

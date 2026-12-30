@@ -92,47 +92,113 @@ impl Fees {
     }
 }
 
-/// The budgets of a Spend composition, each for one bracket (`OPR-84`).
-#[derive(Default)]
+/// The most that one bracket of a Spend composition may use (`OPR-84`).
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    pub(crate) rows: usize,
+    pub(crate) calls: u64,
+    pub(crate) raw: usize,
+    pub(crate) decoded: usize,
+    pub(crate) parents: usize,
+}
+
+impl Budget {
+    pub(crate) const FIXED: Self = Self {
+        rows: 1_024,
+        // Seven for each row and four more, the spender lookup and the read of the pending change, less
+        // the closing read that a spent root does not get.
+        calls: 7_173,
+        raw: 1 << 30,
+        decoded: 256 << 20,
+        parents: 128 << 20,
+    };
+    /// The most live memory of the whole command.
+    const LIVE: usize = 512 << 20;
+}
+
+/// What a bracket has used of its budget. Each charge comes before what it is for.
 pub struct Meter {
+    pub(crate) budget: Budget,
     /// Only what a bracket reads is charged. The scan and the walk are not.
     open: bool,
-    calls: u64,
-    raw: usize,
-    decoded: usize,
-    parents: usize,
+    pub(crate) calls: u64,
+    pub(crate) raw: usize,
+    pub(crate) decoded: usize,
+    pub(crate) parents: usize,
     /// The method that was called last.
     pub(crate) step: String,
 }
 
 impl Meter {
-    pub(crate) const ROWS: usize = 1_024;
-    /// Seven calls for each row and four more, the spender lookup and the read of the pending change,
-    /// less the closing read that a spent root does not get.
-    pub(crate) const CALLS: u64 = 7_173;
-    const RAW: usize = 1 << 30;
-    const DECODED: usize = 256 << 20;
-    const PARENTS: usize = 128 << 20;
-    /// The most live memory of the whole command.
-    const LIVE: usize = 512 << 20;
+    pub(crate) fn new(budget: Budget) -> Self {
+        Self {
+            budget,
+            open: false,
+            calls: 0,
+            raw: 0,
+            decoded: 0,
+            parents: 0,
+            step: String::new(),
+        }
+    }
 
     /// Charge one transaction, before it is held.
     pub(crate) fn hold(&mut self, bytes: usize) -> Result<()> {
         self.parents += bytes;
-        if self.parents > Self::PARENTS {
+        if self.parents > self.budget.parents {
             return Err(BtcError::Budget("128 MiB of creating transactions"));
         }
         Ok(())
     }
+
+    /// Charge one call. Returns the most bytes of its reply, and the budget that sets them if it is not
+    /// the cap of every reply. So no reply is decoded that the budgets do not cover.
+    fn call(&mut self, method: &str) -> Result<(usize, Option<&'static str>)> {
+        self.calls += 1;
+        if self.calls > self.budget.calls {
+            return Err(BtcError::Budget("7 173 calls of Bitcoin Core"));
+        }
+        let left = self.budget.decoded - self.decoded;
+        let decoded = if method == TRANSACTION { 2 * left } else { left };
+        let limits = [
+            (OPERATOR_RESPONSE_BYTES, None),
+            (self.budget.raw - self.raw, Some(REPLIES)),
+            (decoded, Some(DECODED)),
+        ];
+        Ok(limits.into_iter().min_by_key(|(limit, _)| *limit).expect("three limits"))
+    }
+
+    /// Charge a complete reply of this many bytes. A transaction arrives as text of twice its size, and
+    /// everything else as it is.
+    fn reply(&mut self, method: &str, size: usize) -> Result<()> {
+        self.raw = self.raw.saturating_add(size);
+        let decoded = if method == TRANSACTION { size.div_ceil(2) } else { size };
+        self.decoded = self.decoded.saturating_add(decoded);
+        // The limit of the call has refused these already, unless the backend counted wrongly.
+        for (used, most, name) in [
+            (self.raw, self.budget.raw, REPLIES),
+            (self.decoded, self.budget.decoded, DECODED),
+        ] {
+            if used > most {
+                return Err(BtcError::Budget(name));
+            }
+        }
+        Ok(())
+    }
 }
+
+const REPLIES: &str = "1 GiB of replies";
+const DECODED: &str = "256 MiB of decoded data";
+/// The one method whose reply is a transaction.
+const TRANSACTION: &str = "getrawtransaction";
 
 // Every limit is reached at once, and the live memory is still within its own: while the chain is read,
 // the held transactions, one reply with its text and its bytes, and the rows, and while the pair is
 // built, the held transactions, both input maps, their bytes, their text, and the check of each member.
 const _: () = {
     let reply = 3 * OPERATOR_RESPONSE_BYTES;
-    assert!(Meter::PARENTS + 2 * reply + (4 << 20) <= Meter::LIVE);
-    assert!(Meter::PARENTS + 2 * RETAINED + RETAINED / 3 * 4 + 2 * RETAINED <= Meter::LIVE);
+    assert!(Budget::FIXED.parents + 2 * reply + (4 << 20) <= Budget::LIVE);
+    assert!(Budget::FIXED.parents + 2 * RETAINED + RETAINED / 3 * 4 + 2 * RETAINED <= Budget::LIVE);
 };
 
 /// Whether an interrupted command leaves a scan of its own running in the backend.
@@ -208,7 +274,8 @@ impl<B: Backend> Reader<'_, B> {
                 }
                 *count += 1;
                 if let Some(meter) = &mut self.meter {
-                    *meter = Meter { open: true, ..Meter::default() };
+                    *meter = Meter::new(meter.budget);
+                    meter.open = true;
                 }
                 let info = self.ask("getblockchaininfo", json!([]))?;
                 let info = self.chain_info(info)?;
@@ -468,34 +535,22 @@ impl<B: Backend> Reader<'_, B> {
     }
 
     pub(crate) fn ask(&mut self, method: &str, params: Value) -> Result<Value> {
-        let mut limit = OPERATOR_RESPONSE_BYTES;
+        let (mut limit, mut budget) = (OPERATOR_RESPONSE_BYTES, None);
         if let Some(meter) = &mut self.meter {
             meter.step = method.into();
             if meter.open {
-                meter.calls += 1;
-                if meter.calls > Meter::CALLS {
-                    return Err(BtcError::Budget("7 173 calls of Bitcoin Core"));
-                }
-                limit = limit.min(Meter::RAW - meter.raw);
+                (limit, budget) = meter.call(method)?;
             }
         }
         let before = self.backend.received();
         let reply = ask_within(self.backend, self.limits, self.say, method, params, limit);
-        let Some(meter) = self.meter.as_mut().filter(|meter| meter.open) else {
-            return reply;
-        };
-        let size = usize::try_from(self.backend.received() - before).unwrap_or(usize::MAX);
-        let spent = limit < OPERATOR_RESPONSE_BYTES
-            && matches!(&reply, Err(BtcError::Framing { reason, .. }) if *reason == OVER_CAP);
-        meter.raw = meter.raw.saturating_add(size);
-        if spent || meter.raw > Meter::RAW {
-            return Err(BtcError::Budget("1 GiB of replies"));
-        }
-        // A transaction arrives as text of twice its size, and everything else as it is.
-        let text = matches!(&reply, Ok(Value::String(text)) if text.len() > 64);
-        meter.decoded = meter.decoded.saturating_add(if text { size / 2 } else { size });
-        if meter.decoded > Meter::DECODED {
-            return Err(BtcError::Budget("256 MiB of decoded data"));
+        if let Some(meter) = self.meter.as_mut().filter(|meter| meter.open) {
+            let over = matches!(&reply, Err(BtcError::Framing { reason, .. }) if *reason == OVER_CAP);
+            if let Some(name) = budget.filter(|_| over) {
+                return Err(BtcError::Budget(name));
+            }
+            let size = usize::try_from(self.backend.received() - before).unwrap_or(usize::MAX);
+            meter.reply(method, size)?;
         }
         reply
     }
