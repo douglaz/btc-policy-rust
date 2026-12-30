@@ -48,12 +48,38 @@ end-to-end operation includes the following components.
   library as shared libraries, and no OpenSSL.
 - Rust PSBT and manifest parsing, transaction assembly, guardian scheduling,
   key and PIN custody, TLS and authorization.
+- The kernel's memory lock. See [below](#memory-that-is-locked).
 - Bitcoin Core for chain, prevout, and mempool observations and for transaction
   validation. The Rust runtime uses these observations when asking Lean to
   authorize release.
 - The operating system, random number generator, file permissions, and guardian
   operator. A configuration generation is single-use and
   signing keys are per enrollment.
+
+## Memory that is locked
+
+The signing key, the channel key and the two PIN slots are each written straight into a page of their
+own, which was locked against paging and left out of a dump before. A guardian that cannot lock a
+page ends its ceremony with status 128 and publishes nothing. It needs 12 KiB of the memory-lock limit
+(`ulimit -l`, or `LimitMEMLOCK` of a service). Each page is wiped before it is given back.
+
+A signature or a PIN check copies its secret to the stack for as long as it takes. That stack is not
+locked, and is overwritten before the result is used, after a panic too. No parsed key and no copy in a
+worker stays.
+
+These are **not** locked:
+
+- request bodies and the queue of relayed requests, which hold PINs. They are wiped after use;
+- the PINs while the ceremony hashes them, and the Argon2 matrix, 64 MiB for each hash. Both are wiped;
+- the buffers of the TLS library and of the kernel's sockets, which can hold a request with its PIN.
+  The guardian does not wipe these;
+- the Ed25519 key of the guardian's certificate, which each start draws anew and the channel key
+  signs, the read credential, and the credentials of the backend and of the escape operator.
+
+So keep swap and hibernation off on a guardian's host. Hibernation writes locked pages to the disk
+too, and so does a snapshot of a virtual machine with its memory. Root on that host can read all of it.
+
+## Tests
 
 Pre-horizon timing and wire behavior are tested by the integration suites.
 Read the [security policy](../SECURITY.md) for deployment limits.

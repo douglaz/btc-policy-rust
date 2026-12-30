@@ -5,13 +5,15 @@ mod transport;
 
 use policy_crypto::rev5::{Key, Pins};
 use policy_fed::rev5::{read_public_file, GuardianConfig, CONFIG_LIMIT, MAX_BODY};
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 type Failure = (u8, String);
@@ -142,14 +144,23 @@ fn client(folder: &Path, path: &Path, start: bool, pilot: bool) -> Result<String
     }
 }
 
-fn read_pin(reader: &mut impl BufRead) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut bytes = Zeroizing::new(Vec::with_capacity(67));
-    reader.take(67).read_until(b'\n', &mut bytes)?;
-    if bytes.pop() != Some(b'\n') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "PIN needs a terminating line break",
-        ));
+/// Read one line, a byte at a time (`MAN-20`). A buffered reader would keep the PINs.
+fn read_pin(reader: &mut impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
+    const LINE: usize = 66;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(LINE));
+    let mut byte = Zeroizing::new([0]);
+    loop {
+        reader.read_exact(&mut *byte)?;
+        if byte[0] == b'\n' {
+            break;
+        }
+        if bytes.len() == LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PIN needs a terminating line break",
+            ));
+        }
+        bytes.push(byte[0]);
     }
     if bytes.last() == Some(&b'\r') {
         bytes.pop();
@@ -168,7 +179,8 @@ fn read_pins(weak: bool) -> Result<Pins> {
             .remove(LocalModes::ECHO | LocalModes::ECHONL);
         tcsetattr(&input, OptionalActions::Now, &hidden).map_err(|err| fail(125, err))?;
     }
-    let mut reader = input.lock();
+    let own = input.as_fd().try_clone_to_owned();
+    let mut reader = File::from(own.map_err(|err| fail(125, err))?);
     let lines = (|| Ok::<_, io::Error>((read_pin(&mut reader)?, read_pin(&mut reader)?)))();
     if let Some(original) = &term {
         tcsetattr(&input, OptionalActions::Now, original).map_err(|err| fail(125, err))?;
@@ -180,10 +192,11 @@ fn read_pins(weak: bool) -> Result<Pins> {
         )
     };
     let (normal, duress) = lines.map_err(|_| bad())?;
-    if normal.len() > 63 || duress.len() > 63 {
+    let sized = |pin: &[u8]| (1..=63).contains(&pin.len());
+    if !sized(&normal) || !sized(&duress) || bool::from(normal.ct_eq(&duress)) {
         return Err(bad());
     }
-    Pins::enroll(&normal, &duress, weak).map_err(|_| bad())
+    Pins::enroll(&normal, &duress, weak).map_err(|err| fail(128, err))
 }
 
 struct CeremonySocket(PathBuf);
@@ -220,9 +233,7 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
         .map_err(|_| fail(103, "process hardening failed"))?;
     // `MAN-43`: not a symbolic link, and this user's own.
-    let found = folder
-        .symlink_metadata()
-        .map_err(|err| fail(139, err))?;
+    let found = folder.symlink_metadata().map_err(|err| fail(139, err))?;
     if !found.is_dir()
         || found.mode() & 0o7777 != 0o700
         || found.uid() != rustix::process::geteuid().as_raw()

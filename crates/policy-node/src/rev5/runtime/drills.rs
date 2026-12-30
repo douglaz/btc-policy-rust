@@ -1,6 +1,7 @@
 //! Whole guardians in one process, on a backend that can hold, drop and refuse single calls.
 
 use super::*;
+use crate::copies::copies;
 use policy_btc::chain::SyncState;
 use policy_btc::psbt::PsbtV0;
 use policy_btc::tx::TxInput;
@@ -657,6 +658,26 @@ fn one_failed_read_discards_no_cache_and_no_deadline() {
         federation.health(0).locked_down.then_some(())
     });
     assert!(wall() >= submitted + DURESS);
+}
+
+/// `MAN-16`, `MAN-17`: guardians that have endorsed, started, relayed and signed hold each key once, in
+/// locked pages. The relay to the guardian that is not there goes on, so a scan can meet the copy of a
+/// signature that is being made, which is gone at the next.
+#[test]
+fn a_running_guardian_holds_its_keys_in_locked_memory_alone() {
+    let script = Arc::new(Script::default());
+    let federation = script.federation(SLACK);
+    federation.submit(COIN, NORMAL_PIN);
+    let (_, hot) = federation.psbt(COIN, &federation.hot, HOT_FEE);
+    federation.until_row("its partials", &hot, |row| row.released);
+    for (runtime, ..) in &federation.members {
+        for key in [&runtime.held.signing, &runtime.held.channel] {
+            let secret = key.secret_bytes();
+            until(20, "one locked copy of a key", || {
+                (copies(secret) == [(secret.as_ptr() as usize, true)]).then_some(())
+            });
+        }
+    }
 }
 
 thread_local! {

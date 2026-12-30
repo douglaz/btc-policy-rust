@@ -9,7 +9,8 @@ Bitcoin mainnet.
 - The [formal core](docs/formal-core.md) describes the Lean 4 state machine,
   the audited theorems, and their premises. The C11 bridge hands each transition
   to one FFI owner thread. Lean receives discrete PIN verdicts.
-- Guardian keys and PIN verifiers are held in memory. The guardian uses a single-use
+- Guardian keys and PIN verifiers are held in locked memory. Other secrets are not, so
+  [swap and hibernation stay off](docs/trust-boundary.md#memory-that-is-locked). The guardian uses a single-use
   configuration generation and refuses to resume a used generation. It keeps no log of
   its decisions.
 - Revision-five routable links use TLS 1.3 with manifest-bound roles. See the

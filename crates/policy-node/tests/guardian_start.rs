@@ -42,6 +42,12 @@ impl Drop for Guardian {
 
 impl Guardian {
     fn enroll(folder: PathBuf) -> Self {
+        let (reader, mut input) = std::io::pipe().unwrap();
+        input.write_all(b"1111\n2222\n").unwrap();
+        Self::enroll_with(folder, reader.into())
+    }
+
+    fn enroll_with(folder: PathBuf, input: Stdio) -> Self {
         let socket = folder.join("ceremony.sock");
         assert!(
             socket.as_os_str().len() < 108,
@@ -50,17 +56,15 @@ impl Guardian {
         );
         fs::create_dir(&folder).unwrap();
         fs::set_permissions(&folder, Permissions::from_mode(0o700)).unwrap();
-        let mut process = Command::new(BIN)
+        let process = Command::new(BIN)
             .args(["--v2", "--ceremony"])
             .arg(&folder)
             .args(["--allow-weak-kdf", "--allow-durable-config"])
-            .stdin(Stdio::piped())
+            .stdin(input)
             .stdout(Stdio::null())
             .stderr(File::create(folder.join("stderr")).unwrap())
             .spawn()
             .unwrap();
-        let mut input = process.stdin.take().unwrap();
-        input.write_all(b"1111\n2222\n").unwrap();
         let mut guardian = Self {
             folder,
             process,
@@ -382,6 +386,8 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         .output()
         .unwrap();
     assert_eq!((started.status.code(), started.stderr), (Some(0), vec![]));
+    // Two keys and the PIN slots, each in a locked page of its own.
+    assert_eq!(locked_kib(&guardian.process), 3 * 4);
 
     let health = || {
         let mut stream = TcpStream::connect(("127.0.0.1", ports[0])).ok()?;
@@ -405,6 +411,70 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
     }
 }
 
+/// What the kernel holds in memory for this process, whatever swap the host has.
+fn locked_kib(process: &Child) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{}/status", process.id())).unwrap();
+    let (_, size) = status.split_once("VmLck:").unwrap();
+    size.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+/// `MAN-16`: without locked memory no key is drawn, and nothing is published.
+#[test]
+fn a_guardian_that_may_lock_no_memory_ends() {
+    let name = format!("guardian-lock-{}", hex::encode(random::<8>().unwrap()));
+    let root = Root(std::env::temp_dir().join(name));
+    fs::create_dir(&root.0).unwrap();
+    fs::set_permissions(&root.0, Permissions::from_mode(0o700)).unwrap();
+    let mut process = Command::new("sh")
+        .args([
+            "-c",
+            "ulimit -l 0 && exec \"$0\" \"$@\"",
+            BIN,
+            "--v2",
+            "--ceremony",
+        ])
+        .arg(&root.0)
+        .args(["--allow-weak-kdf", "--allow-durable-config"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The guardian can end before it reads a PIN.
+    let _ = process.stdin.take().unwrap().write_all(b"1111\n2222\n");
+    let code = loop {
+        if let Some(status) = process.try_wait().unwrap() {
+            break status.code();
+        }
+        if root.0.join("bundle.json").exists() {
+            process.kill().unwrap();
+            process.wait().unwrap();
+            panic!("the guardian drew its keys");
+        }
+        sleep(Duration::from_millis(20));
+    };
+    let mut said = String::new();
+    let mut errors = process.stderr.take().unwrap();
+    errors.read_to_string(&mut said).unwrap();
+    assert_eq!(code, Some(128), "{said}");
+    assert!(said.contains("memory-lock limit"), "{said}");
+    assert!(!root.0.join("ceremony.sock").exists());
+}
+
+/// `MAN-20`, `STO-11`: a reader that takes more than the two lines keeps the PINs in its buffer.
+#[test]
+fn a_guardian_reads_its_two_pin_lines_and_no_byte_more() {
+    let name = format!("guardian-pins-{}", hex::encode(random::<8>().unwrap()));
+    let root = Root(std::env::temp_dir().join(name));
+    let (mut rest, mut input) = std::io::pipe().unwrap();
+    input.write_all(b"1111\n2222\nrest").unwrap();
+    drop(input);
+    let _guardian = Guardian::enroll_with(root.0.clone(), rest.try_clone().unwrap().into());
+    let mut left = String::new();
+    rest.read_to_string(&mut left).unwrap();
+    assert_eq!(left, "rest");
+}
+
 /// `MAN-43`: the ceremony folder is a real directory with mode 0700 exactly. Another user's folder
 /// needs a second user to test.
 #[test]
@@ -415,7 +485,12 @@ fn a_folder_that_is_not_this_users_alone_starts_nothing() {
     let (real, link) = (root.0.join("real"), root.0.join("link"));
     fs::create_dir(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    for (folder, mode) in [(&link, 0o700), (&real, 0o750), (&real, 0o500), (&real, 0o1700)] {
+    for (folder, mode) in [
+        (&link, 0o700),
+        (&real, 0o750),
+        (&real, 0o500),
+        (&real, 0o1700),
+    ] {
         fs::set_permissions(&real, Permissions::from_mode(mode)).unwrap();
         let output = Command::new(BIN)
             .args(["--v2", "--ceremony"])
@@ -441,7 +516,14 @@ fn without_v2_nothing_starts() {
     ] {
         let output = Command::new(BIN).args(args).output().unwrap();
         let error = String::from_utf8(output.stderr).unwrap();
-        assert_eq!((output.status.code(), output.stdout), (Some(1), vec![]), "{args:?}");
-        assert!(error.lines().count() == 1 && error.contains("--v2"), "{args:?}: {error}");
+        assert_eq!(
+            (output.status.code(), output.stdout),
+            (Some(1), vec![]),
+            "{args:?}"
+        );
+        assert!(
+            error.lines().count() == 1 && error.contains("--v2"),
+            "{args:?}: {error}"
+        );
     }
 }

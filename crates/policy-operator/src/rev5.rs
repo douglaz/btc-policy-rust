@@ -127,7 +127,7 @@ pub(crate) fn create_file(path: &Path, text: &str) -> Result<(), String> {
 pub fn key_new(path: &Path) -> Result<(), String> {
     let key = Key::generate()?;
     let mut text = Zeroizing::new([b'\n'; 65]);
-    hex::encode_to_slice(&*key.secret_bytes(), &mut text[..64]).map_err(|err| err.to_string())?;
+    hex::encode_to_slice(key.secret_bytes(), &mut text[..64]).map_err(|err| err.to_string())?;
     create_file(path, std::str::from_utf8(&*text).expect("hexadecimal key"))?;
     println!("pubkey {}", hex::encode(key.public_key()));
     Ok(())

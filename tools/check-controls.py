@@ -73,8 +73,49 @@ def run_control(
         print(f"CONTROL PASS (rejected as expected): {name}")
 
 
-# Name, crate, file below `crates`, original text, planted fault, and the test that must fail.
+# Name, crate, file below `crates`, original text, planted fault, and the test that must fail. A test
+# on real processes is named with its file, as in `guardian_start.rs::name`.
 RUST_CONTROLS = [
+    (
+        "memory-lock-failure-ignored",
+        "policy-node",
+        "policy-ffi/src/locked.rs",
+        "            .map_err(refused)?;\n        Ok(locked)",
+        "            .or(Ok::<_, String>(()))?;\n        Ok(locked)",
+        "guardian_start.rs::a_guardian_that_may_lock_no_memory_ends",
+    ),
+    (
+        "running-keys-in-pages-that-can-be-swapped",
+        "policy-node",
+        "policy-ffi/src/locked.rs",
+        "mlock(pages, size)",
+        "mlock(pages, 0)",
+        "rev5::runtime::drills::a_running_guardian_holds_its_keys_in_locked_memory_alone",
+    ),
+    (
+        "secret-pages-in-a-dump",
+        "policy-crypto",
+        "policy-ffi/src/locked.rs",
+        "Advice::LinuxDontDump)",
+        "Advice::LinuxDoDump)",
+        "rev5::tests::each_secret_has_one_copy_and_its_pages_are_locked",
+    ),
+    (
+        "used-stack-left-as-it-was",
+        "policy-crypto",
+        "policy-crypto/src/lib.rs",
+        "            overwrite();\n",
+        "            let _ = overwrite;\n",
+        "rev5::tests::each_secret_has_one_copy_and_its_pages_are_locked",
+    ),
+    (
+        "pins-read-through-a-buffer",
+        "policy-node",
+        "policy-node/src/rev5.rs",
+        "    let mut reader = File::from(own.map_err(|err| fail(125, err))?);\n",
+        "    let mut reader = input.lock();\n",
+        "guardian_start.rs::a_guardian_reads_its_two_pin_lines_and_no_byte_more",
+    ),
     (
         "late-receipt-makes-a-holder",
         "policy-ffi",
@@ -980,8 +1021,10 @@ def plant_faults(crate: str, build: Path) -> list[str]:
             if src.count(old) != 1:
                 raise RuntimeError(f"[{name}] mutation anchor is not unique in {rel_file}")
             target.write_text(src.replace(old, new))
+            suite, _, test = test.rpartition(".rs::")
+            place = ["--test", suite] if suite else ["--lib"]
             res = subprocess.run(
-                ["cargo", "test", "--locked", "-p", crate, "--lib", "--", "--exact", test],
+                ["cargo", "test", "--locked", "-p", crate, *place, "--", "--exact", test],
                 cwd=work,
                 env=env,
                 stdout=subprocess.PIPE,

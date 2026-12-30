@@ -5,7 +5,7 @@ and the coordinator seals the set. No secret enters the ceremony folder.
 
 Each guardian starts first, on its own host, as `btc-policy-node-rs --v2 --ceremony DIR`.
 `DIR` is a folder on tmpfs that the guardian's user owns, with mode 0700, and no symbolic link. The guardian reads the Normal and the Duress PIN
-as two lines on standard input, prints its public bundle, writes it to `DIR/bundle.json`
+as two lines on standard input, keeps its keys and PIN slots in [locked memory](trust-boundary.md#memory-that-is-locked), prints its public bundle, writes it to `DIR/bundle.json`
 and waits for `--endorse` and `--start`. `--enroll` is the same command under its older
 name. A new guardian replaces the bundle of one that ended in the same folder.
 
