@@ -793,6 +793,7 @@ fn a_broken_policy_state_fails_closed() {
 
 thread_local! {
     static FAIL_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IN_PREFLIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOSE_CLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -802,6 +803,11 @@ pub(super) fn before_thread(name: &str) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// The panic of a worker between the arm hook and its backend.
+pub(super) fn in_preflight() {
+    assert!(!IN_PREFLIGHT.replace(false), "planted");
 }
 
 pub(super) fn before_claim(generation: &File) {
@@ -1802,6 +1808,67 @@ fn a_decision_during_the_preflight_reads_the_duress_mark() {
             }
         });
     }
+}
+
+/// `CNF-33`: a Refresh meets a Spend that waits for its previous outputs, then the same Spend once it
+/// is pending. Both refusals have the same bytes. A Spend whose worker panics there holds off no
+/// Refresh afterwards, and a peer's copy of it gets an answer (`NCH-40`).
+#[test]
+fn a_refresh_waits_for_a_spend_in_its_preflight() {
+    let script = Arc::new(Script::default());
+    let federation = script.prepared(SLACK);
+    let runtime = &federation.members[0].0;
+    let ask = |kind, fields| {
+        let body = federation.request(kind, fields, wall() + 100);
+        Request::parse(body.as_bytes()).unwrap()
+    };
+    let refresh = || {
+        let (refresh, _) = federation.psbt(COIN, &federation.vault.script_pubkey, HOT_FEE);
+        let request = ask("refresh", json!({"refresh": refresh}));
+        let reply = runtime.request(&request, None, false).unwrap();
+        String::from_utf8(reply.body).unwrap()
+    };
+    let spend = || {
+        let (spend, _) = federation.psbt(COIN, &federation.hot, HOT_FEE);
+        let (escape, _) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
+        ask(
+            "spend",
+            json!({"spend": spend, "escape": escape, "pin": NORMAL_PIN}),
+        )
+    };
+    // This backend proves the age of no coin, so a Refresh gets as far as that at best.
+    let free = refresh();
+    assert!(free.contains("prevout_ground_truth"), "{free}");
+
+    let lost = spend();
+    thread::scope(|scope| {
+        let broken = scope.spawn(|| {
+            IN_PREFLIGHT.set(true);
+            runtime.request(&lost, None, false)
+        });
+        assert!(broken.join().is_err(), "the worker panics in its preflight");
+    });
+    assert_eq!(refresh(), free);
+    let copy = runtime.request(&lost, Some(1 - runtime.local), false);
+    assert_ne!(copy.unwrap().status, 429);
+
+    let spend = spend();
+    script.coins_held.store(true, Ordering::SeqCst);
+    let reads = script.count("gettxout");
+    let preflight = thread::scope(|scope| {
+        let entry = scope.spawn(|| runtime.request(&spend, None, false).unwrap());
+        until(20, "a waiting preflight", || {
+            (script.count("gettxout") > reads).then_some(())
+        });
+        let refused = refresh();
+        script.coins_held.store(false, Ordering::SeqCst);
+        assert_eq!(entry.join().unwrap().status, 200);
+        refused
+    });
+    assert!(preflight.contains("REFRESH_SUBORDINATED"), "{preflight}");
+    let state = runtime.state().apply(&runtime.command("tick"), false);
+    assert_eq!(state.unwrap().pending.len(), 1);
+    assert_eq!(refresh(), preflight);
 }
 
 #[test]

@@ -236,7 +236,8 @@ structure Intent where
   /-- This request came with the Duress PIN. -/
   duress : Bool := false
   firstSeen : Nat := 0
-  /-- The request has passed gate 14 and has no answer yet. -/
+  /-- The in-flight marker (`SPN-31`): the request has passed gate 14, and its evaluation runs. Only
+  its `admit` or its `abandon` ends that, whatever the clocks do meanwhile. -/
   ruling : Bool := false
   deriving DecidableEq
 
@@ -291,10 +292,11 @@ def Candidate.close (c : Candidate) (cfg : Config) : Nat :=
 def State.pending (s : State) : List String :=
   (s.candidates.filter fun c => c.admitted && !c.refresh && !c.settled && s.wall ≤ c.expiry).map (·.id)
 
-/-- `SPN-45`: a Refresh waits for every pending spend, and until any cutoff a duress twin could
-have. It reads neither the arm nor a PIN result. -/
+/-- `SPN-45`: a Refresh waits for every pending spend, for every spend whose in-flight marker is held
+(`SPN-31`), and until any cutoff a duress twin could have. It reads neither the arm nor a PIN
+result. -/
 def State.refreshBlocked (s : State) : Bool :=
-  !s.pending.isEmpty || s.wall < s.deadline || s.candidates.any (fun c =>
+  !s.pending.isEmpty || s.consumed.any (·.intent.ruling) || s.wall < s.deadline || s.candidates.any (fun c =>
     !c.refresh && c.opened && s.wall < c.firstSeen + s.config.duressDelay)
 
 def State.observe (s : State) (code : String) (seen remaining deadline delay : Nat := 0) : Reply :=
@@ -400,9 +402,10 @@ def State.chargePin (s : State) (input : Command) : State × Option Gate × Nat 
 def State.knows (s : State) (nonce : String) : Bool :=
   s.consumed.any (fun row => row.nonce == nonce)
 
-/-- `SPN-11`: a nonce is live until its expiry and its `D` have both passed. -/
+/-- `SPN-11`: a nonce is live until its expiry and its `D` have both passed, and as long as its own
+evaluation runs (`SPN-31`). -/
 def Consumed.live (row : Consumed) (now elapsed : Nat) : Bool :=
-  now < row.expiry || elapsed < row.endsAt
+  row.intent.ruling || now < row.expiry || elapsed < row.endsAt
 
 /-- Accept this nonce. Only an accept prunes, and the high-water keeps a pruned nonce expired
 whatever the clock does later (`SPN-13`, `SPN-14`). -/
@@ -663,7 +666,7 @@ def State.admit (s : State) (input : Command) : State × Reply :=
       let held := s.consume input 0 row.intent
       held.remember input (((s.entryGate input).or (s.lateGate input)).getD (s.ruleRefresh input)) row
   else match s.ruling input.nonce with
-    -- Another accept prunes the nonce only once its expiry and its `D` have both passed.
+    -- No request reaches this: nothing but this step or `abandon` ends the ruling that `arm` began.
     | none => (s, s.observe "expiry")
     | some row =>
       if s.locked || s.poisoned then
@@ -765,6 +768,10 @@ def step (prior : State) (input : Command) : State × Reply :=
     (next, next.observe "lockdown")
   | "tick" => (s, s.observe "ok")
   | "arm" => s.arm input
+  -- The evaluation of this nonce ended without an `admit`, by a fault of its worker.
+  | "abandon" =>
+    let next := s.finish input.nonce "" ""
+    (next, next.observe "ok")
   | _ => (prior, prior.observe "malformed")
 
 end PolicyCore.Revision5

@@ -695,7 +695,7 @@ theorem revision5_hot_window (s : State) (input : Command) :
     · rename_i released
       exact .inr (.inl ⟨by simpa using released, rfl⟩)
     · exact .inl rfl
-  case h_13 => exact .inl rfl
+  case h_14 => exact .inl rfl
   all_goals right; left
   case h_12 => exact revision5_arm_charges_nothing _ _
   case h_3 => exact (revision5_receipt_keeps_ledger _ _).1
@@ -954,7 +954,7 @@ theorem revision5_step_bounds_history (s : State) (input : Command) :
   unfold step
   dsimp only
   split
-  case h_13 => exact bounded_same _ _ rfl rfl
+  case h_14 => exact bounded_same _ _ rfl rfl
   case h_2 => exact trans (bounded_admit _ _)
   case h_12 => exact trans (bounded_arm _ _)
   case h_3 =>
@@ -1209,7 +1209,7 @@ theorem revision5_step_keeps_intents (s : State) (input : Command) :
   unfold step
   dsimp only
   split
-  case h_13 => exact keeps_same _ _ rfl rfl
+  case h_14 => exact keeps_same _ _ rfl rfl
   all_goals refine keeps_trans moved ?_
   case h_2 =>
     unfold State.admit
@@ -1238,7 +1238,208 @@ theorem revision5_step_keeps_intents (s : State) (input : Command) :
     all_goals exact keeps_same _ _ rfl rfl
   case h_12 =>
     exact keeps_arm _ _
+  case h_13 => exact keeps_finish _ _ _ _
   all_goals exact keeps_same _ _ rfl rfl
+
+/-- The in-flight marker of this nonce is held (`SPN-31`). -/
+def Ruling (s : State) (nonce : String) : Prop :=
+  ∃ row ∈ s.consumed, row.nonce = nonce ∧ row.intent.ruling = true
+
+/-- `SPN-45`: while any Spend holds its marker, no Refresh passes when its nonce is admitted, the
+registration refuses each one as subordinated, and none is due. -/
+theorem revision5_a_ruling_blocks_refresh (s : State) (nonce : String) (held : Ruling s nonce)
+    (input : Command) (refresh : input.refresh = true) :
+    (s.ingress input).2.code ≠ "ok" ∧
+      (input.malformed = false → s.ruleRefresh input = .subordinated) ∧
+      ∀ c elapsed, c.refresh = true → s.eligible c false elapsed = false := by
+  obtain ⟨row, known, _, ruling⟩ := held
+  have blocked : s.refreshBlocked = true := by
+    have : s.consumed.any (·.intent.ruling) = true := List.any_eq_true.mpr ⟨row, known, ruling⟩
+    simp [State.refreshBlocked, this]
+  refine ⟨?_, fun decoded => by simp [State.ruleRefresh, decoded, blocked],
+    fun c elapsed same => by simp [State.eligible, same, blocked]⟩
+  simp only [State.ingress, State.observe, refresh, blocked, Bool.and_self, ite_true]
+  split
+  · rename_i shut
+    simpa using shut
+  · split
+    · rename_i gate found
+      simp only [State.entryGate] at found
+      repeat' split at found
+      all_goals simp at found
+      all_goals subst found; simp [Gate.code]
+    · simp
+
+private theorem remember_rows (s : State) (input : Command) (gate : Gate) (row : Consumed)
+    (delay : Nat) : ∃ id escape, (s.remember input gate row delay).1.consumed =
+      (s.finish input.nonce id escape).consumed := by
+  refine ⟨if gate.precedesLookup then "" else input.id,
+    if gate.precedesLookup then "" else input.escape, ?_⟩
+  simp only [State.remember]
+  split <;> rfl
+
+private theorem ruling_finish {s : State} {nonce other : String} (id escape : String)
+    (apart : other ≠ nonce) (held : Ruling s nonce) : Ruling (s.finish other id escape) nonce := by
+  obtain ⟨row, known, same, ruling⟩ := held
+  refine ⟨row, List.mem_map.mpr ⟨row, known, ?_⟩, same, ruling⟩
+  simp [same, Ne.symm apart]
+
+private theorem ruling_consume {s : State} {nonce : String} (input : Command) (endsAt : Nat)
+    (intent : Intent) (held : Ruling s nonce) : Ruling (s.consume input endsAt intent) nonce := by
+  obtain ⟨row, known, same, ruling⟩ := held
+  exact ⟨row, List.mem_cons_of_mem _ (List.mem_filter.mpr ⟨known, by simp [Consumed.live, ruling]⟩),
+    same, ruling⟩
+
+private theorem ruling_remember {s : State} {nonce : String} (input : Command) (gate : Gate)
+    (row : Consumed) (delay : Nat) (apart : input.nonce ≠ nonce) (held : Ruling s nonce) :
+    Ruling (s.remember input gate row delay).1 nonce := by
+  obtain ⟨id, escape, rows⟩ := remember_rows s input gate row delay
+  unfold Ruling
+  rw [rows]
+  exact ruling_finish id escape apart held
+
+private theorem ruling_arm {s : State} {nonce : String} (input : Command) (held : Ruling s nonce) :
+    Ruling (s.arm input).1 nonce := by
+  by_cases same : input.nonce = nonce
+  · -- A nonce that waits for its ruling is live, so its own copy is a replay at gate 6.
+    have shut : s.ingressGate input ≠ "ok" := by
+      obtain ⟨row, known, named, ruling⟩ := held
+      have replay : (s.consumed.filter (·.live s.wall input.elapsed)).any (·.nonce == input.nonce) := by
+        refine List.any_eq_true.mpr ⟨row, List.mem_filter.mpr ⟨known, ?_⟩, by simp [named, same]⟩
+        simp [Consumed.live, ruling]
+      unfold State.ingressGate
+      repeat' split
+      all_goals simp_all
+    simpa [State.arm, shut] using held
+  · unfold State.arm
+    dsimp only
+    split
+    · exact held
+    · split
+      · exact ruling_remember _ _ _ _ same (ruling_consume _ _ _ held)
+      · generalize taken : s.consume input _ _ = t
+        have first : Ruling t nonce := taken ▸ ruling_consume _ _ _ held
+        have pin : Ruling (t.chargePin input).1 nonce := by
+          obtain ⟨_, _, rows⟩ := revision5_pin_keeps_rows t input
+          rw [rows]; exact first
+        split
+        · exact ruling_remember _ _ _ _ same first
+        · split <;> rename_i found <;> rw [found] at pin
+          · exact ruling_remember _ _ _ _ same pin
+          · exact pin
+
+private theorem ruling_admit {s : State} {nonce : String} (input : Command)
+    (apart : input.nonce ≠ nonce) (held : Ruling s nonce) : Ruling (s.admit input).1 nonce := by
+  unfold State.admit
+  dsimp only
+  repeat' split
+  all_goals first
+    | exact held
+    | exact ruling_remember _ _ _ _ apart (ruling_consume _ _ _ held)
+    | exact ruling_finish _ _ apart held
+    | exact ruling_remember _ _ _ _ apart held
+
+/-- `SPN-31`: only the `admit` or the `abandon` of its own nonce ends a marker. Any other step keeps
+it: the passing of its expiry and of its `D`, the accept of another nonce, a copy, a latch. -/
+theorem revision5_only_its_end_releases_a_ruling (s : State) (nonce : String) (later : List Command)
+    (held : Ruling s nonce)
+    (others : ∀ input ∈ later, input.kind = "admit" ∨ input.kind = "abandon" → input.nonce ≠ nonce) :
+    Ruling (later.foldl (fun state input => (step state input).1) s) nonce := by
+  induction later generalizing s with
+  | nil => exact held
+  | cons input rest ih =>
+    refine ih _ ?_ fun other member => others other (List.mem_cons_of_mem _ member)
+    have apart := others input (List.mem_cons_self ..)
+    have moved : Ruling (s.advance input.now) nonce := held
+    have holder : ∀ {u : State} (c : Candidate) (peer : Nat), Ruling u nonce →
+        Ruling (u.noteHolder c peer) nonce := by
+      intro u c peer held
+      unfold State.noteHolder
+      split <;> exact held
+    unfold step
+    dsimp only
+    split
+    case h_14 => exact held
+    case h_2 kind => exact ruling_admit _ (apart (.inl kind)) moved
+    case h_3 =>
+      simp only [State.receipt, Id.run]
+      repeat' split
+      all_goals first
+        | exact moved
+        | exact holder _ _ moved
+        | (refine holder _ _ ?_; exact moved)
+    case h_4 =>
+      dsimp only
+      rw [revision5_release_leaves_no_trace]
+      split <;> exact moved
+    case h_5 => simp only [State.exportParent]; split <;> exact moved
+    case h_6 =>
+      simp only [State.channel, Id.run]
+      repeat' split
+      all_goals exact moved
+    case h_12 => exact ruling_arm _ moved
+    case h_13 kind => exact ruling_finish _ _ (apart (.inr kind)) moved
+    all_goals exact moved
+
+/-- `SPN-31`: the marker is held from the answer `armed` on, and no longer than its request. The
+`admit` of a Spend releases it whatever its answer is, and so does `abandon`. -/
+theorem revision5_a_ruling_is_held_for_its_request (s : State) (input : Command) :
+    ((s.arm input).2.code = "armed" → Ruling (s.arm input).1 input.nonce) ∧
+      (input.refresh = false → ¬ Ruling (s.admit input).1 input.nonce) ∧
+      (input.kind = "abandon" → ¬ Ruling (step s input).1 input.nonce) := by
+  have ended : ∀ (u : State) (id escape : String), ¬ Ruling (u.finish input.nonce id escape) input.nonce := by
+    rintro u id escape ⟨row, known, same, ruling⟩
+    obtain ⟨old, _, rfl⟩ := List.mem_map.mp known
+    dsimp only at same ruling
+    split at ruling
+    · simp at ruling
+    · rename_i kept
+      split at same
+      · contradiction
+      · exact kept (by simp [same, ruling])
+  refine ⟨fun answer => ?_, fun spend => ?_, fun kind => by simpa [step, kind] using ended _ "" ""⟩
+  · have gated : ∀ (u : State) (gate : Gate) (row : Consumed) (delay : Nat),
+        (u.remember input gate row delay).2.code ≠ "armed" := by
+      intro u gate row delay
+      rw [(revision5_remember_answers_by_gate u input gate row delay).2]
+      cases gate with
+      | violation reason => cases reason <;> simp [Gate.code, Violation.code]
+      | escapeViolation reason => cases reason <;> decide
+      | coverage => decide
+      | _ => simp [Gate.code]
+    revert answer
+    unfold State.arm
+    dsimp only
+    split
+    · intro answer
+      simp only [State.observe, State.ingressGate] at answer
+      repeat' split at answer
+      all_goals simp at answer
+    · split
+      · exact fun answer => absurd answer (gated _ _ _ _)
+      · generalize taken : s.consume input _ _ = t
+        have first : Ruling t input.nonce := taken ▸ ⟨_, List.mem_cons_self .., rfl, rfl⟩
+        have pin : Ruling (t.chargePin input).1 input.nonce := by
+          obtain ⟨_, _, rows⟩ := revision5_pin_keeps_rows t input
+          rw [rows]; exact first
+        split
+        · exact fun answer => absurd answer (gated _ _ _ _)
+        · split <;> rename_i found <;> rw [found] at pin
+          · exact fun answer => absurd answer (gated _ _ _ _)
+          · exact fun _ => pin
+  · simp only [State.admit, spend, Bool.false_eq_true, ite_false]
+    split
+    · rename_i none
+      rintro ⟨row, known, same, ruling⟩
+      have := List.find?_eq_none.mp none row known
+      simp [same, ruling] at this
+    · split
+      · exact ended _ _ _
+      · obtain ⟨id, escape, rows⟩ := remember_rows s input
+          ((s.lateGate input).getD (s.ruleSpend input)) _ 0
+        unfold Ruling
+        rw [rows]
+        exact ended _ _ _
 
 /-- `DUR-5`, `SPN-23`: a holder decision reads the mark of a request for the same pair from gate 12
 on. Take a Spend with the Duress PIN whose exact bytes an acceptance retains, any run of steps after

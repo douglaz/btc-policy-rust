@@ -641,6 +641,34 @@ impl State {
     }
 }
 
+/// The hold of one request on its nonce, from its `claim` to its ruling. Every way out of the
+/// request ends it, an error and a panic of its worker too (`SPN-31`, `NCH-40`).
+struct Ruling<'a> {
+    runtime: &'a Runtime,
+    nonce: String,
+    /// The policy core has ended the evaluation itself.
+    judged: bool,
+    /// The relay work ends the hold on the nonce, once it is on its way.
+    relayed: bool,
+}
+
+impl Drop for Ruling<'_> {
+    fn drop(&mut self) {
+        // After a panic under the lock, no request gets an answer from this policy any more.
+        let Ok(mut state) = self.runtime.state.lock() else {
+            return;
+        };
+        if !self.judged {
+            let mut command = self.runtime.command("abandon");
+            command.nonce.clone_from(&self.nonce);
+            let _ = state.apply(&command, true);
+        }
+        if !self.relayed {
+            self.runtime.finish(&mut state, &self.nonce);
+        }
+    }
+}
+
 struct Runtime {
     sign_permits: Arc<Permits>,
     sign_timeout: Duration,
@@ -861,11 +889,17 @@ impl Runtime {
         ) {
             return Ok(response(&gate));
         }
-        let ruled = self.rule(req, &digest, &gate, &mut command, payload, deadline);
-        if !matches!(&ruled, Ok(Some((decision, _))) if decision.relay) {
-            self.finish(&mut self.state(), &command.nonce);
-        }
-        let Some((decision, faults)) = ruled? else {
+        let mut ruling = Ruling {
+            runtime: self,
+            nonce: command.nonce.clone(),
+            judged: false,
+            relayed: false,
+        };
+        let ruled = self.rule(req, &digest, &gate, &mut command, payload, deadline)?;
+        ruling.judged = true;
+        ruling.relayed = matches!(&ruled, Some((decision, _)) if decision.relay);
+        drop(ruling);
+        let Some((decision, faults)) = ruled else {
             return Ok(busy());
         };
         let mut pause = Duration::from_secs(decision.delay);
@@ -913,12 +947,11 @@ impl Runtime {
         };
         let decision = state.apply(&ingress, false)?;
         command.seen = decision.first_seen;
-        state.unfinished.insert(command.nonce.clone());
-        if !matches!(
+        if matches!(
             decision.code.as_str(),
             "ok" | "oversize" | "horizon" | "subordinated"
         ) {
-            self.finish(&mut state, &command.nonce);
+            state.unfinished.insert(command.nonce.clone());
         }
         Ok(Some(decision.code))
     }
@@ -1157,6 +1190,8 @@ impl Runtime {
         if command.subordinated {
             return Some(package);
         }
+        #[cfg(test)]
+        drills::in_preflight();
         let coins = |spend: &Spend| {
             if command.refresh {
                 refresh_coins(&self.rpc, &spend.tx.inputs)

@@ -936,6 +936,49 @@ mod tests {
         }
     }
 
+    /// `SPN-31`, `SPN-45`: a Spend holds off every Refresh from gate 14 to its end, at each of the
+    /// three readings, whatever its PIN and however late its end comes.
+    #[test]
+    fn a_spend_in_its_preflight_holds_off_every_refresh() {
+        for (pin, end) in [(1, "abandon"), (2, "abandon"), (1, "admit"), (2, "admit")] {
+            let engine = engine();
+            open(&engine, &at(1000, refresh("due", 5)));
+            assert_eq!(code(&engine, &release("id-due", 1000)), "release");
+            let step = |kind: &str, now, command: Command| {
+                let command = Command {
+                    kind: kind.into(),
+                    now,
+                    ..command
+                };
+                engine.0.step(&command, true).unwrap().code
+            };
+            let coerced = |pin| Command {
+                pin,
+                present: false,
+                ..at(1000, spend("a"))
+            };
+            let wrong = Command {
+                nonce: "wrong".into(),
+                ..coerced(0)
+            };
+            assert_eq!(step("arm", 1000, wrong), "pin");
+            assert_eq!(code(&engine, &release("id-due", 1000)), "release");
+            assert_eq!(step("arm", 1000, coerced(pin)), "armed");
+            assert_eq!(code(&engine, &release("id-due", 1000)), "waiting");
+            // At the later times its nonce has no clock left, and an accept prunes such nonces.
+            for (now, id) in [(1001, "b"), (10_000, "c"), (10_001, "d")] {
+                let late = Command {
+                    elapsed: 1000 * now,
+                    ..at(now, refresh(id, 5))
+                };
+                assert_eq!(step("ingress", now, late.clone()), "subordinated");
+                assert_eq!(step("admit", now, late), "subordinated");
+            }
+            step(end, 10_002, coerced(pin));
+            assert_eq!(step("ingress", 10_002, at(10_002, refresh("e", 5))), "ok");
+        }
+    }
+
     #[test]
     fn both_pins_get_the_same_answers_until_the_cutoff() {
         let run = |pin| {
