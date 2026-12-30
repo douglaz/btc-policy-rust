@@ -126,12 +126,34 @@ impl Vault {
     }
 }
 
+/// `CHN-34`: the maximum finalized vsize of a Normal-path transaction with so many inputs and bytes
+/// before signing. A composer that knows no signature yet computes the same number, so a fee of exactly
+/// a rate times this size is never read as below that rate.
+pub fn finalized_vsize(vault: &VaultScript, inputs: usize, legacy: usize) -> u64 {
+    fn prefixed(size: usize) -> usize {
+        size + if size < 253 {
+            1
+        } else if size <= 65535 {
+            3
+        } else {
+            5
+        }
+    }
+    let threshold = usize::from(vault.threshold);
+    let witness = prefixed(threshold + 4) - (threshold + 4)
+        + 1
+        + (threshold + 1) * prefixed(LONGEST_SIGNATURE)
+        + 2
+        + prefixed(vault.witness_script.len());
+    (legacy * 4 + 2 + inputs * witness).div_ceil(4) as u64
+}
+
 fn total(outputs: &[TxOut]) -> u128 {
     outputs.iter().map(|out| u128::from(out.amount)).sum()
 }
 
 pub use crate::destination::{
-    canonical_destination, destination, key_trails, Destination, KeyTrail, Place,
+    canonical_destination, destination, first_script, key_trails, Destination, KeyTrail, Place,
 };
 
 /// One failing input or output of the check that refused a transaction.
@@ -281,6 +303,16 @@ impl Spend {
 
     /// Judge the transaction in the order of `SPN-26`. `coins` holds one entry per input.
     pub fn check(&mut self, role: Role, rules: &Rules<'_>, coins: &[Coin]) -> Verdict {
+        let signed = self.wrong_sighash || self.user_signed(rules.vault);
+        self.judge(role, rules, coins, signed)
+    }
+
+    /// The same checks before the user signs, for the composer and the user's signer.
+    pub fn check_unsigned(&self, role: Role, rules: &Rules<'_>, coins: &[Coin]) -> Verdict {
+        self.judge(role, rules, coins, true)
+    }
+
+    fn judge(&self, role: Role, rules: &Rules<'_>, coins: &[Coin], signed: bool) -> Verdict {
         let vault = rules.vault;
         let is_vault = |out: &TxOut| out.script_pubkey == vault.script_pubkey;
         let outside: Vec<_> = self
@@ -313,7 +345,7 @@ impl Spend {
             0
         };
         let kept = self.tx.outputs.len() - outside.len();
-        let early = self.early(role, rules, coins);
+        let early = self.early(role, rules, coins, signed);
         let late = if early.is_some() {
             None
         } else if self.misshapen(vault) {
@@ -340,12 +372,18 @@ impl Spend {
         }
     }
 
-    fn early(&mut self, role: Role, rules: &Rules<'_>, coins: &[Coin]) -> Option<Finding> {
+    fn early(
+        &self,
+        role: Role,
+        rules: &Rules<'_>,
+        coins: &[Coin],
+        signed: bool,
+    ) -> Option<Finding> {
         let vault = rules.vault;
         if self.wrong_sighash {
             return Some(Violation::Sighash.into());
         }
-        if !self.user_signed(vault) {
+        if !signed {
             return Some(Violation::UserSignature.into());
         }
         let inputs = |violation, code, fails: &dyn Fn(usize) -> bool| {
@@ -433,26 +471,9 @@ impl Spend {
             || self.tx.validate_outputs_above_dust().is_err()
     }
 
-    /// `CHN-34`: the maximum finalized vsize. A composer that knows no signature yet computes the same
-    /// number, so a fee of exactly a rate times this size is never read as below that rate.
+    /// `CHN-34`: the maximum finalized vsize.
     pub fn upper_vsize(&self, vault: &VaultScript) -> u64 {
-        fn prefixed(size: usize) -> usize {
-            size + if size < 253 {
-                1
-            } else if size <= 65535 {
-                3
-            } else {
-                5
-            }
-        }
-        let threshold = usize::from(vault.threshold);
-        let witness = prefixed(threshold + 4) - (threshold + 4)
-            + 1
-            + (threshold + 1) * prefixed(LONGEST_SIGNATURE)
-            + 2
-            + prefixed(vault.witness_script.len());
-        let weight = self.tx.serialize_legacy().len() * 4 + 2 + self.tx.inputs.len() * witness;
-        weight.div_ceil(4) as u64
+        finalized_vsize(vault, self.tx.inputs.len(), self.tx.serialize_legacy().len())
     }
 
     /// What this transaction takes in memory while a guardian retains it, at most. The fixed parts
@@ -705,7 +726,7 @@ pub fn refresh_coins(rpc: &BitcoinRpcClient, inputs: &[TxInput]) -> Result<Vec<C
 }
 
 /// 71 bytes of DER at most, since `S` is low, and the sighash byte (`CHN-34`).
-const LONGEST_SIGNATURE: usize = 72;
+pub(crate) const LONGEST_SIGNATURE: usize = 72;
 
 #[cfg(test)]
 mod tests {

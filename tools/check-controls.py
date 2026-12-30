@@ -398,8 +398,8 @@ RUST_CONTROLS = [
         "empty-outputs-answered-before-the-signature",
         "policy-btc",
         "policy-btc/src/rev5.rs",
-        "if !self.user_signed(vault) {",
-        "if !self.tx.outputs.is_empty() && !self.user_signed(vault) {",
+        "        if !signed {\n",
+        "        if !self.tx.outputs.is_empty() && !signed {\n",
         "rev5::tests::a_refusal_keeps_its_cause_and_its_items",
     ),
     (
@@ -470,8 +470,8 @@ RUST_CONTROLS = [
         "operator-uses-the-guardians-framing",
         "policy-btc",
         "policy-btc/src/lib.rs",
-        "        if self.operator_framing {\n            return read_operator_reply",
-        "        if false && self.operator_framing {\n            return read_operator_reply",
+        "        if self.operator_framing {\n            let limit = limit.min(OPERATOR_RESPONSE_BYTES);",
+        "        if false && self.operator_framing {\n            let limit = limit.min(OPERATOR_RESPONSE_BYTES);",
         "tests::an_operator_reply_ends_at_its_one_content_length_or_with_the_stream",
     ),
     (
@@ -930,9 +930,9 @@ RUST_CONTROLS = [
     (
         "recovery-trusts-the-stated-amount",
         "policy-operator",
-        "policy-btc/src/recovery.rs",
-        "if given.witness_utxo.as_ref() != Some(&coin) {",
-        "if given.witness_utxo.is_none() {",
+        "policy-btc/src/signer.rs",
+        "if stated != Some(&coin) {",
+        "if stated.is_none() {",
         "recover::tests::finalize_refuses_every_altered_artifact",
     ),
     (
@@ -1104,6 +1104,22 @@ RUST_CONTROLS = [
         "Some((old, _)) if water == old => {",
         "Some((old, _)) if water == old && water == 0 => {",
         "rev5::runtime::alerts::tests::rejects_at_one_high_water_share_one_event",
+    ),
+    (
+        "plan-over-the-change-of-an-unproved-parent",
+        "policy-btc",
+        "policy-btc/src/view.rs",
+        "parent.txid == named && parent.tx.bare && (!shaped || signed()),",
+        "parent.txid == named && parent.tx.bare,",
+        "scripted::spend::a_view_that_is_not_proved_is_refused_with_the_first_reason_that_applies",
+    ),
+    (
+        "plan-over-a-coin-that-is-gone",
+        "policy-btc",
+        "policy-btc/src/view.rs",
+        "                None => faults.add(Refusal::Unavailable),\n",
+        "                None => {}\n",
+        "scripted::spend::a_view_that_is_not_proved_is_refused_with_the_first_reason_that_applies",
     ),
 ]
 

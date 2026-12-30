@@ -1,6 +1,6 @@
 //! `watch` with a chain backend, as a real process (`OPR-50`).
 
-use policy_btc::rev5::vault_descriptor;
+use policy_btc::rev5::{vault_descriptor, Vault};
 use policy_crypto::rev5::Key;
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
@@ -11,11 +11,13 @@ use std::thread;
 use std::time::Duration;
 
 /// A chain of one block. Its scan answers at once or never.
-fn backend(scan_answers: bool) -> String {
+fn backend(scan_answers: bool, script: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let script = script.to_owned();
     thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
+            let script = script.clone();
             thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let (mut line, mut length) = (String::new(), 0);
@@ -35,8 +37,10 @@ fn backend(scan_answers: bool) -> String {
                     "getbestblockhash" | "getblockhash" => json!(tip),
                     "scantxoutset" if scan_answers => json!({"success": true, "height": 7,
                         "bestblock": tip, "unspents": [
-                            {"txid": "11".repeat(32), "vout": 0, "height": 3, "amount": 0.5},
-                            {"txid": "22".repeat(32), "vout": 1, "height": 7, "amount": 0.25}]}),
+                            {"txid": "11".repeat(32), "vout": 0, "height": 3, "amount": 0.5,
+                                "scriptPubKey": script},
+                            {"txid": "22".repeat(32), "vout": 1, "height": 7, "amount": 0.25,
+                                "scriptPubKey": script}]}),
                     "scantxoutset" => loop {
                         thread::sleep(Duration::from_secs(1));
                     },
@@ -62,6 +66,8 @@ fn watch_reads_the_coins_and_an_interrupted_scan_says_what_it_leaves() {
     keys[1..4].sort();
     let descriptor =
         vault_descriptor(&keys[0], 2, &keys[1..4], 0x0040_0004, &keys[4..]).unwrap();
+    let script = Vault::parse(&descriptor).unwrap().script.script_pubkey;
+    let script = hex::encode(script);
     let folder = std::env::temp_dir().join(format!("operator-watch-{}", std::process::id()));
     std::fs::create_dir(&folder).unwrap();
     let (backup, cookie) = (folder.join("backup.json"), folder.join("cookie"));
@@ -81,7 +87,7 @@ fn watch_reads_the_coins_and_an_interrupted_scan_says_what_it_leaves() {
             .unwrap()
     };
 
-    let output = watch(backend(true)).wait_with_output().unwrap();
+    let output = watch(backend(true, &script)).wait_with_output().unwrap();
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         (&report["utxo_count"], &report["total_vault_sats"]),
@@ -96,7 +102,7 @@ fn watch_reads_the_coins_and_an_interrupted_scan_says_what_it_leaves() {
         (&Value::Null, Some(1))
     );
 
-    let mut child = watch(backend(false));
+    let mut child = watch(backend(false, &script));
     let mut errors = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     while !line.contains("scanning") {

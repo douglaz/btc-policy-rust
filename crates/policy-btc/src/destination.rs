@@ -532,6 +532,32 @@ pub fn key_trails(text: &str, mainnet: bool, max_index: u32) -> Result<Vec<KeyTr
     Ok(trails)
 }
 
+/// The key of one expression at an index of a branch, given the key before the range. Nothing if that
+/// child does not exist.
+fn point_at(key: &Key, parent: &Option<Extended>, index: u32) -> Result<Option<[u8; 33]>, String> {
+    Ok(match parent {
+        None => Some(key.point),
+        Some(parent) if !key.ranged => Some(parent.point),
+        Some(parent) => {
+            if parent.depth == 255 {
+                return Err("extended key depth overflow".into());
+            }
+            parent.child(index).map(|child| child.point)
+        }
+    })
+}
+
+/// The script at index 0 of the first canonical branch, which an Escape pays (`CHN-18`, `OPR-37`).
+pub fn first_script(text: &str, mainnet: bool) -> Result<Vec<u8>, String> {
+    let (expr, keys, ..) = parse(text, mainnet)?;
+    let mut points = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let parent = key.prefix(0, &mut BTreeSet::new())?;
+        points.push(point_at(key, &parent, 0)?.ok_or("invalid destination child")?);
+    }
+    Ok(expr.script(&points))
+}
+
 pub fn destination(text: &str, mainnet: bool, max_index: u32) -> Result<Destination, String> {
     let (expr, keys, branches, canonical) = parse(text, mainnet)?;
     if canonical != text {
@@ -558,20 +584,10 @@ pub fn destination(text: &str, mainnet: bool, max_index: u32) -> Result<Destinat
         for index in 0..=count {
             let mut points = Vec::with_capacity(keys.len());
             for (key, parent) in keys.iter().zip(&parents) {
-                let point = match parent {
-                    None => key.point,
-                    Some(parent) if !key.ranged => parent.point,
-                    Some(parent) => {
-                        if parent.depth == 255 {
-                            return Err("extended key depth overflow".into());
-                        }
-                        let Some(child) = parent.child(index) else {
-                            // The script needs every key. The independence scan still needs the
-                            // other cosigners' keys at this index.
-                            continue;
-                        };
-                        child.point
-                    }
+                let Some(point) = point_at(key, parent, index)? else {
+                    // The script needs every key. The independence scan still needs the other
+                    // cosigners' keys at this index.
+                    continue;
                 };
                 inventory.insert(point);
                 points.push(point);

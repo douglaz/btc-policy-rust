@@ -62,14 +62,6 @@ impl World {
             }
             "deriveaddresses" => json!(["vault"]),
             "getblockheader" => json!({"time": 0}),
-            "gettxout" => {
-                let point = format!("{}:{}", params[0].as_str().unwrap(), params[1]);
-                drop((chain, wallet));
-                let coin = self.coins().get(&point).copied();
-                coin.map_or(Value::Null, |(_, amount)| {
-                    json!({"value": amount as f64 / 1e8, "scriptPubKey": {"hex": hex::encode(VAULT)}})
-                })
-            }
             "createwallet" => {
                 wallet.exists = true;
                 Value::Null

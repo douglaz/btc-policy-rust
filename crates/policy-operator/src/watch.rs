@@ -46,6 +46,7 @@ fn vault_coins(
         limits: Limits::FIXED,
         say: &mut |text| eprintln!("{text}"),
         stage: &|stage| at(stage.into()),
+        meter: None,
     }
     .read()
     .map_err(|error| OperatorError::Io(error.to_string()))?;

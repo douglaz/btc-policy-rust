@@ -32,6 +32,11 @@ pub trait Backend: Sized {
     /// Start a quick call with its own deadline. Polling its result never blocks.
     fn call_quick(&self, method: &str, params: Value) -> Self::Call;
 
+    /// The raw bytes of the complete replies so far, if the backend counts them.
+    fn received(&self) -> u64 {
+        0
+    }
+
     /// `call` for a reply whose long strings may be cut (`BitcoinRpcClient::call_trimmed`).
     fn call_trimmed(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {
         self.call(method, params, limit)
@@ -78,6 +83,10 @@ impl Backend for BitcoinRpcClient {
 
     fn quick(&self, method: &str, params: Value) -> Result<Value, BtcError> {
         BitcoinRpcClient::call(self, method, params)
+    }
+
+    fn received(&self) -> u64 {
+        self.received.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn call_trimmed(&self, method: &str, params: Value, limit: usize) -> Result<Value, BtcError> {

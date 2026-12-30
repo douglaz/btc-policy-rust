@@ -582,7 +582,13 @@ fn the_earliest_maturity_is_by_time_and_shows_the_blocks_of_a_coinbase_output() 
             evidence: Evidence {
                 time,
                 proofs: coins()
-                    .map(|(index, coin)| (point(index), Proof { since: 10_000 + u64::from(coin.0 < 9), coinbase: coin.1, size: 100 }))
+                    .map(|(index, coin)| (point(index), Proof {
+                        since: 10_000 + u64::from(coin.0 < 9),
+                        mined: 10_000,
+                        block: block(coin.0),
+                        coinbase: coin.1,
+                        size: 100,
+                    }))
                     .collect(),
                 parents: BTreeMap::new(),
             },

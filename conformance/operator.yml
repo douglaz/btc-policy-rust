@@ -111,3 +111,38 @@ requirements:
   - id: OPR-59
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: not_implemented
+  - id: OPR-24
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-btc/src/signer.rs
+    tests:
+      - crates/policy-btc/src/scripted/spend.rs
+    controls:
+      - recovery-trusts-the-stated-amount
+  - id: OPR-25
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-btc/src/signer.rs
+    tests:
+      - crates/policy-btc/src/scripted/spend.rs
+  - id: OPR-34
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-btc/src/view.rs
+    tests:
+      - crates/policy-btc/src/scripted/spend.rs
+    controls:
+      - plan-over-the-change-of-an-unproved-parent
+      - plan-over-a-coin-that-is-gone
+  - id: OPR-83
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-btc/src/compose.rs
+    tests:
+      - crates/policy-btc/src/scripted/spend.rs
+  - id: OPR-84
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-btc/src/view.rs
+    tests:
+      - crates/policy-btc/src/scripted/spend.rs

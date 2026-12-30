@@ -5,24 +5,29 @@
 
 pub mod address;
 pub mod chain;
+pub mod compose;
 pub mod inventory;
 pub mod psbt;
 pub mod recovery;
 pub mod scan;
+pub mod secret;
 #[cfg(test)]
 mod scripted;
+pub mod signer;
 pub mod tx;
 pub mod descriptor;
 pub mod escape;
 pub mod vault_script;
+pub mod view;
 pub mod wallet;
 
+use secret::{read_secret, Unread};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -37,6 +42,8 @@ const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
 const COOKIE_LIMIT: usize = 4_096;
 /// The id of every request that is not in a batch.
 const REQUEST_ID: &str = "btc-policy-rust";
+/// Why a reply that crosses its cap is no answer (`OPR-50`).
+pub(crate) const OVER_CAP: &str = "RPC response exceeds bound";
 /// How Bitcoin Core's text begins when it lacks a block.
 const MISSING_BLOCK: &str = "Block not available";
 /// What `call_trimmed` keeps of a string: more than a vault script or a hash needs in hex.
@@ -56,7 +63,11 @@ pub enum BtcError {
         message: String,
     },
     Protocol(String),
+    /// A reply of the right shape that contradicts the rest of the chain's evidence (`OPR-82`).
+    Evidence(&'static str),
     Ffi(String),
+    /// A budget of a Spend composition is used up. It names the limit (`OPR-84`).
+    Budget(&'static str),
 }
 
 impl BtcError {
@@ -127,7 +138,9 @@ impl std::fmt::Display for BtcError {
                 write!(f, "Bitcoin Core RPC error {code}: {message}")
             }
             BtcError::Protocol(s) => write!(f, "RPC protocol error: {s}"),
+            BtcError::Evidence(s) => write!(f, "RPC protocol error: {s}"),
             BtcError::Ffi(s) => write!(f, "Lean BtcCodec FFI error: {s}"),
+            BtcError::Budget(limit) => write!(f, "composition budget exhausted: {limit}"),
         }
     }
 }
@@ -262,6 +275,8 @@ pub struct BitcoinRpcClient {
     login: Login,
     timeout: Duration,
     operator_framing: bool,
+    /// The raw bytes of every complete reply so far, for the budget of a composition (`OPR-84`).
+    received: Arc<AtomicU64>,
 }
 
 impl BitcoinRpcClient {
@@ -286,6 +301,7 @@ impl BitcoinRpcClient {
             login: Login::Held(basic(&line)),
             timeout: QUICK_CALL,
             operator_framing: false,
+            received: Arc::default(),
         }
     }
 
@@ -303,6 +319,7 @@ impl BitcoinRpcClient {
             login: Login::Cookie(cookie),
             timeout: QUICK_CALL,
             operator_framing: false,
+            received: Arc::default(),
         })
     }
 
@@ -315,6 +332,7 @@ impl BitcoinRpcClient {
             login: Login::Cookie(cookie.into()),
             timeout: QUICK_CALL,
             operator_framing: true,
+            received: Arc::default(),
         }
     }
 
@@ -529,7 +547,8 @@ impl BitcoinRpcClient {
         }
 
         if self.operator_framing {
-            return read_operator_reply(stream, limit.min(OPERATOR_RESPONSE_BYTES))
+            let limit = limit.min(OPERATOR_RESPONSE_BYTES);
+            return read_operator_reply(stream, limit, &self.received)
                 .map_err(BtcError::in_own_words);
         }
 
@@ -620,47 +639,18 @@ impl BitcoinRpcClient {
 /// that only this user can read (`OPR-16`, `OPR-17`). A file that is not there is no answer: Core
 /// removes its cookie when it stops and writes another when it starts.
 fn cookie_login(path: &Path) -> Result<Zeroizing<Vec<u8>>, BtcError> {
-    let refused = |reason: &str| {
-        let path = path.display();
-        BtcError::Protocol(format!("the cookie file {path} {reason}"))
-    };
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.bits() as i32)
-        .open(path)
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => {
-                BtcError::Network(format!("no cookie file {}", path.display()))
-            }
-            _ => refused(&format!("cannot be opened: {err}")),
-        })?;
-    let metadata = file
-        .metadata()
-        .map_err(|err| refused(&format!("cannot be read: {err}")))?;
-    if !metadata.is_file()
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != rustix::process::geteuid().as_raw()
-    {
-        return Err(refused("must be a regular file that only its owner can read"));
-    }
-    let mut text = Zeroizing::new(vec![0; COOKIE_LIMIT + 1]);
-    let mut end = 0;
-    while end < text.len() {
-        match file.read(&mut text[end..]) {
-            Ok(0) => break,
-            Ok(count) => end += count,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(refused(&format!("cannot be read: {err}"))),
-        }
-    }
-    let line = text[..end].trim_ascii();
-    if end > COOKIE_LIMIT
-        || std::str::from_utf8(line).is_err()
+    let text = read_secret("the cookie file", path, COOKIE_LIMIT).map_err(|err| match err {
+        Unread::Absent(reason) => BtcError::Network(reason),
+        Unread::Refused(reason) => BtcError::Protocol(reason),
+    })?;
+    let line = text.trim_ascii();
+    if std::str::from_utf8(line).is_err()
         || !line.contains(&b':')
         || line.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
     {
-        return Err(refused("must hold one short user:password line"));
+        let path = path.display();
+        let reason = format!("the cookie file {path} must hold one short user:password line");
+        return Err(BtcError::Protocol(reason));
     }
     Ok(basic(line))
 }
@@ -680,7 +670,11 @@ fn basic(line: &[u8]) -> Zeroizing<Vec<u8>> {
 /// Read one raw reply, its headers included, into a buffer of one byte more than the cap (`OPR-50`).
 /// It ends with the bytes that its one content-length declares, or else at the end of the stream. The
 /// backend can hold a finished connection open, so this side closes it.
-fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError> {
+fn read_operator_reply(
+    mut stream: Timed,
+    cap: usize,
+    received: &AtomicU64,
+) -> Result<Value, BtcError> {
     let mut raw = Zeroizing::new(vec![0u8; cap + 1]);
     let (mut end, mut head, mut total) = (0, None, None);
     while end < raw.len() {
@@ -722,7 +716,7 @@ fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError>
         .and_then(|newline| operator_status(&raw[..newline]));
     let framing = |reason| BtcError::Framing { status, reason };
     if end > cap {
-        return Err(framing("RPC response exceeds bound"));
+        return Err(framing(OVER_CAP));
     }
     let lost = || BtcError::Network("the backend closed before the complete reply".into());
     let head = head.ok_or_else(lost)?;
@@ -733,8 +727,27 @@ fn read_operator_reply(mut stream: Timed, cap: usize) -> Result<Value, BtcError>
     let body = &raw[head + 4..];
     match content_length(&raw[..head]).map_err(framing)? {
         Some(length) if length > body.len() => Err(lost()),
-        _ => rpc_result(status, body, Some(REQUEST_ID)),
+        _ => {
+            received.fetch_add(end as u64, Ordering::Relaxed);
+            rpc_result(status, body, Some(REQUEST_ID))
+        }
     }
+}
+
+/// The status of a reply that ended with its stream, if its first line is one, and its body if the
+/// headers prove it whole: no transfer encoding, and one content-length that is the body's own
+/// (`OPR-50`).
+pub fn ended_reply(raw: &[u8]) -> (Option<u16>, Option<&[u8]>) {
+    let line = raw.iter().position(|byte| *byte == b'\n');
+    let Some(status) = line.and_then(|newline| operator_status(&raw[..newline])) else {
+        return (None, None);
+    };
+    let head = raw.windows(4).position(|part| part == b"\r\n\r\n");
+    let body = head.filter(|_| status >= 200).and_then(|head| {
+        let body = &raw[head + 4..];
+        (content_length(&raw[..head]) == Ok(Some(body.len()))).then_some(body)
+    });
+    (Some(status), body)
 }
 
 /// The one content-length of a header block, if it has any.

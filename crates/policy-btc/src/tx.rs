@@ -188,6 +188,18 @@ impl BitcoinTx {
     }
 }
 
+/// The bytes before signing of a transaction with so many inputs that pays these scripts.
+pub fn legacy_size(inputs: usize, outputs: &[&[u8]]) -> usize {
+    let compact = |count: usize| {
+        let mut bytes = Vec::new();
+        push_compact_size(&mut bytes, count as u64);
+        bytes.len()
+    };
+    let output = |script: &&[u8]| 8 + compact(script.len()) + script.len();
+    let outputs = compact(outputs.len()) + outputs.iter().map(output).sum::<usize>();
+    4 + compact(inputs) + inputs * (32 + 4 + 1 + 4) + outputs + 4
+}
+
 pub fn push_compact_size(out: &mut Vec<u8>, n: u64) {
     if n < 0xfd {
         out.push(n as u8);

@@ -1,10 +1,12 @@
 //! The Recovery spend of a vault (`CHN-10`, `OPR-72`, `OPR-73`): its composition, its signing
 //! artifact, and the checks that turn two recovery signatures an input into a final transaction.
 
-use crate::inventory::{created_output, split_outpoint};
+use crate::inventory::split_outpoint;
 use crate::psbt::PsbtV0;
 use crate::rev5::{display_prev, Vault};
-use crate::tx::{push_compact_size, BitcoinTx, TxInput, SIGHASH_ALL};
+use crate::signer::{input_coin, reason};
+use crate::tx::{legacy_size, BitcoinTx, TxInput, SIGHASH_ALL};
+use crate::vault_script::VaultScript;
 use crate::BtcError;
 use policy_crypto::rev5::verify;
 use policy_ffi::TxOut;
@@ -45,7 +47,8 @@ pub struct Payment {
     pub size: u64,
 }
 
-/// One coin to recover, with its whole creating transaction.
+/// One coin to spend, with its whole creating transaction.
+#[derive(Clone)]
 pub struct Funds {
     pub point: String,
     pub amount: u64,
@@ -67,14 +70,7 @@ impl Vault {
     /// The largest virtual size, after signing, of a payment from so many coins to this script. This
     /// is `CHN-34`'s formula with the witness of the Recovery branch.
     pub fn recovery_size(&self, coins: usize, to: &[u8]) -> u64 {
-        let compact = |count: usize| {
-            let mut bytes = Vec::new();
-            push_compact_size(&mut bytes, count as u64);
-            bytes.len()
-        };
-        let input = 32 + 4 + 1 + 4;
-        let output = 8 + compact(to.len()) + to.len();
-        let legacy = 4 + compact(coins) + coins * input + 1 + output + 4;
+        let legacy = legacy_size(coins, &[to]);
         (4 * legacy + 2 + coins * self.recovery_witness() + 3) as u64 / 4
     }
 
@@ -128,26 +124,11 @@ impl Vault {
         to: &[u8],
         price: Price,
     ) -> Result<(PsbtV0, BitcoinTx, Payment), String> {
-        let mut funds: u64 = 0;
-        let mut inputs = Vec::with_capacity(coins.len());
-        for coin in coins {
-            let (txid, vout) = split_outpoint(&coin.point).ok_or("invalid outpoint")?;
-            let input = TxInput::from_display_txid_hex(txid, vout, self.recovery_lock);
-            inputs.push(input.map_err(|err| err.to_string())?);
-            funds = funds.checked_add(coin.amount).ok_or("the coins overflow")?;
-        }
+        let funds = coins.iter().try_fold(0u64, |sum, coin| sum.checked_add(coin.amount));
+        let funds = funds.ok_or("the coins overflow")?;
         let payment = self.recovery_payment(coins.len(), funds, to, price)?;
-        let tx = BitcoinTx::new_v2(inputs, vec![payment.output.clone()], 0);
-        let mut psbt = PsbtV0::from_unsigned_tx(&tx);
-        for (input, coin) in psbt.inputs.iter_mut().zip(coins) {
-            input.non_witness_utxo = Some(coin.parent.to_vec());
-            input.witness_utxo = Some(TxOut {
-                amount: coin.amount,
-                script_pubkey: self.script.script_pubkey.clone(),
-            });
-            input.sighash_type = Some(SIGHASH_ALL);
-            input.witness_script = Some(self.script.witness_script.clone());
-        }
+        let outputs = vec![payment.output.clone()];
+        let (psbt, tx) = unsigned(&self.script, coins, self.recovery_lock, outputs)?;
         Ok((psbt, tx, payment))
     }
 
@@ -155,12 +136,7 @@ impl Vault {
     /// the sealed lock, its whole creating transaction and two valid recovery signatures. The caller
     /// still compares the coins with the chain.
     pub fn finalize_recovery(&self, file: &[u8]) -> Result<SignedRecovery, String> {
-        // The file is at fault here, and no protocol.
-        let reason = |err: BtcError| match err {
-            BtcError::Protocol(reason) => reason,
-            other => other.to_string(),
-        };
-        let psbt = PsbtV0::read_recovery(file).map_err(reason)?;
+        let psbt = PsbtV0::read_artifact(file).map_err(reason)?;
         let mut tx = BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).map_err(reason)?;
         if tx.version != 2 || tx.locktime != 0 {
             return Err("a Recovery has version 2 and no lock time of its own".into());
@@ -186,22 +162,9 @@ impl Vault {
             if !seen.insert(point.clone()) {
                 return Err(refused("it spends the same coin as another input"));
             }
-            let parent = given.non_witness_utxo.as_ref().ok_or_else(|| {
-                refused("the previous transaction is missing, which a Recovery artifact carries")
-            })?;
-            let (coin, _) = created_output(parent, &txid, input.prev_vout)
-                .ok_or_else(|| refused("the previous transaction does not make this coin"))?;
-            if coin.script_pubkey != self.script.script_pubkey {
-                return Err(refused("its coin is not a coin of this vault"));
-            }
-            if given.witness_utxo.as_ref() != Some(&coin) {
-                return Err(refused("its stated amount or script is not the coin's"));
-            }
-            if given.witness_script.as_ref() != Some(&self.script.witness_script) {
-                return Err(refused("its witness script is not the script of this vault"));
-            }
-            if given.sighash_type.is_some_and(|kind| kind != SIGHASH_ALL) {
-                return Err(refused("it asks for signatures that do not cover the whole payment"));
+            let coin = input_coin(&self.script, input, given, true).map_err(refused)?;
+            if given.witness_script.is_none() {
+                return Err(refused("its witness script is missing"));
             }
             funds = funds.checked_add(coin.amount).ok_or("the coins overflow")?;
             coins.push((point, coin.amount));
@@ -250,6 +213,34 @@ impl Vault {
         };
         Ok(SignedRecovery { tx, coins, payment })
     }
+}
+
+/// The artifact that a signer takes (`CHN-18`, `CHN-22`): version 2, no lock time, and on every input
+/// the whole creating transaction, the coin, the vault's script and `SIGHASH_ALL`.
+pub(crate) fn unsigned(
+    vault: &VaultScript,
+    coins: &[Funds],
+    sequence: u32,
+    outputs: Vec<TxOut>,
+) -> Result<(PsbtV0, BitcoinTx), String> {
+    let mut inputs = Vec::with_capacity(coins.len());
+    for coin in coins {
+        let (txid, vout) = split_outpoint(&coin.point).ok_or("invalid outpoint")?;
+        let input = TxInput::from_display_txid_hex(txid, vout, sequence);
+        inputs.push(input.map_err(|err| err.to_string())?);
+    }
+    let tx = BitcoinTx::new_v2(inputs, outputs, 0);
+    let mut psbt = PsbtV0::from_unsigned_tx(&tx);
+    for (input, coin) in psbt.inputs.iter_mut().zip(coins) {
+        input.non_witness_utxo = Some(coin.parent.to_vec());
+        input.witness_utxo = Some(TxOut {
+            amount: coin.amount,
+            script_pubkey: vault.script_pubkey.clone(),
+        });
+        input.sighash_type = Some(SIGHASH_ALL);
+        input.witness_script = Some(vault.witness_script.clone());
+    }
+    Ok((psbt, tx))
 }
 
 /// `CHN-19`. A check that cannot run is not a payment that is too small.

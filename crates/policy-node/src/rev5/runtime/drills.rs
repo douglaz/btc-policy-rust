@@ -2608,6 +2608,7 @@ fn live_bitcoind_a_long_scan_ends_in_a_current_cache_and_a_confirmed_escape() {
         limits: LIMITS,
         say: &mut |_| (),
         stage: &|_| (),
+        meter: None,
     }
     .read()
     .unwrap();

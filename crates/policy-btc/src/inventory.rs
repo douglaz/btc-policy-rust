@@ -4,7 +4,7 @@
 use crate::chain::{bad, scan_rows, Anchor};
 use crate::scan::{text, Backend, Backoff, Limits, Scan};
 use crate::rev5::sats;
-use crate::{BtcError, OPERATOR_RESPONSE_BYTES};
+use crate::{BtcError, OPERATOR_RESPONSE_BYTES, OVER_CAP};
 use policy_ffi::TxOut;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -15,6 +15,8 @@ use std::time::Duration;
 /// The most bytes of creating transactions that one artifact carries, counted once for each coin
 /// (`OPR-35`).
 pub const RETAINED: usize = 64 << 20;
+/// Why a bracket that never closes ends the command.
+pub(crate) const RESTLESS: &str = "the backend reported movement three times at one tip";
 /// How often the command looks at its open scan.
 const TICK: Duration = Duration::from_millis(250);
 
@@ -37,6 +39,10 @@ pub struct Inventory {
 pub struct Proof {
     /// The median time past of the block before the coin's, from which BIP-68 counts its lock.
     pub since: u64,
+    /// The median time past of the coin's own block, from which a Refresh counts its age.
+    pub mined: u64,
+    /// The coin's own block.
+    pub block: String,
     pub coinbase: bool,
     /// The bytes of the creating transaction.
     pub size: usize,
@@ -60,6 +66,8 @@ pub struct Fees {
     pub estimate: Option<u64>,
     /// The higher of the two floors of the backend's mempool.
     pub floor: u64,
+    /// What one transaction pays to enter the mempool by itself (`WTC-15`).
+    pub alone: u64,
 }
 
 impl Fees {
@@ -73,6 +81,49 @@ impl Fees {
         u128::from(fee) * 1_000 < u128::from(self.floor) * u128::from(size)
     }
 }
+
+/// The budgets of a Spend composition, each for one bracket (`OPR-84`).
+#[derive(Default)]
+pub struct Meter {
+    /// Only what a bracket reads is charged. The scan and the walk are not.
+    open: bool,
+    calls: u64,
+    raw: usize,
+    decoded: usize,
+    parents: usize,
+    /// The method that was called last.
+    pub(crate) step: String,
+}
+
+impl Meter {
+    pub(crate) const ROWS: usize = 1_024;
+    /// Seven calls for each row and four more, the spender lookup and the read of the pending change,
+    /// less the closing read that a spent root does not get.
+    pub(crate) const CALLS: u64 = 7_173;
+    const RAW: usize = 1 << 30;
+    const DECODED: usize = 256 << 20;
+    const PARENTS: usize = 128 << 20;
+    /// The most live memory of the whole command.
+    const LIVE: usize = 512 << 20;
+
+    /// Charge one transaction, before it is held.
+    pub(crate) fn hold(&mut self, bytes: usize) -> Result<()> {
+        self.parents += bytes;
+        if self.parents > Self::PARENTS {
+            return Err(BtcError::Budget("128 MiB of creating transactions"));
+        }
+        Ok(())
+    }
+}
+
+// Every limit is reached at once, and the live memory is still within its own: while the chain is read,
+// the held transactions, one reply with its text and its bytes, and the rows, and while the pair is
+// built, the held transactions, both input maps, their bytes, their text, and the check of each member.
+const _: () = {
+    let reply = 3 * OPERATOR_RESPONSE_BYTES;
+    assert!(Meter::PARENTS + 2 * reply + (4 << 20) <= Meter::LIVE);
+    assert!(Meter::PARENTS + 2 * RETAINED + RETAINED / 3 * 4 + 2 * RETAINED <= Meter::LIVE);
+};
 
 /// Whether an interrupted command leaves a scan of its own running in the backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +139,8 @@ pub struct Reader<'a, B: Backend> {
     pub limits: Limits,
     pub say: &'a mut dyn FnMut(String),
     pub stage: &'a dyn Fn(Stage),
+    /// Only the composition of a Spend has one.
+    pub meter: Option<Meter>,
 }
 
 impl<B: Backend> Reader<'_, B> {
@@ -95,12 +148,18 @@ impl<B: Backend> Reader<'_, B> {
     /// agreeing. This makes no other per-coin check.
     pub fn read(&mut self) -> Result<Inventory> {
         self.identify()?;
-        Ok(self.accept(|_, _| Ok(()))?.0)
+        Ok(self.accept(false, |_, _| Ok(Some(())))?.0)
     }
 
     /// The same coins, each proved from its own block inside that bracket (`OPR-82`). `keep` names
     /// the coins whose creating transactions are returned. Their size refuses no proof.
     pub fn prove(&mut self, keep: &dyn Fn(&str) -> bool) -> Result<(Inventory, Evidence)> {
+        self.begin()?;
+        self.accept(false, |reader, inventory| reader.evidence(inventory, keep).map(Some))
+    }
+
+    /// Check the chain before any other read, for a command that needs the blocks of the coins.
+    pub(crate) fn begin(&mut self) -> Result<()> {
         if self.identify()? {
             (self.say)(
                 "warning: this Bitcoin Core is pruned. If the block of any coin of the vault is gone \
@@ -108,10 +167,10 @@ impl<B: Backend> Reader<'_, B> {
                     .into(),
             );
         }
-        self.accept(|reader, inventory| reader.evidence(inventory, keep))
+        Ok(())
     }
 
-    /// Check the chain before any other read. True if the backend deletes old blocks.
+    /// Check the chain. True if the backend deletes old blocks.
     fn identify(&mut self) -> Result<bool> {
         let info = self.backend.quick("getblockchaininfo", json!([]))?;
         let pruned = info["pruned"] == true;
@@ -119,10 +178,14 @@ impl<B: Backend> Reader<'_, B> {
         Ok(pruned)
     }
 
-    fn accept<T>(
+    /// Bring one scan to the tip and read the evidence inside a bracket that closes there. Evidence
+    /// of nothing means that the tip moved in one of its own reads. `terminal` evidence ends the
+    /// command when it fails, with no further read (`OPR-39`).
+    pub(crate) fn accept<T, E: From<BtcError>>(
         &mut self,
-        evidence: impl Fn(&mut Self, &Inventory) -> Result<T>,
-    ) -> Result<(Inventory, T)> {
+        terminal: bool,
+        evidence: impl Fn(&mut Self, &Inventory) -> std::result::Result<Option<T>, E>,
+    ) -> std::result::Result<(Inventory, T), E> {
         let mut opened: BTreeMap<String, u32> = BTreeMap::new();
         loop {
             let mut inventory = self.scan()?;
@@ -131,9 +194,12 @@ impl<B: Backend> Reader<'_, B> {
                 let hash = &inventory.anchor.hash;
                 let count = opened.entry(hash.clone()).or_default();
                 if *count == 3 {
-                    return Err(bad("the backend reported movement three times at one tip"));
+                    return Err(bad(RESTLESS).into());
                 }
                 *count += 1;
+                if let Some(meter) = &mut self.meter {
+                    *meter = Meter { open: true, ..Meter::default() };
+                }
                 let info = self.ask("getblockchaininfo", json!([]))?;
                 let info = self.chain_info(info)?;
                 let before = text(&self.ask("getbestblockhash", json!([]))?)?;
@@ -142,8 +208,14 @@ impl<B: Backend> Reader<'_, B> {
                     && before == *hash;
                 // A failed proof is judged after the closing read: only a tip that moved
                 // meanwhile earns another bracket.
-                let found = opens.then(|| evidence(self, &inventory));
+                let found = match opens.then(|| evidence(self, &inventory)) {
+                    Some(Err(error)) if terminal => return Err(error),
+                    found => found.and_then(std::result::Result::transpose),
+                };
                 let closing = text(&self.ask("getbestblockhash", json!([]))?)?;
+                if let Some(meter) = &mut self.meter {
+                    meter.open = false;
+                }
                 if let Some(found) = found.filter(|_| closing == *hash) {
                     return Ok((inventory, found?));
                 }
@@ -165,10 +237,8 @@ impl<B: Backend> Reader<'_, B> {
         keep: &dyn Fn(&str) -> bool,
     ) -> Result<Evidence> {
         let mut headers = BTreeMap::new();
-        let tip = self.header(&mut headers, inventory.anchor.height)?;
-        if tip.hash != inventory.anchor.hash {
-            return Err(bad("the tip's height holds another block"));
-        }
+        let tip = self.header_of(inventory.anchor.hash.clone(), inventory.anchor.height)?;
+        headers.insert(inventory.anchor.height, tip.clone());
         // A stranger can pay the vault many times in one transaction, so each is read once.
         let mut made: BTreeMap<&str, Vec<(u32, &String, &Coin)>> = BTreeMap::new();
         for (point, coin) in &inventory.coins {
@@ -179,10 +249,10 @@ impl<B: Backend> Reader<'_, B> {
         for (txid, coins) in made {
             let height = coins[0].2.height;
             if coins.iter().any(|(_, _, coin)| coin.height != height) {
-                return Err(bad("the scan gives one transaction two heights"));
+                return Err(BtcError::Evidence("the scan gives one transaction two heights"));
             }
             if height > inventory.anchor.height {
-                return Err(bad("the scan gives a coin above the tip"));
+                return Err(BtcError::Evidence("the scan gives a coin above the tip"));
             }
             let own = self.header(&mut headers, height)?;
             let since = if height == 0 {
@@ -190,7 +260,7 @@ impl<B: Backend> Reader<'_, B> {
             } else {
                 let previous = self.header(&mut headers, height - 1)?;
                 if own.previous.as_ref() != Some(&previous.hash) {
-                    return Err(bad("a coin's block does not follow the block below it"));
+                    return Err(BtcError::Evidence("a coin's block does not follow the block below it"));
                 }
                 previous.time
             };
@@ -205,21 +275,30 @@ impl<B: Backend> Reader<'_, B> {
                 },
                 error => error,
             })?)?;
+            if let Some(meter) = &mut self.meter {
+                meter.hold(raw.len() / 2)?;
+            }
             let raw = hex::decode(raw)
                 .map_err(|_| bad("a creating transaction is not hexadecimal"))?;
-            let differs = || bad("a creating transaction does not make the scanned coin");
+            let differs = || BtcError::Evidence("a creating transaction does not make the scanned coin");
             let (tx, coinbase) = created(&raw, txid).ok_or_else(differs)?;
             for (vout, point, coin) in &coins {
                 tx.outputs
                     .get(*vout as usize)
                     .filter(|(amount, script)| *amount == coin.amount && *script == self.script)
                     .ok_or_else(differs)?;
-                let size = raw.len();
-                proofs.insert((*point).clone(), Proof { since, coinbase, size });
+                let proof = Proof {
+                    since,
+                    mined: own.time,
+                    block: own.hash.clone(),
+                    coinbase,
+                    size: raw.len(),
+                };
+                proofs.insert((*point).clone(), proof);
             }
             let kept = coins.iter().filter(|(_, point, _)| keep(point)).count();
             retained = retained.saturating_add(kept * raw.len());
-            if retained > RETAINED {
+            if retained > RETAINED && self.meter.is_none() {
                 parents.clear();
             } else if kept > 0 {
                 parents.insert(txid.to_owned(), Rc::new(raw));
@@ -240,12 +319,17 @@ impl<B: Backend> Reader<'_, B> {
         let hash = self
             .active_hash(height)?
             .ok_or_else(|| bad("no active block at the height of a coin"))?;
+        let header = self.header_of(hash, height)?;
+        known.insert(height, header.clone());
+        Ok(header)
+    }
+
+    fn header_of(&mut self, hash: String, height: u64) -> Result<Header> {
         let row = self.ask("getblockheader", json!([hash, true]))?;
         let time = row["mediantime"]
             .as_u64()
             .filter(|time| *time <= u64::from(u32::MAX));
-        let header = time
-            .filter(|_| {
+        time.filter(|_| {
                 row["hash"] == hash.as_str()
                     && row["height"] == height
                     && row["confirmations"].as_i64().is_some_and(|count| count >= 1)
@@ -255,9 +339,27 @@ impl<B: Backend> Reader<'_, B> {
                 hash,
                 time,
             })
-            .ok_or_else(|| bad("a block header does not match its active block"))?;
-        known.insert(height, header.clone());
-        Ok(header)
+            .ok_or_else(|| BtcError::Evidence("a block header does not match its active block"))
+    }
+
+    /// The creating transactions of these proved coins, each read once more by its own block after the
+    /// bracket. Each is bound by its id.
+    pub fn parents<'p>(
+        &mut self,
+        proved: impl Iterator<Item = (&'p String, &'p Proof)>,
+    ) -> Result<BTreeMap<String, Rc<Vec<u8>>>> {
+        let mut parents = BTreeMap::new();
+        for (point, proof) in proved {
+            let (txid, _) = split_outpoint(point).ok_or_else(|| bad("invalid scan coin"))?;
+            if parents.contains_key(txid) {
+                continue;
+            }
+            let raw = text(&self.ask("getrawtransaction", json!([txid, false, proof.block]))?)?;
+            let raw = hex::decode(raw).ok().filter(|raw| created(raw, txid).is_some());
+            let raw = raw.ok_or_else(|| BtcError::Evidence("a creating transaction does not have its id"))?;
+            parents.insert(txid.to_owned(), Rc::new(raw));
+        }
+        Ok(parents)
     }
 
     /// The backend's fee quotes. Read after the inventory.
@@ -274,8 +376,18 @@ impl<B: Backend> Reader<'_, B> {
         };
         let estimate = (!estimate.is_null()).then(|| quote(&estimate)).transpose()?;
         let pool = self.ask("getmempoolinfo", json!([]))?;
-        let floor = quote(&pool["incrementalrelayfee"])?.max(quote(&pool["mempoolminfee"])?);
-        Ok(Fees { estimate, floor })
+        let least = quote(&pool["mempoolminfee"])?;
+        let floor = quote(&pool["incrementalrelayfee"])?.max(least);
+        // Without this member the other one is a lower bound of what one transaction pays.
+        let alone = match pool.get("minrelaytxfee") {
+            Some(least) => quote(least)?,
+            None => 0,
+        };
+        Ok(Fees {
+            estimate,
+            floor,
+            alone: alone.max(least),
+        })
     }
 
     /// Check the chain and return its tip.
@@ -326,17 +438,52 @@ impl<B: Backend> Reader<'_, B> {
             self.backend.sleep(TICK);
         };
         let (anchor, rows) = scan_rows(&value)?;
+        let (script, count) = (hex::encode(self.script), rows.len());
+        let own = value["unspents"].as_array().into_iter().flatten();
+        if !own.into_iter().all(|row| row["scriptPubKey"] == *script) {
+            return Err(bad("the scan lists a coin of another script"));
+        }
         let coins = rows
             .into_iter()
             .map(|(point, height, amount)| (point, Coin { height, amount }));
-        Ok(Inventory {
-            anchor,
-            coins: coins.collect(),
-        })
+        let coins: BTreeMap<_, _> = coins.collect();
+        if coins.len() != count {
+            return Err(bad("the scan lists one coin twice"));
+        }
+        Ok(Inventory { anchor, coins })
     }
 
-    fn ask(&mut self, method: &str, params: Value) -> Result<Value> {
-        ask(self.backend, self.limits, self.say, method, params)
+    pub(crate) fn ask(&mut self, method: &str, params: Value) -> Result<Value> {
+        let mut limit = OPERATOR_RESPONSE_BYTES;
+        if let Some(meter) = &mut self.meter {
+            meter.step = method.into();
+            if meter.open {
+                meter.calls += 1;
+                if meter.calls > Meter::CALLS {
+                    return Err(BtcError::Budget("7 173 calls of Bitcoin Core"));
+                }
+                limit = limit.min(Meter::RAW - meter.raw);
+            }
+        }
+        let before = self.backend.received();
+        let reply = ask_within(self.backend, self.limits, self.say, method, params, limit);
+        let Some(meter) = self.meter.as_mut().filter(|meter| meter.open) else {
+            return reply;
+        };
+        let size = usize::try_from(self.backend.received() - before).unwrap_or(usize::MAX);
+        let spent = limit < OPERATOR_RESPONSE_BYTES
+            && matches!(&reply, Err(BtcError::Framing { reason, .. }) if *reason == OVER_CAP);
+        meter.raw = meter.raw.saturating_add(size);
+        if spent || meter.raw > Meter::RAW {
+            return Err(BtcError::Budget("1 GiB of replies"));
+        }
+        // A transaction arrives as text of twice its size, and everything else as it is.
+        let text = matches!(&reply, Ok(Value::String(text)) if text.len() > 64);
+        meter.decoded = meter.decoded.saturating_add(if text { size / 2 } else { size });
+        if meter.decoded > Meter::DECODED {
+            return Err(BtcError::Budget("256 MiB of decoded data"));
+        }
+        reply
     }
 
     fn active_hash(&mut self, height: u64) -> Result<Option<String>> {
@@ -374,13 +521,13 @@ impl<B: Backend> Reader<'_, B> {
             let raw = hex::decode(raw).map_err(|_| bad("the raw block is not hexadecimal"))?;
             let block = Block::parse(&raw).ok_or_else(|| bad("the raw block does not decode"))?;
             if block.hash != hash || !block.merkle {
-                return Err(bad("the raw block does not match its hash"));
+                return Err(BtcError::Evidence("the raw block does not match its hash"));
             }
             if block.previous != inventory.anchor.hash {
                 if !self.stands(inventory)? {
                     return Ok(false);
                 }
-                return Err(bad("the next block does not follow the active inventory"));
+                return Err(BtcError::Evidence("the next block does not follow the active inventory"));
             }
             for (txid, tx) in block.txs {
                 for point in tx.spent {
@@ -409,9 +556,20 @@ pub fn ask(
     method: &str,
     params: Value,
 ) -> Result<Value> {
+    ask_within(backend, limits, say, method, params, OPERATOR_RESPONSE_BYTES)
+}
+
+fn ask_within(
+    backend: &impl Backend,
+    limits: Limits,
+    say: &mut dyn FnMut(String),
+    method: &str,
+    params: Value,
+    limit: usize,
+) -> Result<Value> {
     let mut backoff = Backoff::new(limits);
     loop {
-        match backend.quick(method, params.clone()) {
+        match backend.call(method, params.clone(), limit) {
             Err(error) if error.unanswered() => {
                 let delay = backoff.next();
                 say(format!(
@@ -438,6 +596,11 @@ pub fn split_outpoint(point: &str) -> Option<(&str, u32)> {
     Some((txid, vout.parse().ok()?))
 }
 
+/// Canonical outpoint order (`CHN-18`): by transaction, then by the number of the output.
+pub fn outpoint_order(point: &str) -> (&str, u32) {
+    split_outpoint(point).unwrap_or((point, u32::MAX))
+}
+
 /// The id of one serialized transaction.
 pub fn transaction_id(raw: &[u8]) -> Option<String> {
     let mut bytes = Bytes(raw);
@@ -458,7 +621,7 @@ pub fn created_output(raw: &[u8], txid: &str, vout: u32) -> Option<(TxOut, bool)
 }
 
 /// The transaction with this id, and whether it is a coinbase.
-fn created<'a>(raw: &'a [u8], txid: &str) -> Option<(Tx<'a>, bool)> {
+pub(crate) fn created<'a>(raw: &'a [u8], txid: &str) -> Option<(Tx<'a>, bool)> {
     let mut bytes = Bytes(raw);
     let (id, tx) = bytes.transaction()?;
     if !bytes.0.is_empty() || display(id) != txid {
@@ -488,9 +651,31 @@ struct Block<'a> {
     txs: Vec<(String, Tx<'a>)>,
 }
 
-struct Tx<'a> {
-    spent: Vec<String>,
-    outputs: Vec<(u64, &'a [u8])>,
+pub(crate) struct Tx<'a> {
+    pub(crate) spent: Vec<String>,
+    /// No input has a `scriptSig`.
+    pub(crate) bare: bool,
+    pub(crate) outputs: Vec<(u64, &'a [u8])>,
+}
+
+/// A whole transaction with the bytes that its id covers and the witness of each input.
+pub(crate) struct Witnessed<'a> {
+    pub(crate) txid: String,
+    pub(crate) tx: Tx<'a>,
+    pub(crate) plain: Vec<u8>,
+    pub(crate) witnesses: Vec<Vec<&'a [u8]>>,
+}
+
+pub(crate) fn witnessed(raw: &[u8]) -> Option<Witnessed<'_>> {
+    let mut bytes = Bytes(raw);
+    let mut witnesses = Vec::new();
+    let (plain, tx) = bytes.fields(Some(&mut witnesses))?;
+    bytes.0.is_empty().then(|| Witnessed {
+        txid: display(sha256d(&plain)),
+        tx,
+        plain,
+        witnesses,
+    })
 }
 
 /// A cursor over serialized block bytes. Every read fails at the end.
@@ -525,6 +710,15 @@ impl<'a> Bytes<'a> {
 
     /// One transaction and its id, which leaves out the witness.
     fn transaction(&mut self) -> Option<([u8; 32], Tx<'a>)> {
+        let (plain, tx) = self.fields(None)?;
+        Some((sha256d(&plain), tx))
+    }
+
+    /// One transaction and its bytes without the witness, which goes to `kept`.
+    fn fields(
+        &mut self,
+        mut kept: Option<&mut Vec<Vec<&'a [u8]>>>,
+    ) -> Option<(Vec<u8>, Tx<'a>)> {
         let mut plain = self.take(4)?.to_vec();
         let segwit = self.0.starts_with(&[0, 1]);
         if segwit {
@@ -532,11 +726,11 @@ impl<'a> Bytes<'a> {
         }
         let body = self.0;
         let inputs = self.compact()?;
-        let mut spent = Vec::new();
+        let (mut spent, mut bare) = (Vec::new(), true);
         for _ in 0..inputs {
             let txid = display(self.take(32)?.try_into().ok()?);
             spent.push(format!("{txid}:{}", self.number(4)?));
-            self.variable()?;
+            bare &= self.variable()?.is_empty();
             self.take(4)?;
         }
         let mut outputs = Vec::new();
@@ -546,13 +740,25 @@ impl<'a> Bytes<'a> {
         plain.extend_from_slice(&body[..body.len() - self.0.len()]);
         if segwit {
             for _ in 0..inputs {
+                let mut items = Vec::new();
                 for _ in 0..self.compact()? {
-                    self.variable()?;
+                    let item = self.variable()?;
+                    if kept.is_some() {
+                        items.push(item);
+                    }
+                }
+                if let Some(kept) = &mut kept {
+                    kept.push(items);
                 }
             }
         }
         plain.extend_from_slice(self.take(4)?);
-        Some((sha256d(&plain), Tx { spent, outputs }))
+        let tx = Tx {
+            spent,
+            bare,
+            outputs,
+        };
+        Some((plain, tx))
     }
 }
 

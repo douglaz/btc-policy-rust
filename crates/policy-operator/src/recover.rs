@@ -599,7 +599,9 @@ impl Terms<'_> {
         let Some(fees) = self.fees else {
             return "  fee from --fee\n".into();
         };
-        let Fees { estimate, floor } = fees;
+        let Fees {
+            estimate, floor, ..
+        } = fees;
         let source = match estimate {
             Some(estimate) if estimate >= floor => "its six-block estimate",
             Some(_) => "its mempool's floor, which is above its six-block estimate",
@@ -896,6 +898,7 @@ pub(crate) fn read_chain<T>(
         limits: Limits::FIXED,
         say: &mut |line| lost = say(err, &format!("{line}\n")).err().or(lost.take()),
         stage: &|stage| at(stage.into()),
+        meter: None,
     });
     let ((inventory, evidence), more) = result.map_err(|error| error.to_string())?;
     if let Some(stop) = lost {

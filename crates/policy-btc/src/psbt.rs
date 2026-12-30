@@ -44,8 +44,9 @@ enum Profile {
     Any,
     /// A request to a guardian, which carries no previous transaction (`SPN-8`).
     Guardian,
-    /// The Recovery artifact, which carries the previous transaction of every input (`OPR-73`).
-    Recovery,
+    /// An artifact on its way to or from a signer, which can carry the previous transaction of every
+    /// input (`OPR-24`, `OPR-73`).
+    Artifact,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,16 +136,16 @@ impl PsbtV0 {
         STANDARD.encode(self.serialize())
     }
 
-    /// Read a Recovery artifact from a PSBT file, in base64 or in the binary form that some signers
-    /// write.
-    pub(crate) fn read_recovery(file: &[u8]) -> Result<Self, BtcError> {
+    /// Read an artifact that a signer of the vault takes or returns from a PSBT file, in base64 or in the
+    /// binary form that some signers write.
+    pub(crate) fn read_artifact(file: &[u8]) -> Result<Self, BtcError> {
         if file.starts_with(&PSBT_MAGIC) {
-            return Self::decode(file, Profile::Recovery);
+            return Self::decode(file, Profile::Artifact);
         }
         let bytes = STANDARD
             .decode(file.trim_ascii())
             .map_err(|_| crate::rev5::error("the file is no PSBT"))?;
-        Self::decode(&bytes, Profile::Recovery)
+        Self::decode(&bytes, Profile::Artifact)
     }
 
     fn decode(bytes: &[u8], profile: Profile) -> Result<Self, BtcError> {
@@ -199,7 +200,7 @@ impl PsbtV0 {
                 let Some((k, v)) = read_kv(bytes, &mut cursor)? else {
                     break;
                 };
-                if profile == Profile::Recovery && matches!(k[0], 0x07 | 0x08) {
+                if profile == Profile::Artifact && matches!(k[0], 0x07 | 0x08) {
                     return Err(crate::rev5::error(
                         "a signer finalized it already. Sign the plan again with `finalize` set to false",
                     ));

@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod spend;
 mod wallet;
 use wallet::CoreWallet;
 
@@ -85,6 +86,10 @@ struct World {
     cut: Cell<bool>,
     salt: Cell<u32>,
     wallet: RefCell<CoreWallet>,
+    /// The script whose coins a scan lists.
+    vault: RefCell<Vec<u8>>,
+    /// The mempool.
+    pool: RefCell<Vec<BitcoinTx>>,
 }
 
 struct Call {
@@ -259,6 +264,21 @@ impl World {
                     None => return missing(),
                 }
             }
+            "gettxout" => {
+                drop(chain);
+                self.unspent(&params)
+            }
+            "gettxspendingprevout" => {
+                let (asked, pool) = (&params[0][0], self.pool.borrow());
+                let name = format!("{}:{}", asked["txid"].as_str().unwrap(), asked["vout"]);
+                let mut spenders = pool.iter().filter(|tx| tx.inputs.iter().any(|input| point(input) == name));
+                let mut row = asked.clone();
+                if let Some(tx) = spenders.next() {
+                    row["spendingtxid"] = json!(tx.txid_display_hex());
+                    row["spendingtx"] = json!(hex::encode(tx.serialize_wire()));
+                }
+                json!([row])
+            }
             other => {
                 drop(chain);
                 return self.wallet_reply(other, &params);
@@ -286,6 +306,8 @@ impl World {
             cut: Cell::new(false),
             salt: Cell::new(0),
             wallet: RefCell::default(),
+            vault: RefCell::new(VAULT.to_vec()),
+            pool: RefCell::default(),
         });
         for _ in 0..blocks {
             world.mine(&OTHER, vec![]);
@@ -300,7 +322,7 @@ impl World {
             .map(|(point, (height, amount))| {
                 let (txid, vout) = point.split_once(':').unwrap();
                 json!({"txid": txid, "vout": vout.parse::<u32>().unwrap(), "height": height,
-                    "amount": *amount as f64 / 1e8})
+                    "amount": *amount as f64 / 1e8, "scriptPubKey": hex::encode(&*self.vault.borrow())})
             })
             .collect();
         let result = json!({"success": true, "height": chain.len() - 1,
@@ -380,7 +402,7 @@ impl World {
                     coins.remove(&point(input));
                 }
                 for (index, output) in tx.outputs.iter().enumerate() {
-                    if output.script_pubkey == VAULT {
+                    if output.script_pubkey == *self.vault.borrow() {
                         let coin = (height as u64, output.amount);
                         coins.insert(format!("{}:{index}", tx.txid_display_hex()), coin);
                     }
@@ -388,6 +410,27 @@ impl World {
             }
         }
         coins
+    }
+
+    /// `gettxout`, with the mempool if it is asked for.
+    fn unspent(&self, params: &Value) -> Value {
+        let name = format!("{}:{}", params[0].as_str().unwrap(), params[1]);
+        let (chain, pool) = (self.chain.borrow(), self.pool.borrow());
+        let pool: &[BitcoinTx] = if params[2] == true { &pool } else { &[] };
+        let mined = chain.iter().enumerate();
+        let mined = mined.flat_map(|(at, block)| block.txs.iter().map(move |tx| (Some(at), tx)));
+        let all: Vec<_> = mined.chain(pool.iter().map(|tx| (None, tx))).collect();
+        if all.iter().any(|(_, tx)| tx.inputs.iter().any(|input| point(input) == name)) {
+            return Value::Null;
+        }
+        let made = all.iter().find(|(_, tx)| Some(tx.txid_display_hex().as_str()) == params[0].as_str());
+        let output = made.and_then(|(at, tx)| Some((at, tx.outputs.get(params[1].as_u64()? as usize)?)));
+        output.map_or(Value::Null, |(at, output)| {
+            json!({"bestblock": chain.last().unwrap().hash,
+                "confirmations": at.map_or(0, |at| chain.len() - at),
+                "value": output.amount as f64 / 1e8,
+                "scriptPubKey": {"hex": hex::encode(&output.script_pubkey)}})
+        })
     }
 
     fn verbose(&self, height: usize) -> Value {
@@ -1230,13 +1273,15 @@ fn operate_with<T>(
     read: impl FnOnce(&mut Reader<Rc<World>>) -> Result<T, BtcError>,
 ) -> (Result<T, BtcError>, String) {
     let mut said = String::new();
+    let script = world.vault.borrow().clone();
     let result = read(&mut Reader {
         backend: world,
-        script: &VAULT,
+        script: &script,
         network: "regtest",
         limits: Limits::FIXED,
         say: &mut |line| said += &(line + "\n"),
         stage: &|_| (),
+        meter: None,
     });
     (result, said)
 }
