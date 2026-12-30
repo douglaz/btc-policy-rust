@@ -1139,8 +1139,8 @@ RUST_CONTROLS = [
         "recovery-signatures-in-another-order",
         "policy-operator",
         "policy-btc/src/recovery.rs",
-        "                .recovery_keys\n                .iter()\n",
-        "                .recovery_keys\n                .iter()\n                .rev()\n",
+        "let present = self.recovery_keys.iter().enumerate();",
+        "let present = self.recovery_keys.iter().enumerate().rev();",
         "recover::tests::finalize_sends_only_when_it_is_told_to",
     ),
     (
