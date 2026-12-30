@@ -1161,6 +1161,30 @@ RUST_CONTROLS = [
         "Some(Answer::Accepted(given)) if given == id || !given.is_empty() => Attempt::Accepted,",
         "delivery::tests::an_offer_goes_on_until_a_guardian_has_this_request",
     ),
+    (
+        "refresh-over-a-coin-with-a-spend-in-the-mempool",
+        "policy-operator",
+        "policy-btc/src/view.rs",
+        " && (pays || spent.is_empty()),",
+        ",",
+        "refresh::tests::a_plan_without_a_batch_writes_nothing",
+    ),
+    (
+        "refresh-without-its-margin",
+        "policy-btc",
+        "policy-btc/src/compose.rs",
+        ".saturating_add(interval.min(86_400))",
+        "",
+        "scripted::spend::refresh_batches_hold_the_oldest_coins_and_leave_what_no_guardian_releases",
+    ),
+    (
+        "next-batch-sent-after-an-unseen-one",
+        "policy-operator",
+        "policy-operator/src/refresh.rs",
+        "    Ok(outcome == Outcome::Observed)\n",
+        "    Ok(outcome != Outcome::NoDelivery)\n",
+        "refresh::tests::the_oldest_coins_go_first_and_each_batch_waits_for_the_one_before",
+    ),
 ]
 
 

@@ -269,3 +269,24 @@ requirements:
     tests:
       - crates/policy-operator/src/submit/tests.rs
       - crates/policy-node/src/rev5/runtime/drills/operator.rs
+  - id: OPR-33
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-btc/src/view.rs
+    tests:
+      - crates/policy-btc/src/scripted/spend.rs
+      - crates/policy-operator/src/refresh/tests.rs
+    controls:
+      - refresh-over-a-coin-with-a-spend-in-the-mempool
+  - id: OPR-65
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: partial
+    limits: the optional fault list is not read
+    implementation: crates/policy-operator/src/refresh.rs
+    tests:
+      - crates/policy-btc/src/scripted/spend.rs
+      - crates/policy-operator/src/refresh/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - refresh-without-its-margin
+      - next-batch-sent-after-an-unseen-one

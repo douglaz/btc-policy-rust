@@ -86,8 +86,12 @@ impl Desk {
     }
 
     fn viewed(&self) -> (Result<View, Refusal>, String) {
+        self.read(|reader| reader.view(&self.vault.script))
+    }
+
+    fn read<T>(&self, read: impl FnOnce(&mut Reader<'_, Rc<World>>) -> T) -> (T, String) {
         let mut said = String::new();
-        let view = Reader {
+        let found = read(&mut Reader {
             backend: &self.world,
             script: &self.vault.script.script_pubkey,
             network: "regtest",
@@ -95,9 +99,8 @@ impl Desk {
             say: &mut |line| said += &(line + "\n"),
             stage: &|_| (),
             meter: None,
-        }
-        .view(&self.vault.script);
-        (view, said)
+        });
+        (found, said)
     }
 
     fn spend(&self, amount: u64, fees: Fees) -> Result<Pair, Refusal> {
@@ -544,8 +547,9 @@ fn refresh_batches_hold_the_oldest_coins_and_leave_what_no_guardian_releases() {
         desk.world.mine(&OTHER, vec![]);
     }
     let young = desk.fund(&[(100_000, 0)]);
-    let (found, _) = operate_with(&desk.world, |reader| reader.prove(&|_| false));
-    let (inventory, evidence) = found.unwrap();
+    let (found, _) = desk.read(|reader| reader.settled(&desk.vault.script));
+    let View { inventory, evidence, .. } = found.unwrap();
+    assert!(evidence.parents.is_empty(), "a refresh of many coins holds no creating transaction yet");
     let batches = |interval: u64, most: u64| {
         compose::batches(&inventory, &evidence, FEES, &desk.vault.script, interval, most).unwrap()
     };

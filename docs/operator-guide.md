@@ -455,3 +455,64 @@ delivery may already have happened; terminating ingress/watch is NOT proof the t
   payment is due. So do it at once. `observed` means that the payment went out.
 - Do it before the saved expiry, or the program refuses the file. Then make a new pair with `spend plan`,
   sign it, and give `spend submit` the same PIN.
+
+## 7. Refreshing the vault
+
+The time lock of the recovery keys runs for each coin from its own block. A refresh pays old coins back to the
+vault, so that their locks start again. Do it well before a lock ends: `balance` shows the time that is left. A
+refresh has no PIN and no Escape.
+
+### Step 1: plan
+
+```bash
+btc-policy-operator-rs refresh plan --sealed sealed --core 127.0.0.1:18443 \
+  --core-auth ~/.bitcoin/regtest/.cookie --out refresh
+```
+
+```text
+tip: height 113, median time past 1798647598
+batch-1/refresh.psbt
+vault afa87118bf3c204929097f3214fbcbe273b19d3049315b2612cf6364064ccb7c authorization (caller hint; the sealed state is authority)
+vault-refresh transaction: 4764 sat fee, 0 sat leaving the vault, 24 input(s)
+  output 0: 23995236 sat to bcrt1q63e5y6vagckypvve744852vr7u2973pg3talnzcz47jp96d2ksksfm03je (vault change)
+batch-2/refresh.psbt
+vault afa87118bf3c204929097f3214fbcbe273b19d3049315b2612cf6364064ccb7c authorization (caller hint; the sealed state is authority)
+vault-refresh transaction: 250 sat fee, 0 sat leaving the vault, 1 input(s)
+  output 0: 999750 sat to bcrt1q63e5y6vagckypvve744852vr7u2973pg3talnzcz47jp96d2ksksfm03je (vault change)
+0 coin(s) held back
+wrote refresh.psbt and request.json for each batch that is not set aside. Your signer signs each PSBT, then run refresh submit with them in this order.
+Compare what the signer shows with the display above.
+```
+
+- A coin is old enough after `refresh_min_interval_secs` and a margin of the same length, but of one day at
+  most. Younger coins are held back and only counted. If all are, the command says so, makes no folder and
+  exits with 0.
+- The oldest coins go first, 24 in a batch.
+- A batch is **set aside** if its fee is above a tenth of its coins, or if they are dust. It gets no file. The
+  output says how many coins it has, their sum and when the first of their locks ends. A warning comes when
+  one of them is past 5/6 of its lock. Those coins stay as they are. Plan again when fees are lower, or spend them.
+- If a coin of the vault is being spent in the mempool, nothing is planned until that is settled.
+
+Each output must go to the address of your vault. Your signer signs each `refresh.psbt`.
+
+### Step 2: submit
+
+```bash
+btc-policy-operator-rs refresh submit --sealed sealed --key coordinator.key \
+  --psbt refresh/batch-1/refresh.psbt --psbt refresh/batch-2/refresh.psbt \
+  --core 127.0.0.1:18443 --core-auth ~/.bitcoin/regtest/.cookie \
+  --journal ~/vault-journal --valid-secs 3600 --watch-grace-secs 600
+```
+
+Give the batches in the order of their numbers. The command shows, sends and watches one after the other, as
+`spend submit` does, but asks nothing. The next batch goes out only when your Bitcoin Core has shown the one
+before. The exit status is 0 only if that is so for all of them:
+
+```text
+batch 1 of 2: observed: Bitcoin Core has the transaction, and its output 0 pays 23995236 sat back to the vault. It was broadcast, which is no confirmation
+batch 2 of 2: observed: Bitcoin Core has the transaction, and its output 0 pays 999750 sat back to the vault. It was broadcast, which is no confirmation
+```
+
+A batch can also be `locally refused`, which means that nothing of it was sent, or `refused`, `inconclusive` or
+`DEFINITE NO DELIVERY`. Each of these ends the run, and the batches after it are `unsent`. What section 5
+says about them holds here too.

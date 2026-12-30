@@ -15,6 +15,7 @@ mod independence;
 mod notice;
 mod record;
 pub mod recover;
+pub mod refresh;
 pub mod spend;
 pub mod submit;
 mod terminal;

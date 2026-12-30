@@ -1,9 +1,10 @@
 //! The Operator's program against five guardians and a real Bitcoin Core (`OPR-42` to `OPR-54`,
-//! `OPR-90`).
+//! `OPR-65`, `OPR-90`).
 
 use super::*;
 use policy_btc::address::address_of;
 use policy_operator::delivery::Clock;
+use policy_operator::refresh::refresh;
 use policy_operator::spend::{freeze, spend};
 use policy_operator::submit::Io;
 use std::ffi::OsString;
@@ -62,7 +63,7 @@ impl Office {
             ["assembly/sealed", "cookie", "key", "journal"].map(|name| self.path(name));
         let mut args = args.to_vec();
         args.extend(["--sealed", &sealed, "--core", &self.core.address, "--core-auth", &cookie]);
-        if !typed.is_empty() {
+        if args[0] == "freeze" || args[1] == "submit" {
             args.extend(["--key", &key, "--journal", &journal]);
         }
         let given: Vec<OsString> = args[1..].iter().map(OsString::from).collect();
@@ -79,6 +80,7 @@ impl Office {
         };
         let status = match args[0] {
             "freeze" => freeze(&given, &mut io),
+            "refresh" => refresh(&given, &mut io),
             _ => spend(&given, &mut io),
         };
         let text = |bytes| String::from_utf8(bytes).unwrap();
@@ -215,4 +217,34 @@ fn live_bitcoind_the_operator_freezes_a_payment() {
         }
     });
     assert!((0..5).all(|member| office.federation.health(member).locked_down));
+}
+
+/// 25 coins of the vault in two batches, the second after the first was seen, and then nothing that is
+/// old enough.
+#[test]
+fn live_bitcoind_the_operator_refreshes_the_vault() {
+    let Some(office) = Office::open(5, &[0.01; 25]) else { return };
+    let running = AtomicBool::new(false);
+    let out = office.path("out");
+    let (status, shown, err) = office.run(&["refresh", "plan", "--out", &out], "", &running);
+    assert_eq!(status, 0, "{err}");
+    assert!(shown.contains(", 24 input(s)\n") && shown.contains(", 1 input(s)\n"), "{shown}");
+    let names = ["out/batch-1/refresh.psbt", "out/batch-2/refresh.psbt"];
+    let mut sent: Vec<String> = names.iter().map(|name| office.sign(name)).collect();
+    let [one, two] = names.map(|name| office.path(name));
+    let args = ["refresh", "submit", "--psbt", &one, "--psbt", &two, "--valid-secs", "100"];
+    let (status, out, err) = office.run(&[&args[..], &["--watch-grace-secs", "80"]].concat(), "", &running);
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(out.contains("batch 1 of 2: observed: ") && out.contains("batch 2 of 2: observed: "), "{out}");
+    let mut pool = office.pool();
+    (pool.sort(), sent.sort());
+    assert_eq!(pool, sent);
+    assert_eq!(std::fs::read_to_string(office.path("journal")).unwrap().lines().count(), 2);
+
+    // The new coins have the age of one block.
+    office.core.mine(1);
+    let again = office.path("again");
+    let (status, shown, err) = office.run(&["refresh", "plan", "--out", &again], "", &running);
+    assert_eq!((status, shown.as_str()), (0, "nothing is eligible for a refresh: 2 coin(s) held back\n"), "{err}");
+    assert!(!PathBuf::from(again).exists());
 }

@@ -426,6 +426,8 @@ pub struct Batch {
     pub fee: u64,
     /// No guardian can release it: its fee is above the cap, or its output is dust.
     pub aside: bool,
+    /// The median time past from which the lock of its first coin counts (`OPR-62`).
+    pub since: u64,
 }
 
 /// The eligible coins in batches, and how many coins are held back.
@@ -455,6 +457,7 @@ pub fn batches(
         let capped = 10 * u128::from(fee) > u128::from(sum);
         Batch {
             aside: capped || sum.saturating_sub(fee) < least,
+            since: coins.iter().map(|point| evidence.proofs[point].since).min().unwrap_or(0),
             coins,
             sum,
             fee,

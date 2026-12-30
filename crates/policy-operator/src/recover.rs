@@ -653,7 +653,7 @@ fn hundredths(part: u64, whole: u64) -> String {
     format!("{}.{:02}", value / 100, value % 100)
 }
 
-fn duration(secs: u64) -> String {
+pub(crate) fn duration(secs: u64) -> String {
     let (days, hours, minutes) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
     format!("{secs} s ({days} d {hours} h {minutes} min)")
 }

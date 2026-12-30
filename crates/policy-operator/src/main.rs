@@ -6,6 +6,7 @@ use policy_fed::PeerEndpoint;
 use policy_operator::delivery::Monotonic;
 use policy_operator::funding;
 use policy_operator::recover::{self, At};
+use policy_operator::refresh;
 use policy_operator::spend;
 use policy_operator::submit::Io;
 use policy_operator::watch::snapshot_vault;
@@ -71,6 +72,7 @@ fn usage() -> String {
            recover plan | recover finalize (see recover --help)\n  \
            spend plan | spend submit (see spend --help)\n  \
            freeze (see freeze --help)\n  \
+           refresh plan | refresh submit (see refresh --help)\n  \
            psbt-inspect <psbt_hex_file>\n  \
            watch <threshold> <peers> <descriptor-backup.json> [rpc_host rpc_cookie]\n  \
            status <peers>\n",
@@ -80,13 +82,13 @@ fn usage() -> String {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     let name = raw.first().and_then(|name| name.to_str()).unwrap_or_default();
-    if ["receive", "balance", "recover", "spend", "freeze"].contains(&name) {
+    if ["receive", "balance", "recover", "spend", "freeze", "refresh"].contains(&name) {
         // The dust check needs it, and nobody should have to know that in an emergency.
         std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
         let at = Arc::new(Mutex::new(At::Reading));
         // Nobody may take the end of a command that submits for a statement about the request, so it has
         // no handler (`OPR-51`).
-        let submits = name == "freeze" || (name == "spend" && raw.get(1).is_some_and(|arg| arg == "submit"));
+        let submits = name == "freeze" || raw.get(1).is_some_and(|arg| arg == "submit");
         if submits {
             // The PIN and the credential stay out of a dump, and out of reach of a debugger.
             use rustix::process::{set_dumpable_behavior, DumpableBehavior};
@@ -120,6 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 match name {
                     "spend" => spend::spend(args, &mut io),
+                    "refresh" => refresh::refresh(args, &mut io),
                     _ => spend::freeze(args, &mut io),
                 }
             }

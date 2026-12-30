@@ -208,7 +208,7 @@ pub(crate) fn approve(live: &Live, group: Group, io: &mut Io<'_>) -> Result<Appr
         primary = primary.or(Some(member.spend));
     }
     if !live.fits(wire[0].len(), wire.get(1).map(String::len)) {
-        return Err("the request would be larger than a guardian takes. Plan it over fewer coins".into());
+        return Err("the request would be larger than a guardian takes".into());
     }
     Ok(Approved {
         primary: primary.expect("a group has a member"),
@@ -404,4 +404,4 @@ pub(crate) fn settle(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

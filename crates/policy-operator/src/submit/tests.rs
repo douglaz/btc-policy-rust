@@ -6,6 +6,7 @@ use base64::Engine;
 use crate::copies::copies;
 use crate::delivery::tests::Held;
 use crate::recover::tests::{decode, serve, unsigned, Deposit, Fault, TIP, TO};
+use crate::refresh::refresh;
 use crate::rev5::{assemble, seal};
 use crate::spend::{freeze, spend};
 use policy_btc::psbt::PsbtV0;
@@ -23,16 +24,16 @@ const PIN: &str = "pin-5f1c-a77e";
 const OTHER_PIN: &str = "nip-e77a-c1f5";
 
 /// What one request was when a guardian had read it.
-struct Seen {
+pub(crate) struct Seen {
     node: usize,
-    body: Zeroizing<Vec<u8>>,
+    pub(crate) body: Zeroizing<Vec<u8>>,
     /// The record and the saved pair at that time.
     journal: String,
     saved: String,
 }
 
 /// The reply of one guardian to one request. Nothing closes the connection.
-type Answer = Box<dyn Fn(usize, &Request) -> Option<String> + Send>;
+pub(crate) type Answer = Box<dyn Fn(usize, &Request) -> Option<String> + Send>;
 
 pub(crate) struct Desk {
     pub(crate) folder: PathBuf,
@@ -40,11 +41,11 @@ pub(crate) struct Desk {
     coordinator: Arc<Key>,
     pub(crate) live: Live,
     core: String,
-    fault: Arc<Mutex<Fault>>,
+    pub(crate) fault: Arc<Mutex<Fault>>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     answer: Arc<Mutex<Answer>>,
-    seen: Arc<Mutex<Vec<Seen>>>,
-    clock: Held,
+    pub(crate) seen: Arc<Mutex<Vec<Seen>>>,
+    pub(crate) clock: Held,
 }
 
 impl Drop for Desk {
@@ -71,7 +72,7 @@ impl Write for Closing<'_> {
     }
 }
 
-fn accept(id: &str) -> Option<String> {
+pub(crate) fn accept(id: &str) -> Option<String> {
     let body = json!({"accepted": {"commitment_id": id, "first_seen": true}}).to_string();
     Some(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
 }
@@ -101,6 +102,12 @@ fn read_request(stream: &mut TcpStream) -> Option<Zeroizing<Vec<u8>>> {
 impl Desk {
     /// A vault of three guardians with a confirmed coin of each of these amounts.
     pub(crate) fn new(amounts: &[u64]) -> Self {
+        let coins: Vec<_> = amounts.iter().map(|amount| (*amount, TIP - 20)).collect();
+        Self::with(&coins, &|_| ())
+    }
+
+    /// The same with the height of each coin, for a ceremony that is changed first.
+    pub(crate) fn with(coins: &[(u64, u64)], change: &dyn Fn(&mut Value)) -> Self {
         let folder = std::env::temp_dir().join(format!("sub-{}", hex::encode(random::<8>().unwrap())));
         std::fs::create_dir(&folder).unwrap();
         let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
@@ -122,6 +129,7 @@ impl Desk {
         spec["policy"]["max_derivation_index"] = json!(1);
         spec["policy"]["escape_feerate_floor"] = json!(1);
         spec.as_object_mut().unwrap().remove("escape_operator");
+        change(&mut spec);
         let (input, out) = (folder.join("input.json"), folder.join("vault"));
         std::fs::write(&input, spec.to_string()).unwrap();
         assemble(&input, &out).unwrap();
@@ -140,7 +148,7 @@ impl Desk {
         secret("key", &digits);
 
         let script = live.checked.vault.script.script_pubkey.clone();
-        let deposits = amounts.iter().zip(1u8..).map(|(amount, salt)| {
+        let deposits = coins.iter().zip(1u8..).map(|((amount, height), salt)| {
             let mut input = TxInput::from_display_txid_hex(&hex::encode([salt; 32]), 0, 0).unwrap();
             input.witness = vec![vec![salt; 40]];
             let output = TxOut {
@@ -150,7 +158,7 @@ impl Desk {
             Deposit {
                 parent: BitcoinTx::new_v2(vec![input], vec![output], 0),
                 vout: 0,
-                height: TIP - 20,
+                height: *height,
             }
         });
         let none: Fault = Box::new(|_| None);
@@ -210,7 +218,7 @@ impl Desk {
     }
 
     /// The commitment that a guardian computes for a request.
-    fn id(live: &Live, request: &Request) -> String {
+    pub(crate) fn id(live: &Live, request: &Request) -> String {
         let vault = &live.checked.vault.script;
         let mut primary = Spend::decode(request.primary(), vault).unwrap();
         let raw = base64::engine::general_purpose::STANDARD.decode(request.primary()).unwrap();
@@ -235,11 +243,11 @@ impl Desk {
         });
     }
 
-    fn asked(&self, method: &str) -> usize {
+    pub(crate) fn asked(&self, method: &str) -> usize {
         self.calls.lock().unwrap().iter().filter(|(name, _)| name == method).count()
     }
 
-    fn run(&self, args: &[&str], typed: &str, closes: (&str, &str)) -> (u8, String, String) {
+    pub(crate) fn run(&self, args: &[&str], typed: &str, closes: (&str, &str)) -> (u8, String, String) {
         self.calls.lock().unwrap().clear();
         let (cookie, sealed) = (self.path("cookie"), self.live.folder.to_str().unwrap().to_owned());
         let shared = ["--sealed", &sealed, "--core", &self.core, "--core-auth", &cookie];
@@ -259,6 +267,7 @@ impl Desk {
         };
         let status = match args[0] {
             "freeze" => freeze(&given, &mut io),
+            "refresh" => refresh(&given, &mut io),
             _ => spend(&given, &mut io),
         };
         let text = |bytes| String::from_utf8(bytes).unwrap();

@@ -1,5 +1,5 @@
-//! The chain view of a Spend composition (`OPR-33`, `OPR-39`): every scanned coin read with the
-//! mempool included, and at most one resident parent, proved from its own witness.
+//! The chain view of a composition (`OPR-33`, `OPR-39`): every scanned coin read with the mempool
+//! included, and for a Spend at most one resident parent, proved from its own witness.
 
 use crate::inventory::{
     outpoint_order, split_outpoint, witnessed, Evidence, Inventory, Meter, Reader, Witnessed,
@@ -19,7 +19,7 @@ use std::rc::Rc;
 /// The confirmations from which a coinbase output can be spent.
 const MATURE: u64 = 100;
 
-/// Why no Spend is composed. The order is that of `OPR-39`: where two apply, the first is given.
+/// Why nothing is composed. The order is that of `OPR-39`: where two apply, the first is given.
 #[derive(Debug)]
 pub enum Refusal {
     Shape,
@@ -79,6 +79,7 @@ impl std::fmt::Display for Refusal {
             Self::Authority => write!(f, "unconfirmed vault authority not proved. {RECONCILE}"),
             Self::Inconsistent => f.write_str("unconfirmed vault evidence inconsistent"),
             Self::Unavailable => write!(f, "vault coin unavailable. {RECONCILE}"),
+            Self::Backend(step, error) if step.is_empty() => write!(f, "Bitcoin Core failed: {error}"),
             Self::Backend(step, error) => write!(f, "Bitcoin Core failed at {step}: {error}"),
             Self::Lookup(reason) => {
                 write!(f, "the spender lookup (gettxspendingprevout) is {reason}")
@@ -156,10 +157,20 @@ impl<B: Backend> Reader<'_, B> {
     /// The view that one Spend is composed from. The budgets of `OPR-84` hold in each bracket.
     pub fn view(&mut self, vault: &VaultScript) -> Result<View, Refusal> {
         self.meter = Some(Meter::default());
+        self.composed(vault, true)
+    }
+
+    /// The view that a Refresh is composed from. It takes no coin that is spent in the mempool, and it
+    /// holds no creating transaction, however many coins there are.
+    pub fn settled(&mut self, vault: &VaultScript) -> Result<View, Refusal> {
+        self.composed(vault, false)
+    }
+
+    fn composed(&mut self, vault: &VaultScript, pays: bool) -> Result<View, Refusal> {
         let found = self
             .begin()
             .map_err(Refusal::from)
-            .and_then(|()| self.accept(true, |reader, inventory| reader.look(vault, inventory)));
+            .and_then(|()| self.accept(true, |reader, inventory| reader.look(vault, inventory, pays)));
         let (inventory, found) = found.map_err(|refusal| self.named(refusal))?;
         let Found {
             evidence,
@@ -200,16 +211,17 @@ impl<B: Backend> Reader<'_, B> {
         }))
     }
 
-    /// The evidence of one bracket. Nothing if a read saw another tip.
+    /// The evidence of one bracket, for a Spend if it `pays`. Nothing if a read saw another tip.
     fn look(
         &mut self,
         vault: &VaultScript,
         inventory: &Inventory,
+        pays: bool,
     ) -> Result<Option<Found>, Refusal> {
         if inventory.coins.is_empty() {
             return Err(Refusal::Other("the vault holds no confirmed coin".into()));
         }
-        if inventory.coins.len() > Meter::ROWS {
+        if pays && inventory.coins.len() > Meter::ROWS {
             return Err(Refusal::Budget("1 024 confirmed coins at the vault address"));
         }
         let tip = &inventory.anchor.hash;
@@ -231,7 +243,7 @@ impl<B: Backend> Reader<'_, B> {
                 }
             }
         }
-        let evidence = match self.evidence(inventory, &|_| true) {
+        let evidence = match self.evidence(inventory, &|_| pays) {
             Ok(evidence) => evidence,
             Err(error) => {
                 faults.add(error.into());
@@ -243,7 +255,7 @@ impl<B: Backend> Reader<'_, B> {
                 evidence.proofs[*point].coinbase && confirmations(inventory, point) < MATURE
             });
         faults.check(
-            !immature.iter().any(|point| spent.contains(point)),
+            !immature.iter().any(|point| spent.contains(point)) && (pays || spent.is_empty()),
             Refusal::Unavailable,
         );
         faults.judge()?;
