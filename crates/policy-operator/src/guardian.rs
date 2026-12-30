@@ -240,6 +240,15 @@ mod tests {
         );
         assert_eq!(String::from_utf8(request).unwrap(), head);
 
+        // A peer that takes the connection and stays silent has got nothing of the request either.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let quiet = Guardians {
+            endpoints: vec![vec![silent.local_addr().unwrap().to_string()]],
+            dial: guardians.dial.clone(),
+        };
+        let soon = Instant::now() + Duration::from_millis(300);
+        assert!(matches!(quiet.exchange(0, 0, &call, soon), Exchange::NotSent));
+        assert!(Instant::now() >= soon, "it waited for the handshake");
         // No time and no connection are the same: nothing was sent.
         assert!(matches!(guardians.exchange(0, 2, &call, Instant::now()), Exchange::NotSent));
 

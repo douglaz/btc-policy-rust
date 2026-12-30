@@ -147,7 +147,8 @@ requirements:
       - credential-kept-during-the-offer
   - id: OPR-20
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
-    status: verified
+    status: partial
+    limits: test-sign reads the PSBTs that OPR-30 gives it, and not request.json
     implementation: crates/policy-btc/src/signer.rs
     tests:
       - crates/policy-btc/src/scripted/spend.rs
@@ -272,6 +273,7 @@ requirements:
     implementation: crates/policy-operator/src/delivery.rs
     tests:
       - crates/policy-operator/src/delivery/tests.rs
+      - crates/policy-operator/src/guardian.rs
       - crates/policy-operator/src/submit/tests.rs
       - crates/policy-node/src/rev5/runtime/drills/operator.rs
     controls:
