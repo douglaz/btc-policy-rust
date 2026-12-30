@@ -177,7 +177,7 @@ requirements:
   - id: SPN-23
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial
-    limits: the guardian records no refusals to replay; the equal work under the three PINs is not measured
+    limits: the pair is bound and the intent written after the chain preflight and not at gate 12, so the gate 16 cases of CNF-158 do not pass; the guardian records no refusals to replay; the equal work under the three PINs is not measured
     implementation: lean/PolicyCore/Revision5.lean
     theorems:
       - PolicyProofs.revision5_early_refusal_names_only_a_retained_pair

@@ -130,7 +130,7 @@ def Gate.stages : Gate → Bool
   | .violation .hotBudget | .velocity | .ledgerFull | .schedule | .identity | .capacity => true
   | _ => false
 
-/-- Gates 13, 14 and 16: they refuse a Spend before its commitments are looked up or computed. -/
+/-- Gates 13, 14 and 16: `SPN-5` has them refuse a Spend before gate 19 looks up its commitments. -/
 def Gate.precedesLookup : Gate → Bool
   | .lateExpiry | .lateHorizon | .pinBudget | .pin => true
   | _ => false
