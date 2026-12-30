@@ -59,16 +59,6 @@ def check_health(health, locked, wallet=None):
 
 
 node.check_health = check_health
-base_run = kit.run
-
-
-def confirmed_run(args, stdin=b"", **more):
-    """The Rust assembler asks its Operator whether a recovery timelock this short is meant."""
-    asked = [str(word) for word in args[1:3]] == ["ceremony", "assemble"]
-    return base_run(args, b"yes\n" if asked else stdin, **more)
-
-
-kit.run = confirmed_run
 
 
 def chain_sync(ports, rust):

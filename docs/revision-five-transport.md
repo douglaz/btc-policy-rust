@@ -295,8 +295,8 @@ The mixed regtest exercises two Rust and three pure-Lean guardians in each
 endpoint form. The routable run checks TLS negotiation, certificate bindings,
 route admission, and a confirmed spend relayed through the mixed federation.
 
-Use the built binaries from a separate Protocol v2 revision-five Lean
-reference checkout with F74 support. The harness also uses that checkout's
+Use the built binaries from a separate checkout of the Protocol v2 revision-five
+Lean reference at `3ec87f3` or later. The harness also uses that checkout's
 `tests/node` fixtures and Nix development environment. On Linux with user
 namespaces enabled, run both profiles from this repository:
 
