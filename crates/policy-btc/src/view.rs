@@ -9,7 +9,7 @@ use crate::rev5::backend_output;
 use crate::scan::{text, Backend};
 use crate::tx::SIGHASH_ALL;
 use crate::vault_script::VaultScript;
-use crate::{BtcError, OVER_CAP};
+use crate::{BtcError, OVER_CAP, SPENDER};
 use policy_crypto::rev5::verify;
 use policy_ffi::{bip143_digest, TxOut};
 use serde_json::{json, Value};
@@ -312,7 +312,7 @@ impl<B: Backend> Reader<'_, B> {
         let (txid, vout) = split_outpoint(point).ok_or(Refusal::Inconsistent)?;
         let options = json!({"mempool_only": true, "return_spending_tx": true});
         let params = json!([[{"txid": txid, "vout": vout}], options]);
-        let reply = self.ask("gettxspendingprevout", params);
+        let reply = self.ask(SPENDER, params);
         let reply = reply.map_err(|error| match error {
             BtcError::Budget(limit) => Refusal::Budget(limit),
             BtcError::Framing { reason, .. } if reason == OVER_CAP => Refusal::Lookup("over its limit"),

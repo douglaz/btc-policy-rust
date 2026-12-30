@@ -491,6 +491,14 @@ RUST_CONTROLS = [
         "amount::tests::an_amount_is_read_exactly_or_not_at_all",
     ),
     (
+        "spender-lookup-with-a-field-twice",
+        "policy-btc",
+        "policy-btc/src/lib.rs",
+        "            if lookup {\n",
+        "            if false && lookup {\n",
+        "tests::the_spender_lookup_has_each_field_once",
+    ),
+    (
         "operator-takes-a-reply-without-a-length",
         "policy-btc",
         "policy-btc/src/lib.rs",

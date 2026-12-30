@@ -23,9 +23,11 @@ requirements:
     implementation: crates/policy-btc/src/view.rs
     tests:
       - crates/policy-btc/src/amount.rs
+      - crates/policy-btc/src/lib.rs
       - crates/policy-btc/src/scripted/spend.rs
     controls:
       - amount-read-as-a-binary-fraction
+      - spender-lookup-with-a-field-twice
   - id: OPR-82
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial

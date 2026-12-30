@@ -23,6 +23,7 @@ pub mod view;
 pub mod wallet;
 
 use secret::{read_secret, Unread};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -43,6 +44,8 @@ const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
 const COOKIE_LIMIT: usize = 4_096;
 /// The id of every request that is not in a batch.
 const REQUEST_ID: &str = "btc-policy-rust";
+/// The one method whose reply has a closed shape (`OPR-32`).
+pub(crate) const SPENDER: &str = "gettxspendingprevout";
 /// Why a reply that crosses its cap is no answer (`OPR-50`).
 pub(crate) const OVER_CAP: &str = "RPC response exceeds bound";
 /// How Bitcoin Core's text begins when it lacks a block.
@@ -549,7 +552,8 @@ impl BitcoinRpcClient {
 
         if self.operator_framing {
             let limit = limit.min(OPERATOR_RESPONSE_BYTES);
-            return read_operator_reply(stream, limit, &self.received)
+            let lookup = request["method"] == SPENDER;
+            return read_operator_reply(stream, limit, lookup, &self.received)
                 .map_err(BtcError::in_own_words);
         }
 
@@ -696,6 +700,7 @@ impl Drop for Received {
 fn read_operator_reply(
     mut stream: Timed,
     cap: usize,
+    lookup: bool,
     received: &AtomicU64,
 ) -> Result<Value, BtcError> {
     let mut raw = Received(Vec::with_capacity(cap + 1));
@@ -753,9 +758,33 @@ fn read_operator_reply(
         None => Err(framing("no RPC content length")),
         Some(_) => {
             received.fetch_add(end as u64, Ordering::Relaxed);
-            rpc_result(status, body, Some(REQUEST_ID))
+            let result = rpc_result(status, body, Some(REQUEST_ID))?;
+            if lookup {
+                serde_json::from_slice::<Lookup>(body).map_err(|_| rev5::error("a malformed spender lookup"))?;
+            }
+            Ok(result)
         }
     }
+}
+
+/// The spender lookup, whose fields `OPR-32` lists. Only a reader of its fields sees one that is there
+/// twice, because a map keeps the last of them.
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct Lookup {
+    id: IgnoredAny,
+    error: Option<IgnoredAny>,
+    result: (Spender,),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct Spender {
+    txid: IgnoredAny,
+    vout: IgnoredAny,
+    spendingtxid: Option<IgnoredAny>,
+    spendingtx: Option<IgnoredAny>,
 }
 
 /// The status of a reply that ended with its stream, if its first line is one, and its body if the
@@ -1103,6 +1132,31 @@ mod tests {
                 reason: "RPC response exceeds bound"
             })
         );
+    }
+
+    #[test]
+    fn the_spender_lookup_has_each_field_once() {
+        let ask = |method: &str, body: String| {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let rpc = server(move |stream| stream.write_all(head.as_bytes()).unwrap());
+            rpc.for_operator().call(method, json!([]))
+        };
+        let end = r#","error":null,"id":"btc-policy-rust"}"#;
+        let coin = r#""txid":"aa","vout":1"#;
+        let spent = r#""spendingtxid":"bb","spendingtx":"00""#;
+        for (row, more, taken) in [
+            (format!("{{{coin}}}"), "", true),
+            (format!("{{{coin},{spent}}}"), "", true),
+            (format!("{{{coin},\"vout\":1}}"), "", false),
+            (format!("{{{coin},{spent},\"spendingtx\":\"01\"}}"), "", false),
+            (format!("{{{coin},{spent},\"spending\\u0074x\":\"01\"}}"), "", false),
+            (format!("{{{coin}}}"), r#","result":[]"#, false),
+        ] {
+            let reply = ask(SPENDER, format!("{{\"result\":[{row}]{more}{end}"));
+            assert_eq!(reply.is_ok(), taken, "{row}{more}: {reply:?}");
+        }
+        // The clause fixes no other shape.
+        assert!(ask("getmempoolinfo", format!("{{\"result\":{{\"a\":1,\"a\":1}}{end}")).is_ok());
     }
 
     #[test]
