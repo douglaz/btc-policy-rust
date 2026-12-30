@@ -1114,6 +1114,22 @@ RUST_CONTROLS = [
         "scripted::spend::a_view_that_is_not_proved_is_refused_with_the_first_reason_that_applies",
     ),
     (
+        "former-change-reported-for-one-block-more",
+        "policy-btc",
+        "policy-btc/src/compose.rs",
+        "view.confirmations(point) < 10 && left_change",
+        "view.confirmations(point) <= 10 && left_change",
+        "scripted::spend::the_change_of_one_proved_parent_is_spent_and_counted_once",
+    ),
+    (
+        "former-change-reported-for-one-block-less",
+        "policy-btc",
+        "policy-btc/src/compose.rs",
+        "view.confirmations(point) < 10 && left_change",
+        "view.confirmations(point) < 9 && left_change",
+        "scripted::spend::the_change_of_one_proved_parent_is_spent_and_counted_once",
+    ),
+    (
         "plan-over-a-coin-that-is-gone",
         "policy-btc",
         "policy-btc/src/view.rs",

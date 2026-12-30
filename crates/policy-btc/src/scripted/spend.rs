@@ -297,11 +297,20 @@ fn the_change_of_one_proved_parent_is_spent_and_counted_once() {
     desk.world.mine(&OTHER, vec![parent]);
     let view = desk.view().unwrap();
     assert!(view.pending.is_none() && view.live.contains(&change));
-    // Left out, it is reported while a guardian may still count its Escape.
-    let small = Fees { estimate: Some(1_000), ..FEES };
-    let narrow = |hot: usize, _: usize| hot < 1_000;
-    let pair = desk.spend_within(20_000, small, &narrow);
-    assert!(pair.is_err() || pair.unwrap().facts.left.0 == 1);
+    // Left out, it is reported until its tenth confirmation, because a guardian may still count its Escape.
+    let larger = desk.fund(&[(5_000_000, 0)]);
+    let one = compose::wire_length(&desk.vault.script, 1, &[&ESCAPE]);
+    let left_out = || {
+        let pair = desk.spend_within(50_000, FEES, &|_, escape| escape <= one).unwrap();
+        assert_eq!(inputs(&pair.group.0[0].spend.tx), larger);
+        assert_eq!(pair.facts.left.0, 2, "the change and a coin that no payment made");
+        (desk.view().unwrap().confirmations(&change), pair.facts.former)
+    };
+    assert_eq!(left_out(), (2, true));
+    (0..7).for_each(|_| drop(desk.world.mine(&OTHER, vec![])));
+    assert_eq!(left_out(), (9, true));
+    desk.world.mine(&OTHER, vec![]);
+    assert_eq!(left_out(), (10, false));
 }
 
 /// The answer that a fault gives in place of the backend's own, if it gives any.
