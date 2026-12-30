@@ -115,9 +115,15 @@ pub fn run(
     err: &mut dyn Write,
     at: &dyn Fn(At),
 ) -> u8 {
-    let written = match command(args, out, err, at) {
+    let result = command(args, out, err, at);
+    status(result, USAGE, err)
+}
+
+/// The exit status of a command (`OPR-4`). It says why the command stopped.
+pub(crate) fn status(result: Result<(), Stop>, usage: &str, err: &mut dyn Write) -> u8 {
+    let written = match result {
         Ok(()) => return 0,
-        Err(Stop::Usage(reason)) => (2, write!(err, "{reason}\n{USAGE}")),
+        Err(Stop::Usage(reason)) => (2, write!(err, "{reason}\n{usage}")),
         Err(Stop::Refused(reason)) => (1, writeln!(err, "refused: {reason}")),
     };
     // There is nowhere left to report that standard error is closed.
@@ -144,26 +150,14 @@ fn command(
         _ => return Err(usage("recover is `recover plan` or `recover finalize`")),
     };
     let own: &[&str] = if plan {
-        &["--to", "--coin", "--fee"]
+        &["--out", "--to", "--coin", "--fee"]
     } else {
-        &["--psbt", "--broadcast"]
+        &["--out", "--psbt", "--broadcast"]
     };
-    let args = Args::read(rest, own)?;
-    let source = match (args.path("--sealed"), args.path("--backup")) {
-        (Some(folder), None) => Source::Sealed(folder),
-        (None, Some(file)) => Source::Backup(file),
-        _ => return Err(usage("give either --sealed or --backup")),
-    };
-    let core = args.need("--core")?;
-    let core = core
-        .to_str()
-        .and_then(|text| text.parse::<SocketAddr>().ok())
-        .filter(|address| address.port() != 0)
-        .ok_or_else(|| usage("--core is IP:PORT, or [IP]:PORT for IPv6"))?;
+    let args = Args::read(rest, &[&CHAIN[..], own].concat())?;
     let shared = Shared {
-        source,
-        core,
-        cookie: args.need("--core-auth")?.into(),
+        source: args.source()?,
+        core: args.core()?,
         file: args.need("--out")?.into(),
     };
     if plan {
@@ -206,16 +200,18 @@ fn outpoint(text: &str) -> Option<String> {
     hexadecimal.then(|| format!("{}:{vout}", txid.to_ascii_lowercase()))
 }
 
-struct Args<'a>(Vec<(&'static str, &'a OsString)>);
+/// The arguments of a command that reads a vault's coins.
+pub(crate) const CHAIN: [&str; 4] = ["--sealed", "--backup", "--core", "--core-auth"];
+
+pub(crate) struct Args<'a>(Vec<(&'static str, &'a OsString)>);
 
 impl<'a> Args<'a> {
-    fn read(args: &'a [OsString], own: &[&'static str]) -> Result<Self, Stop> {
-        const SHARED: [&str; 5] = ["--sealed", "--backup", "--core", "--core-auth", "--out"];
+    pub(crate) fn read(args: &'a [OsString], known: &[&'static str]) -> Result<Self, Stop> {
         let mut read: Vec<(&str, &OsString)> = Vec::new();
         for pair in args.chunks(2) {
-            let known = SHARED.iter().chain(own).find(|name| pair[0] == **name);
+            let name = known.iter().find(|name| pair[0] == **name);
             // The argument is not repeated: it may hold any bytes.
-            let name = *known.ok_or_else(|| Stop::Usage("unknown argument".into()))?;
+            let name = *name.ok_or_else(|| Stop::Usage("unknown argument".into()))?;
             let [_, value] = pair else {
                 return Err(Stop::Usage(format!("{name} needs a value")));
             };
@@ -233,7 +229,7 @@ impl<'a> Args<'a> {
             .map(|(_, value)| *value)
     }
 
-    fn need(&self, name: &'static str) -> Result<&'a OsString, Stop> {
+    pub(crate) fn need(&self, name: &'static str) -> Result<&'a OsString, Stop> {
         let missing = || Stop::Usage(format!("{name} is missing"));
         self.all(name).next().ok_or_else(missing)
     }
@@ -241,30 +237,48 @@ impl<'a> Args<'a> {
     fn path(&self, name: &'static str) -> Option<PathBuf> {
         self.all(name).next().map(PathBuf::from)
     }
+
+    pub(crate) fn source(&self) -> Result<Source, Stop> {
+        match (self.path("--sealed"), self.path("--backup")) {
+            (Some(folder), None) => Ok(Source::Sealed(folder)),
+            (None, Some(file)) => Ok(Source::Backup(file)),
+            _ => Err(Stop::Usage("give either --sealed or --backup".into())),
+        }
+    }
+
+    pub(crate) fn core(&self) -> Result<Core, Stop> {
+        let address = self.need("--core")?.to_str();
+        let address = address
+            .and_then(|text| text.parse::<SocketAddr>().ok())
+            .filter(|address| address.port() != 0)
+            .ok_or_else(|| Stop::Usage("--core is IP:PORT, or [IP]:PORT for IPv6".into()))?;
+        let cookie = self.need("--core-auth")?.into();
+        Ok(Core { address, cookie })
+    }
 }
 
 /// Write to one of the command's streams. A lost line is a failure (`OPR-4`).
-fn say(stream: &mut dyn Write, text: &str) -> Result<(), Stop> {
+pub(crate) fn say(stream: &mut dyn Write, text: &str) -> Result<(), Stop> {
     let written = stream.write_all(text.as_bytes());
     let written = written.and_then(|()| stream.flush());
     written.map_err(|err| Stop::Refused(format!("the output cannot be written: {err}")))
 }
 
-enum Source {
+pub(crate) enum Source {
     Sealed(PathBuf),
     Backup(PathBuf),
 }
 
 /// What Recovery needs from the cold artifacts.
-struct Cold {
-    vault: Vault,
-    network: String,
+pub(crate) struct Cold {
+    pub(crate) vault: Vault,
+    pub(crate) network: String,
     /// What is wrong with the artifacts and does not stand in the way.
-    warning: String,
+    pub(crate) warning: String,
 }
 
 impl Source {
-    fn read(&self) -> Result<Cold, String> {
+    pub(crate) fn read(&self) -> Result<Cold, String> {
         let (descriptor, network, warning) = match self {
             Self::Backup(file) => {
                 let backup = read_backup(file)?;
@@ -361,8 +375,8 @@ impl Maturity {
     }
 }
 
-struct Chain {
-    inventory: Inventory,
+pub(crate) struct Chain {
+    pub(crate) inventory: Inventory,
     evidence: Evidence,
     /// How long the vault's lock lasts, in seconds.
     lasts: u64,
@@ -387,7 +401,7 @@ impl Chain {
 
     /// One line for each coin of the vault, and the earliest maturity of them all. `cost` is that of
     /// one input, if it is known.
-    fn report(&self, spent: &BTreeSet<String>, cost: Option<u64>) -> String {
+    pub(crate) fn report(&self, spent: &BTreeSet<String>, cost: Option<u64>) -> String {
         let mut text = format!(
             "tip: height {}, median time past {}\n",
             self.inventory.anchor.height, self.evidence.time
@@ -649,18 +663,25 @@ fn describe(tx: &BitcoinTx, payment: &Payment, cold: &Cold) -> String {
     )
 }
 
+/// The Operator's own Bitcoin Core.
+pub(crate) struct Core {
+    address: SocketAddr,
+    cookie: PathBuf,
+}
+
+impl Core {
+    pub(crate) fn client(&self) -> BitcoinRpcClient {
+        BitcoinRpcClient::with_cookie_file(self.address, &self.cookie)
+    }
+}
+
 struct Shared {
     source: Source,
-    core: SocketAddr,
-    cookie: PathBuf,
+    core: Core,
     file: PathBuf,
 }
 
 impl Shared {
-    fn client(&self) -> BitcoinRpcClient {
-        BitcoinRpcClient::with_cookie_file(self.core, &self.cookie)
-    }
-
     /// Refuse a used path before a scan that can take hours. The file is still created exclusively.
     fn refuse_used_path(&self) -> Result<(), Stop> {
         let parent = self.file.parent().filter(|path| !path.as_os_str().is_empty());
@@ -691,7 +712,7 @@ impl Shared {
         say(err, &cold.warning)?;
         let script = script_of(to, &cold.network)?;
         self.refuse_used_path()?;
-        let (chain, fees) = read_chain(&self.client(), &cold, err, at, |reader| {
+        let (chain, fees) = read_chain(&self.core.client(), &cold, err, at, |reader| {
             let keep = |point: &str| chosen.is_empty() || chosen.contains(point);
             let found = reader.prove(&keep)?;
             Ok((found, reader.fees()))
@@ -795,11 +816,11 @@ impl Shared {
             .vault
             .finalize_recovery(&bytes)
             .map_err(|reason| format!("the PSBT is not a signed Recovery of this vault: {reason}"))?;
-        let chain = read_chain(&self.client(), &cold, err, at, |reader| {
+        let chain = read_chain(&self.core.client(), &cold, err, at, |reader| {
             reader.prove(&|_| false).map(|found| (found, ()))
         })?
         .0;
-        let sender = Sender(self.client());
+        let sender = Sender(self.core.client());
         let txid = signed.tx.txid_display_hex();
         let raw = hex::encode(signed.tx.serialize_wire());
         let report = describe(&signed.tx, &signed.payment, &cold);
@@ -855,7 +876,7 @@ fn already(blocks: u64) -> String {
 }
 
 /// Read the vault's coins with their evidence, and what else belongs to the same run.
-fn read_chain<T>(
+pub(crate) fn read_chain<T>(
     client: &BitcoinRpcClient,
     cold: &Cold,
     err: &mut dyn Write,
