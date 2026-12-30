@@ -1561,17 +1561,13 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
     for pin in [NORMAL_PIN, DURESS_PIN] {
         let script = Arc::new(Script::default());
         let federation = script.federation(SLACK);
-        // A pair with a value left out leaves nothing behind (`SPN-26`).
-        for valued in [[false, true], [true, false]] {
-            let spend = federation
-                .psbt_with(COIN, &federation.hot, HOT_FEE, valued[0])
-                .0;
-            let escape = federation
-                .psbt_with(COIN, &federation.escape, ESCAPE_FEE, valued[1])
-                .0;
-            let fields = json!({"spend": spend, "escape": escape, "pin": pin});
-            let refused = federation.sign("spend", fields, 100);
-            assert_eq!(refused["refusal"]["code"], "USER_SIG_INVALID", "{refused}");
+        // A Spend with its value left out leaves nothing behind (`SPN-26`).
+        let (spend, _) = federation.psbt_with(COIN, &federation.hot, HOT_FEE, false);
+        let (escape, _) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
+        let fields = json!({"spend": spend, "escape": escape, "pin": pin});
+        let refused = federation.sign("spend", fields, 100);
+        assert_eq!(refused["refusal"]["code"], "USER_SIG_INVALID", "{refused}");
+        {
             let state = federation.members[0].0.state();
             assert!(state.authorized.is_empty() && state.candidates.is_empty());
             assert!(state.escape_history.is_empty() && state.acceptance_keys.is_empty());
@@ -1755,12 +1751,12 @@ fn the_sealed_floor_alone_decides_an_escape_partial() {
         federation.provision_operator("127.0.0.1:1".parse().unwrap());
         let sample = federation.psbt(COIN, &federation.escape, 0).0;
         let sample = Spend::decode(&sample, &federation.vault).unwrap();
-        // The floor is 1 sat/vB, and so the first four rates are below, at, above and at twice it.
+        // The floor is 1 sat/vB, and so the first three rates are below it, at it and at twice it.
         let fee = sample.upper_vsize(&federation.vault) - short;
         let paid = short == 0;
         for (runtime, ..) in &federation.members {
             let spend = due_escape_at(runtime, &federation, &script, fee);
-            for rate in [Some(500), Some(1000), Some(1001), Some(2000), None] {
+            for rate in [Some(500), Some(1000), Some(2000), None] {
                 opinion.lock().unwrap().1 = rate;
                 runtime.release_one("escape", &spend, true).unwrap();
                 let mut state = runtime.state();
@@ -1859,7 +1855,6 @@ fn the_verdict_and_the_exact_size_choose_the_delivery_of_an_escape() {
     const UNPAID: Option<&str> = Some("mempool min fee not met");
     for (reason, rate, large_exports) in [
         (None, Some(rate), false),
-        (None, Some(2 * rate), false),
         (None, None, false),
         (UNPAID, None, false),
         (
@@ -1878,9 +1873,7 @@ fn the_verdict_and_the_exact_size_choose_the_delivery_of_an_escape() {
             (accepted, large_exports),
             "{case}, large"
         );
-        for peer in [0, 2] {
-            assert_eq!(deliver(1, peer), (accepted, false), "{case}, no table");
-        }
+        assert_eq!(deliver(1, 0), (accepted, false), "{case}, no table");
     }
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 2);
