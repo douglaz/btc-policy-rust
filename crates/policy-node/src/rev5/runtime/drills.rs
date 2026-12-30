@@ -1873,7 +1873,9 @@ fn the_verdict_and_the_exact_size_choose_the_delivery_of_an_escape() {
             (accepted, large_exports),
             "{case}, large"
         );
-        assert_eq!(deliver(1, 0), (accepted, false), "{case}, no table");
+        // The quorum that the first guardian exports, completed at the one of the two without the table.
+        let other = usize::from(peers[1]);
+        assert_eq!(deliver(other, 0), (accepted, false), "{case}, no table");
     }
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 2);
