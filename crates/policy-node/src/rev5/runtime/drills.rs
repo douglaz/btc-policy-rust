@@ -1645,6 +1645,8 @@ fn a_selected_escape_stays_in_the_protected_value_after_its_coin_is_spent() {
 
 #[test]
 fn both_pin_paths_retain_the_same_escape_material_slot() {
+    // No time of this test may reach `T`.
+    LONGER.set(1000);
     for pin in [NORMAL_PIN, DURESS_PIN] {
         let script = Arc::new(Script::default());
         let federation = script.federation(SLACK);
@@ -1652,7 +1654,7 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
         let (spend, _) = federation.psbt_with(COIN, &federation.hot, HOT_FEE, false);
         let (escape, _) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
         let fields = json!({"spend": spend, "escape": escape, "pin": pin});
-        let refused = federation.sign("spend", fields, 100);
+        let refused = federation.sign("spend", fields, 100 + LONGER.get());
         assert_eq!(refused["refusal"]["code"], "USER_SIG_INVALID", "{refused}");
         {
             let state = federation.members[0].0.state();
@@ -1671,8 +1673,7 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
                 .find(|(_, slot)| slot.spend.tx.txid_display_hex() == txid)
                 .expect("the accepted Escape has a retained slot");
             assert_eq!(slot.grounded, confirmed);
-            let locked = state.locked.load(Ordering::Acquire);
-            assert!(locked || !slot.selected, "only Lockdown selects");
+            assert!(!slot.selected, "only Lockdown selects");
             assert_eq!(state.escape_history.iter().count(), 2 - usize::from(confirmed));
         }
     }
