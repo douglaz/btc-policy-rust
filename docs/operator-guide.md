@@ -34,6 +34,16 @@ cache without its wallet after disconnecting up to 100 blocks when Core has thei
 original prevouts. Escape coverage uses two agreeing collections of named data
 and retained inputs. Those samples can miss intervening changes.
 
+An Escape must move at least `escape_coverage_pct` percent of the whole vault, counted when it is
+sent. A guardian accepts a request whose Escape covers that share of the request's own coins, and
+it cannot tell you then that the vault holds more. So an Escape over a part of the coins is accepted,
+but it is not sent if the coins left out are worth too much. A deposit that confirms after signing
+has the same effect: at 95 percent, one of about a nineteenth of the vault's value is enough, and at
+100 percent any deposit is, even dust from a stranger. In both cases a Duress PIN still brings
+Lockdown and stops every Hot spend, the guardian prints that the Escape covers too little, and the
+coins stay in the vault until the recovery keys can move them. Let every Escape spend all the coins
+of the vault, seal a percentage below 100, and make a new request after each deposit.
+
 With a Bitcoin Core address and cookie file, `watch` also counts the vault's confirmed coins:
 
 - It runs one full scan inside the command, which can take hours on a public chain. Progress goes to stderr. If another program's scan is running, it waits for that scan first.

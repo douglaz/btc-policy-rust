@@ -96,6 +96,22 @@ RUST_CONTROLS = [
         "rev5::runtime::view::tests::a_write_beside_a_snapshot_copies_a_small_part_of_a_full_history",
     ),
     (
+        "escape-change-counted-beside-its-coin",
+        "policy-node",
+        "policy-node/src/rev5/runtime/view.rs",
+        "                live.remove(&point);\n",
+        "",
+        "rev5::runtime::drills::a_selected_escape_stays_in_the_protected_value_after_its_coin_is_spent",
+    ),
+    (
+        "unconfirmed-escape-value-taken-as-evidence",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "*grounded = coins.iter().all(|coin| coin.output.is_some());",
+        "*grounded = coins.iter().all(|_| true);",
+        "rev5::runtime::drills::both_pin_paths_retain_the_same_escape_material_slot",
+    ),
+    (
         "arm-hook-finds-no-pair",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
@@ -120,13 +136,14 @@ RUST_CONTROLS = [
         "                    EscapeMaterial {\n"
         "                        spend: Arc::clone(&escape.spend),\n"
         "                        selected: false,\n"
+        "                        grounded: package.grounded,\n"
         "                    },\n"
         "                );",
         "                let pin = self.held.pins.classify(req.pin().as_bytes())?;\n"
         "                if matches!(pin, PinVerdict::Duress) {\n"
         "                    state.escape_history.insert(\n"
         "                        command.escape.clone(),\n"
-        "                        EscapeMaterial { spend: Arc::clone(&escape.spend), selected: false },\n"
+        "                        EscapeMaterial { spend: Arc::clone(&escape.spend), selected: false, grounded: package.grounded },\n"
         "                    );\n"
         "                }",
         "rev5::runtime::drills::both_pin_paths_retain_the_same_escape_material_slot",

@@ -236,6 +236,8 @@ pub(super) struct EscapeMaterial {
     pub(super) spend: Arc<Spend>,
     /// Set once the policy core finds this Escape due: under Lockdown, and inside its window.
     pub(super) selected: bool,
+    /// The chain confirmed the value of every input before this Escape was accepted.
+    pub(super) grounded: bool,
 }
 
 /// Discover the needed keys before taking the two compared collections. Once pinned, any
@@ -612,14 +614,16 @@ fn protected_value(pinned: &Pinned, cache: &Cache, reads: &Reads, vault: &[u8]) 
             live.insert(point, coin.output.amount);
         }
     }
-    let selected = pinned
-        .escape_history
-        .iter()
-        .filter(|(_, material)| material.selected)
-        .map(|(_, material)| &material.spend);
-    for spend in std::iter::once(&pinned.target).chain(selected) {
+    let selected = || {
+        let rows = pinned.escape_history.iter().map(|(_, material)| material);
+        rows.filter(|material| material.selected)
+    };
+    let mut counted = BTreeSet::new();
+    let escapes = selected().map(|material| &material.spend);
+    for spend in std::iter::once(&pinned.target).chain(escapes) {
         for (input, claimed) in spend.tx.inputs.iter().zip(&spend.prevouts) {
             let point = Point::input(input);
+            counted.insert(point.clone());
             if cache
                 .coins
                 .get(&point.key())
@@ -631,6 +635,17 @@ fn protected_value(pinned: &Pinned, cache: &Cache, reads: &Reads, vault: &[u8]) 
                 return Err(
                     "retained Escape value contradicts grounded or retained evidence".into(),
                 );
+            }
+        }
+    }
+    // `X_e` of `DUR-22`: the inputs of a selected Escape already count for what it pays back to the
+    // vault. A coin that a counted Escape spends stays.
+    for material in selected().filter(|material| material.grounded) {
+        let txid = material.spend.tx.txid_display_hex();
+        for index in 0..material.spend.tx.outputs.len() {
+            let point = Point(txid.clone(), index as u32);
+            if !counted.contains(&point) {
+                live.remove(&point);
             }
         }
     }

@@ -931,6 +931,7 @@ fn check_escape_pass(extra_due: bool) {
         let material = EscapeMaterial {
             spend: Arc::clone(&candidate.spend),
             selected: false,
+            grounded: true,
         };
         state.escape_history.insert(id.into(), material);
         state.candidates.insert(id.into(), candidate);
@@ -1436,6 +1437,9 @@ enum Drift {
     Tip,
     /// Another accepted Escape whose coin is already spent, and whether the core selected it.
     Retained(bool),
+    /// A selected Escape that paid part of its coin back to the vault, and whether the chain had
+    /// confirmed that coin.
+    Change(bool),
 }
 
 fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
@@ -1446,6 +1450,10 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
     let weak = Arc::clone(&active);
     let authorized = Arc::new(Mutex::new(String::new()));
     let known = Arc::clone(&authorized);
+    let paid_back = match drift {
+        Drift::Change(_) => 300_000,
+        _ => 2000,
+    };
     let changed = AtomicBool::new(false);
     let reads = AtomicU64::new(0);
     let sequence = AtomicU64::new(0);
@@ -1485,7 +1493,7 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
             "gettxout" => {
                 let (source, amount, depth) =
                     if params[0].as_str() == Some(known.lock().unwrap().as_str()) {
-                        (ObservedCoin::Authorized, 0.00002, 0)
+                        (ObservedCoin::Authorized, paid_back as f64 / 1e8, 0)
                     } else if params[1] == 1 {
                         (ObservedCoin::Cached, 0.00001, 1)
                     } else {
@@ -1529,7 +1537,8 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
     let federation = Federation::prepared(rpc, 2, SLACK);
     let runtime = &federation.members[0].0;
     let spend = due_escape(&federation, &script);
-    let (parent, txid) = federation.psbt((COIN.0, 2, 2100), &federation.vault.script_pubkey, 100);
+    let coin = (COIN.0, 2, paid_back + 100);
+    let (parent, txid) = federation.psbt(coin, &federation.vault.script_pubkey, 100);
     *authorized.lock().unwrap() = txid;
     let parent = Spend::decode(&parent, &federation.vault).unwrap();
     let parent = Candidate::new(parent, wall() + 300, false, 0);
@@ -1538,7 +1547,20 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
         let other = federation.psbt((COIN.0, 3, COIN.2), &federation.escape, ESCAPE_FEE);
         let spend = Arc::new(Spend::decode(&other.0, &federation.vault).unwrap());
         let mut state = runtime.state();
-        let material = EscapeMaterial { spend, selected };
+        let material = EscapeMaterial {
+            spend,
+            selected,
+            grounded: true,
+        };
+        state.escape_history.insert("other".into(), material);
+    }
+    if let Drift::Change(grounded) = drift {
+        let material = EscapeMaterial {
+            spend: Arc::clone(&parent.spend),
+            selected: true,
+            grounded,
+        };
+        let mut state = runtime.state();
         state.escape_history.insert("other".into(), material);
     }
     *active.lock().unwrap() = Arc::downgrade(runtime);
@@ -1550,7 +1572,8 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
     );
     // Only a coverage that falls short is told. The backend has refused nothing.
     let told = !runtime.state().candidates["escape"].refusals.is_empty();
-    assert_eq!(told, drift == Drift::Retained(true), "{drift:?}");
+    let short = matches!(drift, Drift::Retained(true) | Drift::Change(false));
+    assert_eq!(told, short, "{drift:?}");
     let released = runtime.state().candidates["escape"].released;
     let sent = script.count("sendrawtransaction") == 1;
     (
@@ -1573,6 +1596,11 @@ fn a_selected_escape_stays_in_the_protected_value_after_its_coin_is_spent() {
     assert!(released && sent);
     let (_, released, sent) = scripted_view(0, Drift::Retained(true));
     assert!(!released && !sent);
+    // What it paid back to the vault counts once, with its coin, if the value of that is known.
+    for grounded in [true, false] {
+        let (_, released, sent) = scripted_view(0, Drift::Change(grounded));
+        assert_eq!((released, sent), (grounded, grounded));
+    }
 }
 
 #[test]
@@ -1592,16 +1620,21 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
             assert!(state.escape_history.iter().next().is_none());
             assert!(state.acceptance_keys.is_empty());
         }
-        let txid = federation.submit(COIN, pin);
-        let state = federation.members[0].0.state();
-        let mut materials = state.escape_history.iter();
-        let (_, slot) = materials
-            .next()
-            .expect("the accepted Escape has a retained slot");
-        assert_eq!(slot.spend.tx.txid_display_hex(), txid);
-        let locked = state.locked.load(Ordering::Acquire);
-        assert!(locked || !slot.selected, "only Lockdown selects");
-        assert!(materials.next().is_none());
+        // `DUR-22`: only a value that the chain confirmed is evidence later on.
+        for confirmed in [true, false] {
+            script.pooled.store(!confirmed, Ordering::SeqCst);
+            let txid = federation.submit((COIN.0, u32::from(confirmed), COIN.2), pin);
+            let state = federation.members[0].0.state();
+            let (_, slot) = state
+                .escape_history
+                .iter()
+                .find(|(_, slot)| slot.spend.tx.txid_display_hex() == txid)
+                .expect("the accepted Escape has a retained slot");
+            assert_eq!(slot.grounded, confirmed);
+            let locked = state.locked.load(Ordering::Acquire);
+            assert!(locked || !slot.selected, "only Lockdown selects");
+            assert_eq!(state.escape_history.iter().count(), 2 - usize::from(confirmed));
+        }
     }
 }
 

@@ -1076,6 +1076,7 @@ impl Runtime {
                     EscapeMaterial {
                         spend: Arc::clone(&escape.spend),
                         selected: false,
+                        grounded: package.grounded,
                     },
                 );
                 state.candidates.insert(command.escape.clone(), escape);
@@ -1113,6 +1114,7 @@ impl Runtime {
             primary_faults: vec![],
             escape_faults: vec![],
             young: vec![],
+            grounded: false,
         };
         let commitment = |spend: &Spend| {
             hex::encode(spend.commitment(&self.checked.wallet, req.expiry(), req.policy_version()))
@@ -1123,6 +1125,7 @@ impl Runtime {
             primary_faults,
             escape_faults,
             young,
+            grounded,
         } = &mut package;
         command.id = commitment(primary);
         command.coins = outpoints(primary);
@@ -1184,6 +1187,7 @@ impl Runtime {
         command.late = verdict.late.map(|finding| finding.violation);
         *primary_faults = verdict.early.map_or_else(Vec::new, |finding| finding.items);
         if let (Some(escape), Some(coins)) = (escape, escape_coins) {
+            *grounded = coins.iter().all(|coin| coin.output.is_some());
             let verdict = escape.check(Role::Escape, &rules, &coins);
             let capped = verdict.hot_charge > self.manifest.hot_max_per_tx;
             command.escape_violation = verdict
@@ -1417,6 +1421,8 @@ struct Package {
     primary_faults: Vec<Item>,
     escape_faults: Vec<Item>,
     young: Vec<Item>,
+    /// The chain confirmed the value of every Escape input.
+    grounded: bool,
 }
 
 impl Package {

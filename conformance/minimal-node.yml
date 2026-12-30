@@ -217,6 +217,16 @@ requirements:
       - refused-request-gives-its-charge-back
       - request-charged-without-its-own-bytes
       - whole-history-copied-for-one-write
+  - id: DUR-22
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: partial
+    limits: no record is retired or excluded by a proof, so a selected Escape counts for the life of the process; what it paid back to the vault is left out only if the chain had confirmed all its coins at admission
+    implementation: crates/policy-node/src/rev5/runtime/view.rs
+    tests:
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - escape-change-counted-beside-its-coin
+      - unconfirmed-escape-value-taken-as-evidence
   - id: STO-14
     status: verified
     implementation: crates/policy-node/src/rev5/runtime/duties.rs
