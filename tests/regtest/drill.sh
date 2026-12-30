@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 export LEAN_ABORT_ON_PANIC=1
 
-echo "=== [1/3] Operator ceremony, backup verification and watch ==="
+echo "=== [1/3] The operator's program ==="
 cargo test -p policy-operator --locked
 
 export BTC_POLICY_REGTEST_BITCOIND=1

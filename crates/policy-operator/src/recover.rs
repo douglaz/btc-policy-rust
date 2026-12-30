@@ -228,14 +228,24 @@ impl<'a> Args<'a> {
         known: &[&'static str],
         repeats: &str,
     ) -> Result<Self, Stop> {
+        Self::read_with(args, known, repeats, &[])
+    }
+
+    /// The same with `flags`, which take no value.
+    pub(crate) fn read_with(
+        args: &'a [OsString],
+        known: &[&'static str],
+        repeats: &str,
+        flags: &[&'static str],
+    ) -> Result<Self, Stop> {
         let mut read: Vec<(&str, &OsString)> = Vec::new();
-        for pair in args.chunks(2) {
-            let name = known.iter().find(|name| pair[0] == **name);
+        let mut rest = args.iter();
+        while let Some(given) = rest.next() {
+            let name = known.iter().chain(flags).find(|name| given == **name);
             // The argument is not repeated: it may hold any bytes.
             let name = *name.ok_or_else(|| Stop::Usage("unknown argument".into()))?;
-            let [_, value] = pair else {
-                return Err(Stop::Usage(format!("{name} needs a value")));
-            };
+            let value = if flags.contains(&name) { Some(given) } else { rest.next() };
+            let value = value.ok_or_else(|| Stop::Usage(format!("{name} needs a value")))?;
             if name != repeats && read.iter().any(|(seen, _)| *seen == name) {
                 return Err(Stop::Usage(format!("{name} is given twice")));
             }
@@ -492,6 +502,22 @@ impl Chain {
             text += &format!("earliest maturity: median time past {}, {when}\n", first.due);
         }
         text
+    }
+
+    /// The two thresholds of `OPR-63`, as fractions of this vault's own lock, by the coin that is nearest to its
+    /// maturity.
+    pub(crate) fn nag(&self) -> Option<String> {
+        let wait = self.inventory.coins.keys().map(|point| self.maturity(point).wait).min()?;
+        let (past, lasts) = (u128::from(self.lasts.saturating_sub(wait)), u128::from(self.lasts));
+        let share = match () {
+            () if 6 * past >= 5 * lasts => "5/6",
+            () if 3 * past >= 2 * lasts => "2/3",
+            () => return None,
+        };
+        Some(format!(
+            "WARNING: a coin is past {share} of the vault's timelock. Once the lock has run out, two recovery keys \
+             can spend it. Refresh the vault\n"
+        ))
     }
 
     /// Why the network would reject the attempt as premature, if it would (`OPR-72`).

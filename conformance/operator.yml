@@ -3,15 +3,15 @@ spec_commit: 4874f9fdc192a111b008133ea25958b1633aa8c0
 target: btc-policy-operator-rs
 requirements:
   - id: OPR-50
-    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: partial
-    limits: backend exchanges only; the full UTXO-set scan of watch, balance and recover is the only long call
+    limits: backend exchanges only; the full UTXO-set scan is the only long call
     implementation: crates/policy-btc/src/lib.rs
     tests:
       - crates/policy-btc/src/lib.rs
       - crates/policy-node/src/rev5/runtime/drills.rs
       - crates/policy-btc/src/scripted.rs
-      - crates/policy-operator/tests/watch.rs
+      - crates/policy-operator/tests/interrupt.rs
     controls:
       - operator-uses-the-guardians-framing
       - operator-takes-a-reply-without-a-length
@@ -41,9 +41,8 @@ requirements:
       - plan-over-a-coin-that-is-gone
       - any-failure-is-no-fee-estimate
   - id: OPR-82
-    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
-    status: partial
-    limits: watch has no evidence for single coins; recover and balance have
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
     implementation: crates/policy-btc/src/inventory.rs
     tests:
       - crates/policy-btc/src/scripted.rs
@@ -332,6 +331,97 @@ requirements:
     implementation: crates/policy-operator/src/status.rs
     tests:
       - crates/policy-operator/src/status/tests.rs
+  - id: OPR-60
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    implementation: crates/policy-operator/src/watch.rs
+    tests:
+      - crates/policy-operator/src/watch/tests.rs
+      - crates/policy-operator/src/watch/memory/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - event-consumed-before-it-was-told
+      - lost-events-are-not-told
+      - record-explains-a-recovery-spend
+  - id: OPR-61
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    limits: stated in the help and the guide
+    implementation: docs/operator-guide.md
+    tests:
+      - crates/policy-operator/src/watch/tests.rs
+  - id: OPR-62
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    limits: balance and recover report it; watch has no chain view
+    implementation: crates/policy-operator/src/recover.rs
+    tests:
+      - crates/policy-operator/src/recover/tests.rs
+      - crates/policy-operator/tests/recover.rs
+    controls:
+      - recovery-lock-counted-from-the-coins-own-block
+  - id: OPR-63
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: partial
+    limits: balance warns at both thresholds and refresh plan at the second for a batch that it leaves out; nothing warns by itself
+    implementation: crates/policy-operator/src/recover.rs
+    tests:
+      - crates/policy-operator/src/recover/tests.rs
+    controls:
+      - nag-by-days
+  - id: OPR-64
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    limits: stated in the help of balance and the guide
+    implementation: docs/operator-guide.md
+    tests:
+      - crates/policy-operator/src/recover/tests.rs
+  - id: OPR-87
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    limits: when the record cannot be read during a run, the watch says so and goes on with what it read of it before; a run without alarms whose last summary line was lost exits 1
+    implementation: crates/policy-operator/src/watch.rs
+    tests:
+      - crates/policy-operator/src/watch/tests.rs
+      - crates/policy-operator/src/watch/memory/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - second-theft-has-no-alarm
+      - lockdown-ends-with-the-connection
+      - unread-alerts-are-no-alarm
+      - two-watches-on-one-record
+      - rejects-before-the-run-are-a-burst
+      - hook-outlives-its-time
+      - hook-inherits-an-open-file
+  - id: OPS-2
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    limits: the Operator's side; watch keeps the cursor of each guardian
+    implementation: crates/policy-operator/src/poll.rs
+    tests:
+      - crates/policy-operator/src/status/tests.rs
+      - crates/policy-operator/src/watch/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - event-consumed-before-it-was-told
+  - id: OPS-3
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    limits: the Operator's duty, stated in the guide; watch raises the alarm also for a transaction of the record
+    implementation: docs/operator-guide.md
+    tests:
+      - crates/policy-operator/src/watch/tests.rs
+    controls:
+      - record-explains-a-recovery-spend
+  - id: OPS-75
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    limits: the Operator's side; a loopback guardian reports no links
+    implementation: crates/policy-operator/src/watch.rs
+    tests:
+      - crates/policy-operator/src/watch/tests.rs
+    controls:
+      - read-credential-without-tls
   - id: OPR-90
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: verified

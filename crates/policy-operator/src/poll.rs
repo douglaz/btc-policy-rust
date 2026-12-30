@@ -293,7 +293,7 @@ fn read_bearers(path: &Path, nodes: usize) -> Result<Vec<Option<Bearer>>, String
 
 /// On a network the answer has one row for each of `peers`, in this order. A link without a row would pass for
 /// one that works, so an answer without one is not read at all.
-fn read_health(answer: &Value, peers: &[usize]) -> Option<Health> {
+pub(crate) fn read_health(answer: &Value, peers: &[usize]) -> Option<Health> {
     let flag = |name: &str| answer.get(name)?.as_bool();
     flag("generation_claimed")?;
     let mut links = BTreeMap::new();
@@ -339,7 +339,7 @@ fn hash(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| text.len() == 64 && lowercase_hex(text))
 }
 
-fn lowercase_hex(text: &str) -> bool {
+pub(crate) fn lowercase_hex(text: &str) -> bool {
     text.len() % 2 == 0 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 

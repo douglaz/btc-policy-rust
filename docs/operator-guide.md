@@ -4,7 +4,7 @@ How to check a backup, watch the guardians of a vault, fund it, pay from it, and
 its wallet and its Recovery. The [ceremony files](revision-five-ceremony.md) describe how to create a vault,
 and the [transport guide](revision-five-transport.md) how to run its guardians.
 
-`backup-verify` and `watch` refuse a backup for mainnet. `recover` takes one: it is the way out of a
+`backup-verify` refuses a backup for mainnet. `recover` takes one: it is the way out of a
 vault and it runs no guardian. So do `receive` and `balance`, which only read, and the commands that
 send a request to the guardians. All of them are tested on a live chain on regtest only.
 
@@ -57,14 +57,49 @@ guardian that was given a PIN could hide it there. For the same reason counts st
 
 The word of a guardian can be a lie, and `status` cannot say that an Escape will succeed.
 
-### The older `watch`
+### The alarm (`watch`)
 
 ```bash
-btc-policy-operator-rs watch 2 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783 descriptor-backup.json 127.0.0.1:18443 ~/.bitcoin/regtest/.cookie
+btc-policy-operator-rs watch --sealed sealed --journal vault.journal --log watch.log --on-alert /home/you/bin/alarm
 ```
 
-This `watch` reads guardians on plaintext loopback endpoints. It warns when Automatic
-Escape cannot work, and says so when a guardian does not report `vault_chain_sync`.
+`watch` polls every guardian as `status` does, 30 seconds after the last poll ended (`--interval`), until you stop
+it. `--once` makes one poll, for a timer. Whatever starts or ends is one line of JSON on standard output and in the
+`--log` file. For each alarm it runs the program of `--on-alert` with two arguments, the class and the line. That
+program gets the variables `BTC_POLICY_ALERT_CLASS`, `BTC_POLICY_ALERT_SUMMARY` and `BTC_POLICY_ALERT_JSON` and no
+others, so it has no `PATH`. It has 10 seconds (`--hook-secs`), and then it is killed.
+
+| Class | What to do |
+|---|---|
+| `UNREQUESTED_PENDING_COMMITMENT` | Did you send this request with another record? If not, someone has your user key and the first PIN. **Freeze the vault before the hold ends** (`freeze`). Do not guess which coins it spends (`OPS-19`, `OPS-74`) |
+| `RECOVERY_PATH_SPEND` | Look at the vault's coins with `balance`. If one has left by the recovery branch and you did not do it, two recovery keys are stolen: `refresh` every coin that is left at once, then rotate (`OPS-3`, `OPS-30`) |
+| `UNRECOGNIZED_SPEND` | Look with `balance`. A coin that left without your guardians means that guardian keys are stolen: treat it as a compromise (`OPS-30`) |
+| `LOCKED_DOWN` | A second PIN was used. Only the Escape and Recovery are left. If it was not you, act as after a coercion (`OPS-11` to `OPS-16`) |
+| `QUORUM_LOSSES_REDUCED`, `GUARDIAN_UNREACHABLE_OR_STALE` | Look at the host. `alerts not read` means that the guardian can sign, but this watch hears of no spend from it. A guardian that has died does not come back (`OPS-5`) |
+| `AUTOMATIC_ESCAPE_UNAVAILABLE` | Look at that guardian's Bitcoin Core. Seconds after a new block are waited for already |
+| `EVENT_GAP` | The guardian has dropped alerts that nobody read. Look at the coins with `balance` |
+| `PEER_DELIVERY_FAILING` | Look at the link between the two guardians. A cut federation cannot sign (`OPS-75`) |
+| `CHANNEL_FRESHNESS_REJECT_BURST` | Look at the clocks of the guardians |
+
+`key` is the index of the guardian, two indexes for a link, or `federation`. For a spend, `level` says how many
+guardians report it. One alone can invent a spend, and can hide one. Your own Bitcoin Core decides.
+
+**With `--journal` a restart skips nothing.** Beside the record the watch keeps `vault.journal.HASH.watch`, with the
+place in each guardian's list of alerts and hashes of what it has told. An alert goes in there only after its line
+was taken by standard output or the log. The hook's answer does not count for that: if it fails, a line
+`hook-failed` says so. One watch at a time can use a record. If the file is damaged, the watch refuses to start and
+says what to do.
+
+**What it cannot do:**
+
+- It is silent when its machine is, and whoever controls the coordinator can silence it. This holds also for the
+  alarm that the recovery keys are in use, which comes when nothing else is wrong. Run it under a service manager
+  that tells you when it ends, test the hook, and look at the watch itself from time to time.
+- The exit status 1 means that nobody can hear it any more, or that it refused to start. Treat it as an alarm.
+- Choose the interval so that two polls, their hooks and your own answer fit well inside `hold_secs`.
+- A guardian that dies takes the alerts with it that nobody had read.
+- It does not look at the age of the coins. `balance` warns when a coin is past 2/3 and past 5/6 of the vault's
+  timelock.
 
 A guardian watches from 144 blocks below its startup tip,
 clamped to genesis. A spend confirmed before that height raises no alert on
@@ -82,17 +117,6 @@ has the same effect: at 95 percent, one of about a nineteenth of the vault's val
 Lockdown and stops every Hot spend, the guardian prints that the Escape covers too little, and the
 coins stay in the vault until the recovery keys can move them. Let every Escape spend all the coins
 of the vault, seal a percentage below 100, and make a new request after each deposit.
-
-With a Bitcoin Core address and cookie file, `watch` also counts the vault's confirmed coins. It
-refuses a cookie file that another user owns, or that anyone but its owner can read:
-
-- It runs one full scan inside the command, which can take hours on a public chain. Progress goes to stderr. If another program's scan is running, it waits for that scan first.
-- Blocks that arrive during the scan are read afterwards and checked against their hash, parent and merkle root. The command starts a new scan if the inventory’s anchor leaves the active chain.
-- Each tip allows up to three evidence brackets. If the tip advances, the command walks the inventory forward and can open a bracket at the new tip.
-- A backend reply ends at its one Content-Length, or at EOF if it has none, and must fit within 16 MiB, including headers. Transfer encoding is refused. Quick calls, including progress reads, have a 60-second deadline. The scan keeps waiting for its reply while Bitcoin Core reports it running. If the backend reports no scan for a full stall window and the connection still holds the reply open, the command drops that connection and retries.
-- An unanswered call during the walk or bracket is repeated. A malformed scan reply or another terminal refusal ends the read with a warning in the report, no coin count and exit code 1.
-- Ctrl-C ends the command with exit code 1. Bitcoin Core may then still be finishing the scan. Its result is lost, and a later run waits for it to end.
-- The guardians are asked after the scan, so their reports are fresh. Run `watch` without the last two arguments for an immediate answer.
 
 ### The vault wallet
 
@@ -202,6 +226,18 @@ btc-policy-operator-rs balance --sealed sealed --core 127.0.0.1:8332 --core-auth
 `balance` scans as `recover plan` does, with the same needs and the same report: the tip and its median
 time past, then one line for each coin with its height, and the chain time until two recovery keys
 can spend it. It asks no guardian and writes nothing. The exit status is 0 also for an empty vault.
+
+If a coin is past 2/3 of the vault's timelock, and again past 5/6, a warning on standard error says so. Refresh the
+vault then. The warning helps only if you look, and it stops nobody who holds two recovery keys (`OPR-64`).
+
+How it reads the chain:
+
+- It runs one full scan inside the command, which can take hours on a public chain. Progress goes to stderr. If another program's scan is running, it waits for that scan first.
+- Blocks that arrive during the scan are read afterwards and checked against their hash, parent and merkle root. The command starts a new scan if the inventory’s anchor leaves the active chain.
+- Each tip allows up to three evidence brackets. If the tip advances, the command walks the inventory forward and can open a bracket at the new tip.
+- A backend reply ends at its one Content-Length, or at EOF if it has none, and must fit within 16 MiB, including headers. Transfer encoding is refused. Quick calls, including progress reads, have a 60-second deadline. The scan keeps waiting for its reply while Bitcoin Core reports it running. If the backend reports no scan for a full stall window and the connection still holds the reply open, the command drops that connection and retries.
+- An unanswered call during the walk or bracket is repeated. A malformed scan reply or another terminal refusal ends the command with exit code 1.
+- Ctrl-C ends the command with exit code 1. Bitcoin Core may then still be finishing the scan. Its result is lost, and a later run waits for it to end.
 
 The last line is a **confirmed-chain total, not what you can spend now**. A deposit counts once it is
 confirmed. A confirmed coin whose spend is in the mempool keeps counting until that spend confirms.

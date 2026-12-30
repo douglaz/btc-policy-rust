@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
 use policy_btc::psbt::PsbtV0;
-use policy_btc::BitcoinRpcClient;
-use policy_fed::PeerEndpoint;
 use policy_operator::delivery::Monotonic;
 use policy_operator::funding;
 use policy_operator::recover::{self, At};
@@ -12,7 +10,7 @@ use policy_operator::spend;
 use policy_operator::status;
 use policy_operator::submit::Io;
 use policy_operator::timelock::Timelock;
-use policy_operator::watch::snapshot_vault;
+use policy_operator::watch;
 use policy_operator::workflow::{plan_escape_with_optional_cpfp, SpendInputRef};
 use policy_operator::verify_descriptor_backup_file;
 use serde_json::json;
@@ -21,18 +19,6 @@ use signal_hook::iterator::Signals;
 use std::fs::File;
 use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
-    spec.split(',')
-        .filter(|s| !s.trim().is_empty())
-        .enumerate()
-        .map(|(i, hp)| PeerEndpoint {
-            peer_id: (i + 1) as u32,
-            host_port: hp.trim().to_string(),
-        })
-        .collect()
-}
 
 /// An interrupted command that reads the chain exits 1 and says what it leaves behind (`OPR-50`).
 /// `written` is what can be there once the chain is read.
@@ -78,24 +64,25 @@ fn usage() -> String {
            refresh plan | refresh submit (see refresh --help)\n  \
            status --sealed DIR (see status --help)\n  \
            pending --sealed DIR --journal FILE (see pending --help)\n  \
+           watch --sealed DIR (see watch --help)\n  \
            test-sign (see test-sign --help)\n  \
-           psbt-inspect <psbt_hex_file>\n  \
-           watch <threshold> <peers> <descriptor-backup.json> [rpc_host rpc_cookie]\n",
+           psbt-inspect <psbt_hex_file>\n",
     )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     let name = raw.first().and_then(|name| name.to_str()).unwrap_or_default();
-    let ours =
-        ["receive", "balance", "recover", "spend", "freeze", "refresh", "status", "pending", "test-sign"];
+    let ours = [
+        "receive", "balance", "recover", "spend", "freeze", "refresh", "status", "pending", "watch", "test-sign",
+    ];
     if ours.contains(&name) {
         // The dust check needs it, and nobody should have to know that in an emergency.
         std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
         let at = Arc::new(Mutex::new(At::Reading));
         // Nobody may take the end of a command that submits for a statement about the request, so it has
         // no handler (`OPR-51`). What the others of these hold is a key or a read credential.
-        let holds = ["freeze", "status", "pending", "test-sign"].contains(&name) || raw.get(1).is_some_and(|arg| arg == "submit");
+        let holds = ["freeze", "status", "pending", "watch", "test-sign"].contains(&name) || raw.get(1).is_some_and(|arg| arg == "submit");
         if holds {
             // The PIN and the credential stay out of a dump, and out of reach of a debugger.
             use rustix::process::{set_dumpable_behavior, DumpableBehavior};
@@ -132,6 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "refresh" => refresh::refresh(args, &mut io),
                     "status" => status::status(args, &mut io),
                     "pending" => status::pending(args, &mut io),
+                    "watch" => watch::watch(args, &mut io),
                     "test-sign" => sign::test_sign(args, &mut io),
                     _ => spend::freeze(args, &mut io),
                 }
@@ -215,31 +203,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "finalized_inputs": psbt.inputs.iter().filter(|i| i.final_script_witness.is_some()).count(),
                 }))?
             );
-            Ok(())
-        }
-        "watch" if args.len() == 4 || args.len() == 6 => {
-            let threshold: usize = args[1].parse()?;
-            let peers = parse_peers(&args[2]);
-            let backup = verify_descriptor_backup_file(&args[3])?;
-            let rpc = match args.get(4..6) {
-                Some([host, cookie]) => Some(BitcoinRpcClient::from_cookie_file(host, cookie)?),
-                _ => None,
-            };
-            let at = Arc::new(Mutex::new(At::Reading));
-            exit_on_interrupt(Arc::clone(&at), "nothing was sent")?;
-            let snap = snapshot_vault(
-                threshold,
-                &peers,
-                &backup,
-                rpc.as_ref(),
-                Duration::from_secs(5),
-                &|now| *at.lock().expect("the command's place") = now,
-            );
-            println!("{}", serde_json::to_string_pretty(&snap)?);
-            // Coins that were asked for and not read are a refusal (`OPR-82`).
-            if !snap.quorum_healthy || rpc.is_some() != snap.utxo_count.is_some() {
-                std::process::exit(1);
-            }
             Ok(())
         }
         _ => {

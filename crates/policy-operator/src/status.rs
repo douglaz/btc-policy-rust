@@ -269,4 +269,4 @@ fn diff(lists: &[Result<BTreeSet<String>, Unread>], held: &Held) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

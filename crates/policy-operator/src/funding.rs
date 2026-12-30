@@ -43,6 +43,9 @@ recovery keys can spend it, and their total. It asks your own Bitcoin Core and n
 The total is a confirmed-chain total, not what you can spend now. A deposit counts once it is
 confirmed. A confirmed coin whose spend is in the mempool keeps counting until that spend confirms.
 
+A warning comes when a coin is past 2/3 of the vault's timelock, and another past 5/6. It helps only if you run
+this command from time to time, and it stops nobody who holds two recovery keys.
+
 --sealed takes a vault of this revision only. --backup also takes one of an older revision.
 
 --core-auth is a file with one user:password line, such as Bitcoin Core's .cookie, that only you can
@@ -123,5 +126,6 @@ fn show_coins(
     say(
         out,
         &format!("{report}confirmed-chain total: {total} sat in {count} coin(s), not an amount available to spend\n"),
-    )
+    )?;
+    chain.nag().map_or(Ok(()), |nag| say(err, &nag))
 }

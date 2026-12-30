@@ -11,6 +11,7 @@ use crate::rev5::{assemble, seal};
 use crate::sign::test_sign;
 use crate::spend::{freeze, spend};
 use crate::status::{pending, status};
+use crate::watch::watch;
 use policy_btc::psbt::{Derivations, PsbtV0};
 use policy_btc::tx::{BitcoinTx, TxInput};
 use policy_btc::descriptor::base58check_encode;
@@ -311,7 +312,7 @@ impl Desk {
         let shared = ["--sealed", &sealed, "--core", &self.core, "--core-auth", &cookie];
         let (words, shared) = match args[0] {
             "freeze" => (1, &shared[..]),
-            "test-sign" | "status" | "pending" => (1, &shared[..2]),
+            "test-sign" | "status" | "pending" | "watch" => (1, &shared[..2]),
             _ => (2, &shared[..]),
         };
         let own = args[words..].iter().chain(shared);
@@ -333,6 +334,7 @@ impl Desk {
             "test-sign" => test_sign(&given, &mut io),
             "status" => status(&given, &mut io),
             "pending" => pending(&given, &mut io),
+            "watch" => watch(&given, &mut io),
             _ => spend(&given, &mut io),
         };
         let text = |bytes| String::from_utf8(bytes).unwrap();

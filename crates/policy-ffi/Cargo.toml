@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 serde_json.workspace = true
 serde = { workspace = true }
-rustix = { workspace = true, features = ["mm"] }
+rustix = { workspace = true, features = ["mm", "process"] }
 zeroize.workspace = true
 
 [dev-dependencies]

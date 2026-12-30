@@ -6,7 +6,9 @@ use policy_btc::address::address_of;
 use policy_operator::delivery::Clock;
 use policy_operator::refresh::refresh;
 use policy_operator::spend::{freeze, spend};
+use policy_operator::status::{pending, status};
 use policy_operator::submit::Io;
+use policy_operator::watch::watch;
 use std::ffi::OsString;
 use std::os::fd::AsFd;
 
@@ -24,9 +26,29 @@ impl Clock for Hasty<'_> {
     }
 }
 
+/// The real clocks. In the long pause after each poll of a watch, the next thing happens to the federation.
+struct Between<F>(AtomicU64, F);
+
+const PAUSE: &str = "1000";
+
+impl<F: Fn(u64) + Sync> Clock for Between<F> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, time: Duration) {
+        match time.as_secs() {
+            1000 => (self.1)(self.0.fetch_add(1, Ordering::SeqCst)),
+            _ => thread::sleep(time),
+        }
+    }
+}
+
 struct Office {
     core: Core,
     federation: Federation,
+    /// The coins that the vault began with.
+    coins: Vec<(String, u32)>,
 }
 
 impl Office {
@@ -36,13 +58,15 @@ impl Office {
         core.mine(101);
         GUARDIANS.set(5);
         let federation = Federation::prepared(core.address.parse().unwrap(), live, 20);
-        federation.serve();
-        for amount in coins {
-            core.fund(&federation.vault.script_pubkey, *amount);
+        // So that one of them can stop listening and start again while its old connections end.
+        for (_, listener, _) in &federation.members {
+            socket2::SockRef::from(listener).set_reuse_address(true).unwrap();
         }
+        federation.serve();
+        let coins = coins.iter().map(|amount| core.fund(&federation.vault.script_pubkey, *amount)).collect();
         core.mine(12);
         federation.until_ready(30);
-        let office = Self { core, federation };
+        let office = Self { core, federation, coins };
         let private = |name: &str, text: &str| {
             let path = office.path(name);
             std::fs::write(&path, text).unwrap();
@@ -59,10 +83,19 @@ impl Office {
 
     /// Run one command as its user does. Returns its status and both streams.
     fn run(&self, args: &[&str], typed: &str, over: &AtomicBool) -> (u8, String, String) {
+        self.run_at(args, typed, &Hasty(over))
+    }
+
+    fn run_at(&self, args: &[&str], typed: &str, clock: &dyn Clock) -> (u8, String, String) {
         let [sealed, cookie, key, journal] =
             ["assembly/sealed", "cookie", "key", "journal"].map(|name| self.path(name));
         let mut args = args.to_vec();
-        args.extend(["--sealed", &sealed, "--core", &self.core.address, "--core-auth", &cookie]);
+        args.extend(["--sealed", &sealed]);
+        if ["status", "pending", "watch"].contains(&args[0]) {
+            args.extend(["--journal", &journal]);
+        } else {
+            args.extend(["--core", &self.core.address, "--core-auth", &cookie]);
+        }
         if args[0] == "freeze" || args[1] == "submit" {
             args.extend(["--key", &key, "--journal", &journal]);
         }
@@ -76,11 +109,14 @@ impl Office {
             out: &mut out,
             err: &mut err,
             at: &|_| (),
-            clock: &Hasty(over),
+            clock,
         };
         let status = match args[0] {
             "freeze" => freeze(&given, &mut io),
             "refresh" => refresh(&given, &mut io),
+            "status" => status(&given, &mut io),
+            "pending" => pending(&given, &mut io),
+            "watch" => watch(&given, &mut io),
             _ => spend(&given, &mut io),
         };
         let text = |bytes| String::from_utf8(bytes).unwrap();
@@ -247,4 +283,68 @@ fn live_bitcoind_the_operator_refreshes_the_vault() {
     let (status, shown, err) = office.run(&["refresh", "plan", "--out", &again], "", &running);
     assert_eq!((status, shown.as_str()), (0, "nothing is eligible for a refresh: 2 coin(s) held back\n"), "{err}");
     assert!(!PathBuf::from(again).exists());
+}
+
+/// A guardian goes away and comes back, someone else sends a payment, and a second PIN locks the vault down.
+/// One watch tells all of it, and `status` and `pending` show it.
+#[test]
+fn live_bitcoind_the_operator_watches_the_guardians() {
+    HOLD_LONGER.set(25);
+    let Some(office) = Office::open(5, &[0.1]) else { return };
+    let private = std::fs::Permissions::from_mode(0o600);
+    std::fs::File::create(office.path("journal")).unwrap().set_permissions(private).unwrap();
+    let look = |command: &str| office.run(&[command], "", &AtomicBool::new(false));
+    let federation = &office.federation;
+    let coin = (office.coins[0].0.as_str(), office.coins[0].1, 10_000_000);
+    until(30, "every vault wallet", || {
+        (0..5).all(|member| federation.health(member).vault_wallet_serving).then_some(())
+    });
+    let gone = socket2::SockRef::from(&federation.members[3].1);
+    let clock = Between(AtomicU64::new(0), |poll| match poll {
+        0 => {
+            let (status, out, err) = look("status");
+            assert_eq!((status, err.as_str()), (0, ""), "{out}");
+            gone.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        1 => {
+            let (status, out, _) = look("status");
+            assert!(status == 3 && out.contains("\nnode 3: UNREACHABLE\n"), "{out}");
+            gone.listen(128).unwrap();
+        }
+        // The user's key and the first PIN, used somewhere else.
+        2 => {
+            federation.submit(coin, NORMAL_PIN);
+            for port in &federation.ports {
+                until(20, "the payment at every guardian", || {
+                    let reply = http(*port, "GET", "/pending", b"", 1)?;
+                    (reply["pending"].as_array()?.len() == 1).then_some(())
+                });
+            }
+            let (status, out, _) = look("pending");
+            assert_eq!(status, 0);
+            let agreed = "unrecognized 1: agreed across all 5 guardians. UNRECOGNIZED: not in the record\n";
+            assert!(out.contains(agreed) && out.contains("freeze the vault with the second PIN"), "{out}");
+        }
+        3 => {
+            federation.submit(coin, DURESS_PIN);
+            until(30, "Lockdown", || (0..5).all(|member| federation.health(member).locked_down).then_some(()));
+        }
+        poll => panic!("poll {poll}"),
+    });
+    let (status, out, err) = office.run_at(&["watch", "--interval", PAUSE, "--count", "5"], "", &clock);
+    assert_eq!((status, err.as_str()), (3, ""), "{out}");
+    let polls: Vec<_> = out.split_inclusive("alarms hold\n").collect();
+    let told = |poll: usize| -> Vec<String> {
+        let lines = polls[poll].lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        let text = |line: &Value| ["state", "class", "key"].map(|name| line[name].as_str().unwrap().to_owned()).join(" ");
+        lines.map(|line| text(&line)).collect()
+    };
+    let every = |what: &str| (0..5).map(|node| format!("{what} {node}")).collect::<Vec<_>>();
+    assert_eq!(told(0), [""; 0]);
+    let lost = ["QUORUM_LOSSES_REDUCED federation", "GUARDIAN_UNREACHABLE_OR_STALE 3"];
+    assert_eq!(told(1), lost.map(|what| format!("raised {what}")));
+    assert_eq!(told(2), lost.map(|what| format!("cleared {what}")));
+    assert_eq!(told(3), every("raised UNREQUESTED_PENDING_COMMITMENT"));
+    let locked = every("raised LOCKED_DOWN");
+    assert!(locked.iter().all(|line| told(4).contains(line)), "{out}");
 }

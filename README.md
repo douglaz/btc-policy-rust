@@ -29,8 +29,8 @@ must not be authorized again. A hardware signer can sign for a vault whose cerem
 `freeze` stops a payment while the guardians hold it, and `refresh` starts the time locks of old coins again.
 
 `btc-policy-operator-rs status` asks every guardian how it is, and `pending` compares the requests that they
-hold with your own record. The [operator guide](docs/operator-guide.md#2-fleet-health) says what to do about each
-finding.
+hold with your own record. `watch` does it on a timer and runs your own program for each alarm. The
+[operator guide](docs/operator-guide.md#2-fleet-health) says what to do about each finding.
 
 If the guardians are gone, `btc-policy-operator-rs recover` moves the vault's coins with
 two of its three recovery keys. The [operator guide](docs/operator-guide.md#4-recovery-without-guardians)

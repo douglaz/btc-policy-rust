@@ -835,8 +835,10 @@ fn balance_lists_every_confirmed_coin_with_their_total() {
         assert!(desk.called(method).is_empty(), "{method}");
     }
 
-    let (status, report, _) = balance(&Desk::new(&[]));
-    assert!(status == 0 && report.contains("confirmed-chain total: 0 sat in 0 coin(s)"), "{report}");
+    // One coin is mature, and that is past both thresholds. A vault without coins has none.
+    assert!(errors.contains("WARNING: a coin is past 5/6 of the vault's timelock"), "{errors}");
+    let (status, report, errors) = balance(&Desk::new(&[]));
+    assert!(status == 0 && !errors.contains("WARNING") && report.contains("confirmed-chain total: 0 sat in 0 coin(s)"), "{report}");
     // Another chain is no empty vault.
     desk.backup("signet");
     let (status, report, errors) = balance(&desk);

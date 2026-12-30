@@ -1,17 +1,18 @@
 use super::*;
 use crate::copies::copies;
 use std::cell::RefCell;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 const ID: &str = "abab";
 
-/// A clock that only sleeps and attempts move.
-pub(crate) struct Held(Instant, Mutex<Duration>);
+/// A clock that only sleeps and attempts move. A clone goes with it.
+#[derive(Clone)]
+pub(crate) struct Held(Instant, Arc<Mutex<Duration>>);
 
 impl Held {
     pub(crate) fn new() -> Self {
-        Self(Instant::now(), Mutex::default())
+        Self(Instant::now(), Arc::default())
     }
 
     /// Back to its start.

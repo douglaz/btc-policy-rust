@@ -26,13 +26,8 @@ pub mod timelock;
 pub mod watch;
 pub mod workflow;
 
-use policy_fed::rev5::Health;
-use policy_fed::PeerEndpoint;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::Path;
-use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OperatorError {
@@ -81,48 +76,6 @@ pub fn verify_descriptor_backup_json(raw_json: &str) -> Result<DescriptorBackup,
 pub fn verify_descriptor_backup_file(path: impl AsRef<Path>) -> Result<DescriptorBackup, OperatorError> {
     let text = std::fs::read_to_string(path).map_err(|e| OperatorError::Io(e.to_string()))?;
     verify_descriptor_backup_json(&text)
-}
-
-/// Why Automatic Escape cannot work on this guardian now, or that it does not say.
-pub fn escape_warning(health: &Health) -> Option<String> {
-    match &health.vault_chain_sync {
-        Some(sync) => sync.warning(),
-        None => Some(
-            "does not report vault_chain_sync: whether Automatic Escape can work is unknown".into(),
-        ),
-    }
-}
-
-/// Poll `/healthz` across all federation guardians.
-pub fn federation_status(
-    peers: &[PeerEndpoint],
-    timeout: Duration,
-) -> Vec<(u32, Result<Health, String>)> {
-    peers
-        .iter()
-        .map(|p| (p.peer_id, fetch_healthz(&p.host_port, timeout)))
-        .collect()
-}
-
-fn fetch_healthz(host_port: &str, timeout: Duration) -> Result<Health, String> {
-    let mut stream = TcpStream::connect(host_port).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!(
-        "GET /healthz HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-    let mut raw = String::new();
-    let limit = policy_fed::rev5::MAX_BODY;
-    stream.take((limit + 1) as u64).read_to_string(&mut raw).map_err(|e| e.to_string())?;
-    if raw.len() > limit {
-        return Err("health response exceeds bound".into());
-    }
-    let (_, body) = raw
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response".to_string())?;
-    serde_json::from_str(body).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

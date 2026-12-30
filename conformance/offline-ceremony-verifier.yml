@@ -9,7 +9,7 @@ requirements:
       - crates/policy-operator/src/lib.rs
   - id: V9-MAINNET-REFUSAL
     status: verified
-    limits: backup-verify and watch; recover reads a mainnet backup, and the guardian has its pilot flag
+    limits: backup-verify; recover reads a mainnet backup, and the guardian has its pilot flag
     implementation: crates/policy-operator/src/lib.rs
     tests:
       - crates/policy-operator/src/lib.rs

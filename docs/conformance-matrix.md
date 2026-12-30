@@ -14,7 +14,7 @@ The clause numbers refer to specification commit
 | --- | --- | --- | --- |
 | `CHN-19` Bitcoin Core's script-specific dust thresholds | `dust_p2wpkh_exact`, `dust_p2wsh_exact`, `dust_p2tr_exact`, `dust_p2sh_exact`, `dust_p2pkh_exact`, `dust_op_return_zero` | `policy-ffi::dust_threshold`, `policy-btc::{tx,escape,recovery}` | `policy-ffi/tests/codec.rs`; `recover::tests` (293 sat to P2WPKH); control `flat-dust-floor` |
 | BIP-143 digests | `BtcCodec.bip143_all_signed_fields`, `BtcCodec.parseTx_serializeSegwit`, `BtcCodec.parseCompactSize_encodeCompactSize` | `policy-ffi::bip143_digest`, `policy-btc::tx` | `policy-ffi/tests/codec.rs` over two published digests; live Core `drills` |
-| `WIR-43` descriptor backup, and `V9` no mainnet in `backup-verify` and `watch` | none | `policy-operator::{verify_descriptor_backup_json,validate_non_mainnet}` | `policy-operator` `tests` |
+| `WIR-43` descriptor backup, and `V9` no mainnet in `backup-verify` | none | `policy-operator::{verify_descriptor_backup_json,validate_non_mainnet}` | `policy-operator` `tests` |
 
 ### `recover`
 
@@ -31,7 +31,7 @@ Core signs for the holders. The clause numbers of these rows refer to specificat
 | `OPR-74`, `OPR-12`, `OPR-78`, `OPS-23` Recovery from the backup file alone, or from a sealed set of revision 4 or 5 | `policy-operator::recover`, `policy-btc::rev5::Vault::parse_cold` | `recover::tests`, live drill from both sources | A set that lacks a later rule is read. No vault of revision 4 was available for a live test |
 | `OPR-37`, `WTC-3` address and backend on the sealed network | `policy-btc::address`, `policy-btc::inventory` | `address` tests over the published vectors of BIP-173 and BIP-350, `recover::tests`; controls `recovery-pays-an-address-of-another-network`, `recovery-on-another-network` | Test networks share legacy address versions, so a legacy address does not tell signet from regtest |
 | `OPR-82` evidence of each coin | `policy-btc::inventory` | `scripted`; control `recovery-ignores-the-scanned-output` | `recover` and `balance`. A coin costs up to five calls |
-| `OPR-4`, `OPR-5`, `OPR-8`, `OPR-16`, `OPR-17` exit statuses, arguments, no backend text, private cookie read for each call | `policy-operator::recover`, `policy-btc::BitcoinRpcClient` | `recover::tests`, `policy-btc` `tests`; `delivery::tests::an_echo_in_a_reply_is_copied_nowhere`; controls `unknown-refusal-number-is-printed`, `reply-of-a-guardian-is-decoded`, `lost-output-is-a-success`, `lost-public-key-is-a-success` | `watch` still reads its cookie once, and `key`, `ceremony`, `backup-verify`, `backup-verify-v2`, `watch`, `escape-cpfp` and `psbt-inspect` exit 1 for a value that cannot be read |
+| `OPR-4`, `OPR-5`, `OPR-8`, `OPR-16`, `OPR-17` exit statuses, arguments, no backend text, private cookie read for each call | `policy-operator::recover`, `policy-btc::BitcoinRpcClient` | `recover::tests`, `policy-btc` `tests`; `delivery::tests::an_echo_in_a_reply_is_copied_nowhere`; controls `unknown-refusal-number-is-printed`, `reply-of-a-guardian-is-decoded`, `lost-output-is-a-success`, `lost-public-key-is-a-success` | `key`, `ceremony`, `backup-verify`, `backup-verify-v2`, `escape-cpfp` and `psbt-inspect` exit 1 for a value that cannot be read |
 | `OPR-76`, `OPR-77` coercion order in the help, and the exit of an older vault | `policy-operator::recover` | `recover::tests` | |
 
 ## Revision-five wire and ceremony rules
@@ -75,7 +75,7 @@ rows below refer to specification commit `800692bcf0600bdd55b9a4c27a60c3c0d94c83
 | `SPN-39`, `DUR-31` repeated Escape broadcast | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_only_the_window_ends_an_escape`, `revision5_settled_blocks_hot`; `drills`; controls `settlement-ends-an-escape`, `lost-escape-abandoned`, `non-due-escape-gets-backend-work` | A reorganization can require cache repair before another broadcast |
 | `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | `vault_wallet_serving` is true only while the wallet served the published cache |
 | `OPR-50` Operator backend framing and deadlines | `policy-btc::BitcoinRpcClient`, `policy-btc::scan` | `tests`; live Core `drills`; controls `operator-uses-the-guardians-framing`, `operator-takes-bytes-past-the-declared-length`, `operator-takes-a-reply-without-a-length` | Backend exchanges only, as specification commit `5e128de` has them |
-| `OPR-82` Operator inventory and tip bracket | `policy-btc::inventory`, `policy-operator::watch` | `scripted`; `policy-operator/tests/watch.rs`; controls `operator-skips-the-merkle-root`, `third-bracket-refuses-a-new-tip` | Without evidence for single coins, which `recover` and `balance` add |
+| `OPR-82` Operator inventory and tip bracket | `policy-btc::inventory` | `scripted`; `policy-operator/tests/interrupt.rs`; controls `operator-skips-the-merkle-root`, `third-bracket-refuses-a-new-tip` | |
 
 ## Rules read at `68e97d8`
 
