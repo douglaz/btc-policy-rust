@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,22 @@ ROOT = Path(__file__).resolve().parent.parent
 LEAN_DIR = ROOT / "lean"
 
 
+class Theorem(str):
+    """The theorem that a planted fault must break. A build that fails anywhere else, as in a core
+    that no longer compiles, shows nothing."""
+
+
+def broken_theorems(work: Path, output: str) -> set[str]:
+    """The declarations that hold the errors of a Lean build."""
+    broken = set()
+    for name, line in re.findall(r"^error: (\S+\.lean):(\d+):\d+:", output, re.MULTILINE):
+        for source in work.rglob(name):
+            above = "\n".join(source.read_text().splitlines()[: int(line)])
+            named = re.findall(r"^(?:private )?(?:theorem|def) (\S+)", above, re.MULTILINE)
+            broken.update(named[-1:])
+    return broken
+
+
 def run_control(
     name: str,
     rel_file: str,
@@ -25,7 +42,8 @@ def run_control(
     cmd: list[str],
     expected: str,
 ) -> None:
-    """Plant one fault and run a command that must fail and print every expected line."""
+    """Plant one fault and run a command that must fail, and either print every expected line or
+    break the expected theorem."""
     with tempfile.TemporaryDirectory(prefix=f"ctrl-{name}-") as td:
         work = Path(td) / "lean"
         shutil.copytree(LEAN_DIR, work, symlinks=True)
@@ -45,7 +63,9 @@ def run_control(
             raise RuntimeError(
                 f"[{name}] NEGATIVE CONTROL FAILED: mutated code passed!\n{res.stdout}"
             )
-        for line in expected.splitlines():
+        if isinstance(expected, Theorem) and expected not in broken_theorems(work, res.stdout):
+            raise RuntimeError(f"[{name}] did not break {expected}:\n{res.stdout}")
+        for line in [] if isinstance(expected, Theorem) else expected.splitlines():
             if line not in res.stdout:
                 raise RuntimeError(
                     f"[{name}] failed with unexpected error (expected {line!r}):\n{res.stdout}"
@@ -1015,24 +1035,24 @@ def main() -> int:
             "packages/btc-codec-lean/BtcCodec/Dust.lean",
             "    (relay * size + 999) / 1000",
             "    330",
-            ["lake", "build", "PolicyProofs.CodecProofs"],
-            "BtcCodec/Dust.lean",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("dustThreshold_p2wpkh"),
         ),
         (
             "policy-refusal-relayed",
             "PolicyCore/Revision5.lean",
             "  else gate.stages || gate == .horizon",
             "  else true",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_policy_refusal_private"),
         ),
         (
             "similar-request-names-the-pair",
             "PolicyCore/Revision5.lean",
             '    | none => ("", "")\n\n/-- Gates 11 to 14',
             "    | none => (input.id, input.escape)\n\n/-- Gates 11 to 14",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_only_an_exact_key_binds"),
         ),
         (
             "fresh-spend-evaluated-without-a-reservation",
@@ -1050,8 +1070,8 @@ def main() -> int:
             "    | some reason => .violation reason\n"
             "    | none =>\n"
             "      let live",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_full_history_refuses"),
         ),
         (
             "mark-read-from-staged-requests-alone",
@@ -1059,16 +1079,16 @@ def main() -> int:
             "    row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id) ||\n"
             "  s.consumed.any fun row => row.intent.duress && !c.id.isEmpty && row.intent.id == c.id\n",
             "    row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id)\n",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_a_marked_pair_arms_at_every_decision"),
         ),
         (
             "settlement-ends-an-escape",
             "PolicyCore/Revision5.lean",
             "    if escape then s.locked",
             "    if escape then !c.settled && s.locked",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_only_the_window_ends_an_escape"),
         ),
         (
             "journal-refuses-a-second-authorization",
@@ -1077,89 +1097,89 @@ def main() -> int:
             '  return (s, s.observe',
             '  if !input.resident.all (c.replaces input.fee) then return reject "replacement"\n'
             '  if s.consumed.any (fun row => c.coins.contains row.nonce) then return reject "equivocation"\n'
-            '  return ({ s with consumed := c.coins.map (⟨·, 2 ^ 63, 0⟩) ++ s.consumed }, s.observe',
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            '  return ({ s with consumed := c.coins.map (⟨·, 2 ^ 63, 0, {}⟩) ++ s.consumed }, s.observe',
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_release_leaves_no_trace"),
         ),
         (
             "equal-fee-refresh-replaces",
             "PolicyCore/Revision5.lean",
             "old.coins == c.coins && old.fee < fee",
             "old.coins == c.coins && old.fee ≤ fee",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_release_binds_one_commitment"),
         ),
         (
             "wall-step-frees-a-hot-charge",
             "PolicyCore/Revision5.lean",
             "  input.elapsed ≤ c.reservedAt + 1000 * window || input.now ≤ c.expiry",
             "  input.now ≤ c.expiry",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_hot_window"),
         ),
         (
             "exposed-charge-refunded",
             "PolicyCore/Revision5.lean",
             "  !r.exposed && r.expiry < raw &&",
             "  r.expiry < raw &&",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_refund_is_unexposed"),
         ),
         (
             "escape-row-dies-with-its-commitment",
             "PolicyCore/Revision5.lean",
             "  now ≤ c.expiry || (!c.refresh && c.opened &&",
             "  now ≤ c.expiry && (!c.refresh || c.opened ||",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_escape_row_lives_to_its_close"),
         ),
         (
             "later-decisions-keep-an-opened-row",
             "PolicyCore/Revision5.lean",
             "    now ≤ c.decidedAt + s.config.duressDelay",
             "    now ≤ max s.deadline c.decidedAt + s.config.duressDelay",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_row_leaves_by_its_own_times"),
         ),
         (
             "clock-spike-lasts",
             "PolicyCore/Revision5.lean",
             "  let now := max s.highWater raw\n",
             "  let now := max s.wall raw\n",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_a_corrected_clock_is_followed"),
         ),
         (
             "pruned-nonce-leaves-no-high-water",
             "PolicyCore/Revision5.lean",
             "(fun water row => max water row.expiry) s.highWater",
             "(fun water _ => water) s.highWater",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_pruned_nonce_stays_expired"),
         ),
         (
             "escape-leaves-before-its-window",
             "PolicyCore/Revision5.lean",
             "c.duress && s.armed && s.deadline ≤ s.wall\n",
             "c.duress && s.armed\n",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_no_escape_before_its_window"),
         ),
         (
             "cutoff-forgets-the-ratchet",
             "PolicyCore/Revision5.lean",
             "def State.latest (s : State) : Nat := max s.ratchet s.wall\n",
             "def State.latest (s : State) : Nat := s.wall\n",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_ratchet_outlives_a_corrected_clock"),
         ),
         (
             "channel-reads-the-policy-clock",
             "PolicyCore/Revision5.lean",
             "  let now := max s.channelWater input.now\n",
             "  let now := max s.wall input.now\n",
-            ["lake", "build", "PolicyProofs.Revision5Proofs"],
-            "Revision5Proofs",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_channel_clock_is_its_own"),
         ),
         (
             "sorry-axiom-plant",
