@@ -75,8 +75,9 @@ requirements:
       - recovery-fee-is-not-the-rate-times-the-size
       - recovery-pays-an-address-of-another-network
   - id: OPR-73
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified
-    limits: the artifact only; the checks of a holder have no command
+    limits: the artifact only; the checks of a holder have no command and are steps of the operator guide
     implementation: crates/policy-btc/src/recovery.rs
     tests:
       - crates/policy-operator/src/recover/tests.rs
@@ -117,9 +118,9 @@ requirements:
       - lost-output-is-a-success
       - manifest-fields-judged-before-the-revision
   - id: OPR-57
-    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: partial
-    limits: a step of the operator guide with its table of oracles; the program does not ask whether it was done
+    limits: steps of the operator guide, with its table of oracles and the comparison on each registered device; no program asks whether they were done
     implementation: docs/operator-guide.md
     tests:
       - crates/policy-operator/tests/ceremony.rs
@@ -153,6 +154,9 @@ requirements:
     tests:
       - crates/policy-btc/src/scripted/spend.rs
       - crates/policy-operator/src/submit/tests.rs
+      - crates/policy-verify/tests/validate.rs
+    controls:
+      - validator-without-the-policy-core
   - id: OPR-24
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified

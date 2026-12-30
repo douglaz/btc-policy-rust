@@ -133,6 +133,28 @@ the reason in [Fleet health](#2-fleet-health).
 This program keeps no record of a retired vault. When you retire one, stop using its address and
 tell everybody who has it: `receive` still prints it.
 
+### Register the vault on each device
+
+This is for a vault that was sealed with the [option for hardware signers](revision-five-ceremony.md#the-option-for-hardware-signers).
+Only the ceremony can take that option. The user's device and the device of each recovery key register the vault and prove
+that they mean this one. **Do not fund the vault until all four have.**
+
+1. Work on a machine that is not the coordinator's, with a copy of the sealed folder. Show first that the copy is the
+   federation's. Every guardian reads `expected_manifest_hash` on its own host, in the file that it started from. All of them
+   must name the hash of `sealed/manifest-hash.txt`. One that does not is enough to stop: a hostile coordinator can seal one
+   guardian's real keys beside keys of its own.
+2. Run `btc-policy-operator-rs backup-verify-v2 sealed`. It must say `wallet policy file: yes`. Then print the address with
+   `btc-policy-operator-rs receive --sealed sealed`.
+3. In the vendor's own tool, give the device a name for the vault, and the `descriptor_template` and the `keys` of
+   `sealed/wallet-policy.json`. A device that keeps no registration returns a code, which its tool needs for each signature.
+   Keep that code with the file.
+4. Let the device show the address at index 0 of the first branch (`0/0`). It must be the address of step 2, character for
+   character. **If it is not, do not fund the vault.**
+
+The address is a hash of the whole script, so this one comparison covers every key, their order, the threshold and the
+lock. The device cannot make it for you. Each of the tested ones registered another guardian's key, two exchanged keys and
+another lock without a word, and then showed another address.
+
 ### The coins
 
 ```bash
@@ -207,25 +229,46 @@ for a young coinbase output how many blocks.
 - Bitcoin Core takes no request over 32 MiB. If a holder signs with it and the file is larger, name
   fewer coins.
 - `--out` is always a new file. No file is replaced, so give a new name for each run.
+- A hardware signer finds its key by a field in the file. `plan` writes the fields of the three recovery keys if the vault has
+  a wallet policy file. With `--backup`, add `--wallet-policy wallet-policy.json`. With `--sealed`, the command reads the file
+  itself. A file that does not belong to the vault is refused. `--backup` alone then still writes the same payment without
+  those fields, for a signer that needs none.
 
 ### Step 2: two holders sign
 
-Send `recovery.psbt` to the first holder, and what comes back to the second. Tell each of them the
-address **by another way** than the file, such as by voice. Each holder uses their own machine,
-their own copy of `descriptor-backup.json` and their own Bitcoin Core, and checks before signing:
+Send `recovery.psbt` to the first holder, and what comes back to the second. Tell each of them two things
+**by another way** than the file, such as by voice: the address, and **the highest fee** that you accept. Choose that fee
+yourself. Do not read it from the coordinator's display.
 
-1. Each input is a coin of the vault. `decodepsbt` lists the inputs. `gettxout <TXID> <VOUT>` must
-   show each one with the address that `deriveaddresses` gives for the backup's descriptor.
-2. The one output pays the address that you told them.
-3. There is no other output, and the amount is that of the coins less a fee that you both accept.
+Each holder uses their own machine, their own copy of `descriptor-backup.json` and their own Bitcoin Core. No guardian
+takes part in a Recovery, so nobody else finds a wrong file. The holder reads it before the key signs:
 
-A holder who sees anything else does not sign.
+```bash
+bitcoin-cli -stdin decodepsbt < recovery.psbt > recovery.json
+jq -c '.tx.vout[] | [.value, .scriptPubKey.address]' recovery.json
+jq -r '.tx.vin[] | "\(.txid) \(.vout)"' recovery.json | while read -r txid vout; do
+  bitcoin-cli gettxout "$txid" "$vout" | jq -c '[.value, .scriptPubKey.address]'
+done
+```
+
+1. The first list has the outputs. There is **one**, and it pays the address that you told them.
+2. The second list has one line for each input, from the holder's own chain. Each names the vault's address, which
+   `deriveaddresses` gives for the backup's descriptor. An empty line is a coin that does not exist.
+3. The fee is the sum of the second list less the output. It is not above the highest fee that you named.
+
+A holder who sees anything else does not sign, and neither does one who was told no address or no highest fee. The file may
+already have the other holder's signature, and fields that name the three recovery keys. Both are in order.
+
+**A device's screen does not replace this check.** A device hides an output to the second branch of the vault's policy,
+because it takes it for change. The coins would then be outside the vault, where only the recovery keys can move them, after
+the lock has run again. As a second sign, the amount and the fee on the screen add up to the sum of the second list. If they
+do not, something is hidden.
 
 The holder signs with a tool that knows the vault's script and signs `SIGHASH_ALL`. The tests of
 this repository use Bitcoin Core's `descriptorprocesspsbt`, which needs no wallet: its descriptor
 is that of the backup without the `#` and what follows, with the holder's own public key replaced
 by their private key in WIF, its signature type is `ALL`, and `finalize` is `false`. A file that a
-signer finalized is refused in step 3. Whoever sees
+signer finalized is refused in step 3, and so is one with a global extended public key. Whoever sees
 that descriptor holds the key, so use an offline machine and keep it out of the shell history.
 
 ### Step 3: finalize
@@ -310,8 +353,70 @@ way. One that runs with `-blocksonly` always does. It can spend the unconfirmed 
 payment of this vault. The lines after "what this display does not show" are those of the
 [list below](#what-the-display-cannot-show) that apply to this payment.
 
-Sign `hot.psbt` and `escape.psbt` with your signer. **Compare every amount and address that it shows with
+Sign `hot.psbt` and `escape.psbt` with your signer. For a device, read
+[Signing with a hardware signer](#signing-with-a-hardware-signer) first. **Compare every amount and address that it shows with
 this output**, and sign neither if one differs.
+
+### Signing with a hardware signer
+
+If the vault has a wallet policy file, `spend plan` and `refresh plan` name the user key in the PSBTs, so that the
+[registered device](#register-the-vault-on-each-device) finds it. The device reviews one transaction at a time. It does not
+know that a payment needs its Escape, and it hides an output that it takes for its own change. So there is a check before it
+and one on it.
+
+**Before the device, the whole request.** On a machine that is not the coordinator's, with that machine's own copy of the
+sealed folder, check `request.json` and take the PSBTs out of the file that was checked:
+
+```bash
+cp payment/request.json checked.json &&
+  btc-policy-verify-rs validate sealed checked.json &&
+  jq -r .spend.spend checked.json > hot.psbt &&
+  jq -r .spend.escape checked.json > escape.psbt
+```
+
+For a refresh, the one PSBT is `.refresh.refresh`. Give the device nothing before the whole request has passed. On the
+coordinator's own machine the command finds a mistake, but nothing that a hostile machine wants to hide.
+
+**On the device, one review for each PSBT:**
+
+| Review | Compare |
+| --- | --- |
+| `hot.psbt` | The destination and the amount with the payment that you want |
+| `escape.psbt` | The one destination with the escape address in your own written record. Take that record once from the escape wallet, never from the coordinator: it is the address at index 0 of the sealed escape descriptor |
+| `refresh.psbt` | The one destination with the vault's address |
+| each of them | Every other output, also one that the device calls its own, with the vault's address that `receive` prints |
+
+**If the review of the Escape does not come, do not let the signed `hot.psbt` leave your hands.** Nothing on the screen says
+that one is missing. Whoever holds that file can complete it with any Escape that you sign over the same coins, before
+or after. If it may have left, sign no other Escape over those coins, unless you still accept the payment. The danger ends
+when one of its coins has moved, for example by a confirmed refresh.
+
+The tool that drives the device must return the PSBT with the device's signature and nothing else. It must not finalize it
+and must not add a global extended public key: every command refuses such a file.
+
+**Tested on a simulator only.** Each device below was driven by its vendor's host library, on regtest, in a 2-of-3 vault that
+these programs sealed and guarded. No real device was used.
+
+| Device | Version | Signed | What to know |
+| --- | --- | --- | --- |
+| BitBox02 | firmware 9.30.0 | as the user: a payment, an Escape and a refresh that confirmed. As a recovery key: a Recovery that confirmed | It keeps the registration. It shows the change as `This BitBox (same account)` with the address |
+| Ledger Nano S Plus | Bitcoin app 2.5.1 | the same | It keeps no registration: its tool stores a code. It shows the change as one more payment |
+| Ledger Nano X | Bitcoin app 2.5.1 | as a recovery key: a Recovery that confirmed | The same |
+
+All three showed the vault's address. The BitBox02 and the Nano S Plus also signed a payment with a third output, to the second
+branch of the vault's policy, and showed nothing of it. `validate`, `spend submit` and a guardian refused that file. Do not
+use a device that does not show the destination and the amount of every output outside its own policy.
+
+**Real devices before real money.** Before the first deposit to a mainnet vault with this option, you and at least two holders
+of recovery keys do this on `signet`, with the models and the firmware versions that you will use, and with a vault of the same
+threshold and the same number of guardians:
+
+1. Register the vault on each device, with the comparison of the address.
+2. Sign a payment and read both reviews. Every guardian accepts it, and it confirms.
+3. Sign a refresh. It confirms.
+4. Sign a Recovery that `recover finalize` accepts.
+
+Write down each model and its firmware version. After a change of firmware, do it again.
 
 ### Step 2: submit
 
@@ -498,7 +603,8 @@ Compare what the signer shows with the display above.
   one of them is past 5/6 of its lock. Those coins stay as they are. Plan again when fees are lower, or spend them.
 - If a coin of the vault is being spent in the mempool, nothing is planned until that is settled.
 
-Each output must go to the address of your vault. Your signer signs each `refresh.psbt`.
+Each output must go to the address of your vault. Your signer signs each `refresh.psbt`. For a device, check the request of
+each batch first, as in [Signing with a hardware signer](#signing-with-a-hardware-signer).
 
 ### Step 2: submit
 

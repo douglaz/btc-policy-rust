@@ -24,7 +24,8 @@ Bitcoin Core's, as the [operator guide](docs/operator-guide.md#3-the-deposit-add
 
 `btc-policy-operator-rs spend plan` and `spend submit` make a payment, with your signer between them. The
 [operator guide](docs/operator-guide.md#5-paying-from-the-vault) says what each output means, and when a payment
-must not be authorized again.
+must not be authorized again. A hardware signer can sign for a vault whose ceremony
+[took that option](docs/revision-five-ceremony.md#the-option-for-hardware-signers).
 `freeze` stops a payment while the guardians hold it, and `refresh` starts the time locks of old coins again.
 
 If the guardians are gone, `btc-policy-operator-rs recover` moves the vault's coins with

@@ -60,6 +60,8 @@ bytes are the canonical ones. `seal`, `backup-verify-v2` and `btc-policy-verify-
 that writes the devices' fields into a PSBT needs the file, so a damaged one stops nothing else. `backup-verify-v2` says
 whether the set has it.
 
+Before the first deposit, [each device registers the vault](operator-guide.md#register-the-vault-on-each-device).
+
 The option is taken at the ceremony or not at all. Without it, the input, the set and the vault are what they were.
 
 ## Reply and storage
