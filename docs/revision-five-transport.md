@@ -78,6 +78,12 @@ answers `HISTORY_CAPACITY` to every new Spend and Refresh. Nothing frees the spa
 requests that it accepted before stay in force, and so does Lockdown. If too few guardians
 have room for a quorum, move the coins with the recovery keys.
 
+**A coordinator can fill that history for good without your key.** Transactions that you signed
+once are enough: it sends them again with another expiry or other bytes around them, and each
+one is charged. On a full guardian a request with the Duress PIN still counts, stops every Hot
+spend and brings Lockdown, but its own Escape is refused with it. Only an Escape that the
+guardian had accepted before can then be sent.
+
 ## Chain backend
 
 A start exits 120 with `backend check failed` unless the guardian's own Bitcoin
