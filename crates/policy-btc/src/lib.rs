@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Default bound on a Bitcoin Core JSON-RPC response body (8 MiB). `call_bounded` takes another.
 pub const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -667,6 +667,28 @@ fn basic(line: &[u8]) -> Zeroizing<Vec<u8>> {
     login
 }
 
+/// The bytes of one reply in the one allocation that is made for it. The part that was opened for reading
+/// is wiped when it goes. Most replies are far below the cap, and the rest of the space never held a byte.
+struct Received(Vec<u8>);
+
+impl Received {
+    /// The free space after `end`, which is opened a piece at a time up to `most`. It never moves.
+    fn room(&mut self, end: usize, most: usize) -> &mut [u8] {
+        if end == self.0.len() {
+            let open = (end + (64 << 10)).min(most);
+            debug_assert!(open <= self.0.capacity());
+            self.0.resize(open, 0);
+        }
+        &mut self.0[end..]
+    }
+}
+
+impl Drop for Received {
+    fn drop(&mut self) {
+        self.0.as_mut_slice().zeroize();
+    }
+}
+
 /// Read one raw reply, its headers included, into a buffer of one byte more than the cap (`OPR-50`).
 /// It ends with the bytes that its one content-length declares, or else at the end of the stream. The
 /// backend can hold a finished connection open, so this side closes it.
@@ -675,12 +697,11 @@ fn read_operator_reply(
     cap: usize,
     received: &AtomicU64,
 ) -> Result<Value, BtcError> {
-    // Every buffer is wiped whole, and most replies are far below the cap.
-    let mut raw = Zeroizing::new(vec![0u8; (cap + 1).min(16 << 10)]);
+    let mut raw = Received(Vec::with_capacity(cap + 1));
     let (mut end, mut head, mut total) = (0, None, None);
-    while end < raw.len() {
+    while end <= cap {
         let read = stream
-            .read(&mut raw[end..])
+            .read(raw.room(end, cap + 1))
             .map_err(|err| BtcError::Network(err.to_string()))?;
         if read == 0 {
             break;
@@ -688,13 +709,13 @@ fn read_operator_reply(
         let from = end.saturating_sub(3);
         end += read;
         if head.is_none() {
-            let blank = raw[from..end].windows(4).position(|part| part == b"\r\n\r\n");
+            let blank = raw.0[from..end].windows(4).position(|part| part == b"\r\n\r\n");
             head = blank.map(|at| from + at);
             total = head.and_then(|head| {
                 // Only a final response ends at its length.
-                let first = raw[..head].split(|byte| *byte == b'\n').next()?;
+                let first = raw.0[..head].split(|byte| *byte == b'\n').next()?;
                 operator_status(first).filter(|status| *status >= 200)?;
-                let length = content_length(&raw[..head]).ok()??;
+                let length = content_length(&raw.0[..head]).ok()??;
                 length.checked_add(head + 4).filter(|total| *total <= cap)
             });
         }
@@ -703,14 +724,9 @@ fn read_operator_reply(
             end = total;
             break;
         }
-        if end == raw.len() && end <= cap {
-            let mut wider = Zeroizing::new(vec![0; (4 * end).min(cap + 1)]);
-            wider[..end].copy_from_slice(&raw);
-            raw = wider;
-        }
     }
     let _ = stream.stream.shutdown(Shutdown::Both);
-    let raw = &raw[..end];
+    let raw = &raw.0[..end];
     if raw.is_empty() {
         return Err(BtcError::Network(
             "the backend closed without a reply".into(),
