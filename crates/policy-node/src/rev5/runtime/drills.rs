@@ -881,7 +881,7 @@ fn check_escape_pass(extra_due: bool) {
                 asked.lock().unwrap().push(id.clone());
                 if let Some(runtime) = reader.lock().unwrap().upgrade() {
                     let state = runtime.state();
-                    let selected = state.escape_history.values().filter(|slot| slot.selected);
+                    let selected = state.escape_history.iter().filter(|(_, slot)| slot.selected);
                     counts.lock().unwrap().push(selected.count());
                 }
                 if shown.lock().unwrap().contains(&id) {
@@ -932,7 +932,7 @@ fn check_escape_pass(extra_due: bool) {
             spend: Arc::clone(&candidate.spend),
             selected: false,
         };
-        Arc::make_mut(&mut state.escape_history).insert(id.into(), material);
+        state.escape_history.insert(id.into(), material);
         state.candidates.insert(id.into(), candidate);
     }
     drop(state);
@@ -944,7 +944,7 @@ fn check_escape_pass(extra_due: bool) {
         "a due Escape must be reached"
     );
     // "b" is resident and only settles here. "a" is due only with its holder quorum.
-    let selected = |id: &str| runtime.state().escape_history[id].selected;
+    let selected = |id: &str| runtime.state().escape_history.get(id).unwrap().selected;
     assert_eq!((selected("a"), selected("b")), (extra_due, true));
     let first = taken.lock().unwrap().first().copied();
     assert_eq!(first, Some(1 + usize::from(extra_due)), "taken before the first read");
@@ -1068,7 +1068,7 @@ fn an_early_lockdown_sends_no_escape_before_its_window() {
         let state = runtime.state();
         let mut candidates = state.candidates.values();
         candidates.any(|candidate| candidate.is_escape && candidate.released)
-            || state.escape_history.values().any(|slot| slot.selected)
+            || state.escape_history.iter().any(|(_, slot)| slot.selected)
     };
     until(DURESS + LONGER.get() + 5, "a signed Escape", || {
         let begun = federation.members.iter().any(|(runtime, ..)| begun(runtime));
@@ -1538,8 +1538,8 @@ fn scripted_view(unrelated: usize, drift: Drift) -> ([u64; 3], bool, bool) {
         let other = federation.psbt((COIN.0, 3, COIN.2), &federation.escape, ESCAPE_FEE);
         let spend = Arc::new(Spend::decode(&other.0, &federation.vault).unwrap());
         let mut state = runtime.state();
-        Arc::make_mut(&mut state.escape_history)
-            .insert("other".into(), EscapeMaterial { spend, selected });
+        let material = EscapeMaterial { spend, selected };
+        state.escape_history.insert("other".into(), material);
     }
     *active.lock().unwrap() = Arc::downgrade(runtime);
     let _ = runtime.release_one("escape", &spend, true);
@@ -1588,13 +1588,14 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
         assert_eq!(refused["refusal"]["code"], "USER_SIG_INVALID", "{refused}");
         {
             let state = federation.members[0].0.state();
-            assert!(state.authorized.is_empty() && state.candidates.is_empty());
-            assert!(state.escape_history.is_empty() && state.acceptance_keys.is_empty());
+            assert!(state.authorized.iter().next().is_none() && state.candidates.is_empty());
+            assert!(state.escape_history.iter().next().is_none());
+            assert!(state.acceptance_keys.is_empty());
         }
         let txid = federation.submit(COIN, pin);
         let state = federation.members[0].0.state();
-        let mut materials = state.escape_history.values();
-        let slot = materials
+        let mut materials = state.escape_history.iter();
+        let (_, slot) = materials
             .next()
             .expect("the accepted Escape has a retained slot");
         assert_eq!(slot.spend.tx.txid_display_hex(), txid);
@@ -1602,6 +1603,36 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
         assert!(locked || !slot.selected, "only Lockdown selects");
         assert!(materials.next().is_none());
     }
+}
+
+/// `STO-7`: a request is charged for its own transactions, and one without room leaves nothing behind.
+#[test]
+fn a_spend_without_room_in_the_history_is_refused() {
+    let script = Arc::new(Script::default());
+    let federation = script.federation(SLACK);
+    let runtime = &federation.members[0].0;
+    let filler = Command {
+        nonce: "filler".into(),
+        id: "filler".into(),
+        expiry: wall() + 100,
+        refresh: true,
+        present: true,
+        size: 1000,
+        age: 1000,
+        history: policy_ffi::rev5::History {
+            bytes: 128 * 1024 * 1024 - 3000,
+            ..Default::default()
+        },
+        ..runtime.command("admit")
+    };
+    let filled = runtime.state().apply(&filler, true).unwrap();
+    assert_eq!(filled.code, "accepted");
+    let (reply, _) = federation.ask(COIN, NORMAL_PIN);
+    assert_eq!(reply["refusal"]["code"], "HISTORY_CAPACITY", "{reply}");
+    assert_eq!(reply["refusal"]["check"], "retained_history_capacity");
+    let state = runtime.state();
+    assert!(state.authorized.iter().next().is_none() && state.candidates.is_empty());
+    assert!(state.escape_history.iter().next().is_none() && state.acceptance_keys.is_empty());
 }
 
 /// `CNF-158`: a locked-out guardian binds a Duress request to a pair only by its exact bytes. With
@@ -2061,7 +2092,8 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
         (right.clone(), (true, false)),
         (prior.clone(), (true, false)),
     ]);
-    let history = Arc::new(BTreeMap::from([
+    let mut history = History::default();
+    for (txid, known) in [
         (
             common.clone(),
             Authorized {
@@ -2090,14 +2122,16 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
                 role: Role::Refresh,
             },
         ),
-    ]));
+    ] {
+        history.insert(txid, known);
+    }
     let rpc = &federation.members[0].0.rpc;
     let try_view = || {
         let pinned = Pinned {
             epoch: 0,
             target: Arc::clone(&target),
-            history: Arc::clone(&history),
-            escape_history: Arc::default(),
+            history: history.clone(),
+            escape_history: Retained::default(),
             cache: None,
             role: Role::Refresh,
         };
@@ -2171,7 +2205,7 @@ fn named_ancestry_reuses_the_diamond_and_proves_refresh_replacement() {
         {
             let mut state = runtime.state();
             assert_eq!(state.apply(&admit, true).unwrap().code, "accepted");
-            state.authorized = Arc::clone(&history);
+            state.authorized = history.clone();
             state.authorize(&candidate, Role::Refresh);
             state.candidates.insert(id.clone(), candidate);
         }

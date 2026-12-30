@@ -6,6 +6,8 @@ use policy_ffi::TxOut;
 
 const ANCESTORS: usize = 24;
 const BATCH: usize = 128;
+/// Of a retained map, which holds 65,536 entries at most.
+const PARTS: usize = 256;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Point(String, u32);
@@ -186,7 +188,48 @@ pub(super) struct Authorized {
     pub(super) role: Role,
 }
 
-pub(super) type History = BTreeMap<String, Authorized>;
+pub(super) type History = Retained<Authorized>;
+
+/// A map that lives as long as the guardian. A snapshot copies no entry, and a write copies only the
+/// entries of the one part that a snapshot still holds, so a full map stops no request (`STO-7`).
+#[derive(Clone)]
+pub(super) struct Retained<V>(Vec<Arc<BTreeMap<String, V>>>);
+
+impl<V> Default for Retained<V> {
+    fn default() -> Self {
+        Self((0..PARTS).map(|_| Arc::default()).collect())
+    }
+}
+
+impl<V: Clone> Retained<V> {
+    fn part(key: &str) -> usize {
+        key.bytes().fold(0, |sum: usize, byte| {
+            sum.wrapping_mul(31).wrapping_add(byte.into())
+        }) % PARTS
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<&V> {
+        self.0[Self::part(key)].get(key)
+    }
+
+    pub(super) fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        let part = &mut self.0[Self::part(key)];
+        part.contains_key(key)
+            .then(|| Arc::make_mut(part).get_mut(key))?
+    }
+
+    /// The first value of a key stays.
+    pub(super) fn insert(&mut self, key: String, value: V) {
+        let part = &mut self.0[Self::part(&key)];
+        if !part.contains_key(&key) {
+            Arc::make_mut(part).insert(key, value);
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
+        self.0.iter().flat_map(|part| part.iter())
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct EscapeMaterial {
@@ -360,8 +403,8 @@ impl ReadPlan<'_> {
 pub(super) struct Pinned {
     pub(super) epoch: u64,
     pub(super) target: Arc<Spend>,
-    pub(super) history: Arc<History>,
-    pub(super) escape_history: Arc<BTreeMap<String, EscapeMaterial>>,
+    pub(super) history: History,
+    pub(super) escape_history: Retained<EscapeMaterial>,
     pub(super) cache: Option<Arc<Cache>>,
     pub(super) role: Role,
 }
@@ -561,8 +604,9 @@ fn protected_value(pinned: &Pinned, cache: &Cache, reads: &Reads, vault: &[u8]) 
             .coin(&point, true)?
             .filter(|coin| coin.confirmations == 0)
         {
-            let expected = &pinned.history[&point.0].spend.tx.outputs[point.1 as usize];
-            if &coin.output != expected {
+            let known = pinned.history.get(&point.0);
+            let outputs = known.map(|known| &known.spend.tx.outputs);
+            if outputs.and_then(|outputs| outputs.get(point.1 as usize)) != Some(&coin.output) {
                 return Err("sampled authorized output differs from its exact transaction".into());
             }
             live.insert(point, coin.output.amount);
@@ -570,9 +614,9 @@ fn protected_value(pinned: &Pinned, cache: &Cache, reads: &Reads, vault: &[u8]) 
     }
     let selected = pinned
         .escape_history
-        .values()
-        .filter(|material| material.selected)
-        .map(|material| &material.spend);
+        .iter()
+        .filter(|(_, material)| material.selected)
+        .map(|(_, material)| &material.spend);
     for spend in std::iter::once(&pinned.target).chain(selected) {
         for (input, claimed) in spend.tx.inputs.iter().zip(&spend.prevouts) {
             let point = Point::input(input);
@@ -594,4 +638,37 @@ fn protected_value(pinned: &Pinned, cache: &Cache, reads: &Reads, vault: &[u8]) 
         .try_fold(0u64, |acc, value| acc.checked_add(*value))
         .filter(|amount| *amount > 0)
         .ok_or_else(|| "empty or overflowing protected value".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COPIES: AtomicUsize = AtomicUsize::new(0);
+
+    struct Counted;
+
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            COPIES.fetch_add(1, Ordering::Relaxed);
+            Self
+        }
+    }
+
+    #[test]
+    fn a_write_beside_a_snapshot_copies_a_small_part_of_a_full_history() {
+        const FULL: usize = 65_536;
+        let key = |index: usize| format!("{index:064x}");
+        let mut history = Retained::default();
+        for index in 0..FULL {
+            history.insert(key(index), Counted);
+        }
+        let snapshot = history.clone();
+        assert_eq!(COPIES.load(Ordering::Relaxed), 0);
+        history.insert(key(FULL), Counted);
+        assert!(COPIES.load(Ordering::Relaxed) < FULL / 64);
+        assert!(snapshot.get(&key(FULL)).is_none() && history.get(&key(FULL)).is_some());
+        assert_eq!(snapshot.iter().count(), FULL);
+    }
 }

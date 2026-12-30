@@ -72,6 +72,30 @@ RUST_CONTROLS = [
         "rev5::tests::a_commitment_that_a_wrong_clock_removed_stays_out_and_keeps_its_duress_bit",
     ),
     (
+        "refused-request-gives-its-charge-back",
+        "policy-ffi",
+        "../lean/PolicyCore/Revision5.lean",
+        "  | .violation _ | .escapeViolation _ | .accepted",
+        "  | .violation _ | .accepted",
+        "rev5::tests::a_full_history_refuses_only_what_is_new",
+    ),
+    (
+        "request-charged-without-its-own-bytes",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "bytes: primary.retained_bytes() + bytes,",
+        "bytes: 0 * (primary.retained_bytes() + bytes),",
+        "rev5::runtime::drills::a_spend_without_room_in_the_history_is_refused",
+    ),
+    (
+        "whole-history-copied-for-one-write",
+        "policy-node",
+        "policy-node/src/rev5/runtime/view.rs",
+        "const PARTS: usize = 256;",
+        "const PARTS: usize = 1;",
+        "rev5::runtime::view::tests::a_write_beside_a_snapshot_copies_a_small_part_of_a_full_history",
+    ),
+    (
         "arm-hook-finds-no-pair",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
@@ -91,7 +115,7 @@ RUST_CONTROLS = [
         "duress-alone-allocates-an-escape-history-slot",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
-        "                Arc::make_mut(&mut state.escape_history).insert(\n"
+        "                state.escape_history.insert(\n"
         "                    command.escape.clone(),\n"
         "                    EscapeMaterial {\n"
         "                        spend: Arc::clone(&escape.spend),\n"
@@ -100,7 +124,7 @@ RUST_CONTROLS = [
         "                );",
         "                let pin = self.held.pins.classify(req.pin().as_bytes())?;\n"
         "                if matches!(pin, PinVerdict::Duress) {\n"
-        "                    Arc::make_mut(&mut state.escape_history).insert(\n"
+        "                    state.escape_history.insert(\n"
         "                        command.escape.clone(),\n"
         "                        EscapeMaterial { spend: Arc::clone(&escape.spend), selected: false },\n"
         "                    );\n"
@@ -409,9 +433,8 @@ RUST_CONTROLS = [
         '            if decision.locked_down {\n'
         '                // The core decides by holder quorum and by the Duress bit of every Carrier of the\n'
         '                // pair. Take all its due Escapes before this pass releases or settles one.\n'
-        '                let materials = Arc::make_mut(&mut state.escape_history);\n'
         '                for (id, _) in &work {\n'
-        '                    if let Some(material) = materials.get_mut(id) {\n'
+        '                    if let Some(material) = state.escape_history.get_mut(id) {\n'
         '                        material.selected = true;\n'
         '                    }\n'
         '                }\n'
@@ -432,7 +455,7 @@ RUST_CONTROLS = [
         '            if self.poisoned() || self.locked.load(Ordering::Acquire) != locked {\n'
         '                break;\n'
         '            }\n'
-        '            if let Some(slot) = Arc::make_mut(&mut self.state().escape_history).get_mut(&id) {\n'
+        '            if let Some(slot) = self.state().escape_history.get_mut(&id) {\n'
         '                slot.selected = true;\n'
         '            }\n',
         "rev5::runtime::drills::one_failed_escape_does_not_end_the_release_pass",
@@ -991,6 +1014,25 @@ def main() -> int:
             "PolicyCore/Revision5.lean",
             '    | none => ("", "")\n\n/-- Gates 11 to 14',
             "    | none => (input.id, input.escape)\n\n/-- Gates 11 to 14",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
+            "fresh-spend-evaluated-without-a-reservation",
+            "PolicyCore/Revision5.lean",
+            "  else if s.retained input then .repeated\n"
+            "  else if !s.room input then .history\n"
+            "  else if !input.present then .preflight\n"
+            "  else match input.violation s.config with\n"
+            "    | some reason => .violation reason\n"
+            "    | none =>\n"
+            "      let live",
+            "  else if s.retained input then .repeated\n"
+            "  else if !input.present then .preflight\n"
+            "  else match input.violation s.config with\n"
+            "    | some reason => .violation reason\n"
+            "    | none =>\n"
+            "      let live",
             ["lake", "build", "PolicyProofs.Revision5Proofs"],
             "Revision5Proofs",
         ),

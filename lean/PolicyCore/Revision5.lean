@@ -40,6 +40,24 @@ structure Resident where
   fee : Nat
   deriving FromJson
 
+/-- Retained history, which lives as long as the process (`STO-7`). -/
+structure History where
+  /-- Escape accounting records, and the inputs that they name. -/
+  records : Nat := 0
+  refs : Nat := 0
+  /-- Transactions, and the inputs that lead to their ancestors. -/
+  entries : Nat := 0
+  edges : Nat := 0
+  bytes : Nat := 0
+  deriving FromJson, DecidableEq
+
+def History.add (a b : History) : History :=
+  ⟨a.records + b.records, a.refs + b.refs, a.entries + b.entries, a.edges + b.edges, a.bytes + b.bytes⟩
+
+/-- The fixed ceilings of `STO-7`. -/
+def History.within (h : History) : Bool :=
+  h.records ≤ 4096 && h.refs ≤ 262144 && h.entries ≤ 65536 && h.edges ≤ 262144 && h.bytes ≤ 134217728
+
 structure Command where
   kind : String
   now : Nat
@@ -78,12 +96,15 @@ structure Command where
   escapeViolation : Option Violation
   /-- What a release would replace. Without it, every input is unspent. -/
   resident : Option Resident := none
+  /-- What the history of this request takes, and what its exact replay key takes while it is live. -/
+  history : History := {}
+  keyBytes : Nat := 0
   deriving FromJson
 
 /-- The gate that ended one admitted request. -/
 inductive Gate where
   | accepted | repeated
-  | oversize | horizon | lateExpiry | lateHorizon | pinBudget | pin | malformed | preflight
+  | oversize | horizon | lateExpiry | lateHorizon | pinBudget | pin | malformed | history | preflight
   | violation (reason : Violation) | velocity | ledgerFull | escapeViolation (reason : Violation) | coverage
   | schedule | identity | capacity
   | subordinated | refreshAge | refreshRate
@@ -111,6 +132,7 @@ def Gate.code : Gate → String
   | .pinBudget => "pin_budget"
   | .pin => "pin"
   | .malformed => "undecodable"
+  | .history => "history"
   | .preflight => "preflight"
   | .violation reason => reason.code
   | .velocity => "hot_window"
@@ -126,7 +148,7 @@ def Gate.code : Gate → String
 
 /-- Whether a Spend that ends here counts this node as a holder of its Carrier (`SPN-5`). -/
 def Gate.stages : Gate → Bool
-  | .accepted | .repeated | .lateExpiry | .lateHorizon | .pinBudget | .pin | .preflight
+  | .accepted | .repeated | .lateExpiry | .lateHorizon | .pinBudget | .pin | .history | .preflight
   | .violation .hotBudget | .velocity | .ledgerFull | .schedule | .identity | .capacity => true
   | _ => false
 
@@ -136,11 +158,19 @@ def Gate.precedesLookup : Gate → Bool
   | .lateExpiry | .lateHorizon | .pinBudget | .pin | .malformed => true
   | _ => false
 
+/-- Whether every user signature of the principal had verified when this gate ended the request.
+`STO-7` keeps the history charge from there on, whatever the outcome. -/
+def Gate.verified : Gate → Bool
+  | .violation .sighash | .violation .userSignature => false
+  | .violation _ | .escapeViolation _ | .accepted | .repeated | .velocity | .ledgerFull | .coverage
+  | .schedule | .identity | .capacity | .refreshAge | .refreshRate => true
+  | _ => false
+
 /-- Node-local outcomes are relayed. A policy refusal is not, except an over-cap Spend (`SPN-19`).
-A Refresh relays only its acceptance and its subordination (`SPN-43`). -/
+A Refresh relays only its acceptance, its subordination and a full history (`SPN-43`). -/
 def Gate.propagates (gate : Gate) (refresh : Bool) : Bool :=
   if refresh then match gate with
-    | .accepted | .repeated | .subordinated => true
+    | .accepted | .repeated | .subordinated | .history => true
     | _ => false
   else gate.stages || gate == .horizon
 
@@ -183,6 +213,8 @@ structure Acceptance where
   firstSeen : Nat
   remaining : Nat
   expiry : Nat
+  /-- What the exact key takes in the replay index. -/
+  bytes : Nat := 0
 
 /-- One accepted Hot commitment in the spending window (`POL-16`). -/
 structure Charge where
@@ -234,6 +266,8 @@ structure State where
   candidates : List Candidate := []
   consumed : List Consumed := []
   acceptances : List Acceptance := []
+  /-- The committed charges. Nothing refunds them (`STO-7`). -/
+  history : History := {}
   charges : List Charge := []
   channelNonces : List (Nat × String × Nat) := []
   channelAttempts : List (Nat × Nat) := []
@@ -439,6 +473,20 @@ def State.charged (s : State) (input : Command) (gate : Gate) : List Charge :=
   else { id := input.id, amount := input.hotCharge
          reservedAt := input.elapsed, expiry := input.expiry } :: s.liveCharges input
 
+/-- The committed history with the bytes of the live replay keys, which their pruning returns. -/
+def State.held (s : State) : History :=
+  s.history.add { bytes := (s.acceptances.map (·.bytes)).sum }
+
+/-- `SPN-23` gate 20a: whether the history of a fresh request fits. The ruling is one step, so
+nothing else can take the reserved space before the ruling keeps it or gives it back. -/
+def State.room (s : State) (input : Command) : Bool :=
+  (s.held.add (input.history.add { bytes := input.keyBytes })).within
+
+/-- Keep the charge of this request, if its gate keeps one. An exact replay reuses its earlier
+charge. -/
+def State.record (s : State) (input : Command) (gate : Gate) : State :=
+  { s with history := if gate.verified && !s.retained input then s.history.add input.history else s.history }
+
 /-- Settle what the deciding gate does with the request of a consumed nonce: whether it is relayed,
 whether this node becomes a holder, and which answer it gets. -/
 def State.remember (s : State) (input : Command) (gate : Gate) (row : Consumed)
@@ -447,7 +495,7 @@ def State.remember (s : State) (input : Command) (gate : Gate) (row : Consumed)
   let accepted := gate == .accepted
   let intent := row.intent
   let computed := fun id => if gate.precedesLookup then "" else id
-  let s := s.finish input.nonce (computed input.id) (computed input.escape)
+  let s := (s.finish input.nonce (computed input.id) (computed input.escape)).record input gate
   if !accepted && (input.refresh || !gate.stages) then
     let first := s.acceptance input
     let reply := if gate == .repeated then
@@ -477,7 +525,7 @@ def State.remember (s : State) (input : Command) (gate : Gate) (row : Consumed)
     let next := { s with
       candidates := c :: s.candidates
       acceptances := if c.accepts && !s.acceptances.any (·.key == input.key)
-        then { answer with key := input.key } :: s.acceptances else s.acceptances
+        then { answer with key := input.key, bytes := input.keyBytes } :: s.acceptances else s.acceptances
       charges := s.charged input gate
       deadline
       ratchet := if c.accepts && !input.refresh then s.latest else s.ratchet
@@ -541,6 +589,7 @@ def State.full (s : State) : Bool :=
 def State.ruleSpend (s : State) (input : Command) : Gate :=
   if input.malformed then .malformed
   else if s.retained input then .repeated
+  else if !s.room input then .history
   else if !input.present then .preflight
   else match input.violation s.config with
     | some reason => .violation reason
@@ -562,6 +611,7 @@ def State.ruleRefresh (s : State) (input : Command) : Gate :=
   if input.malformed then .malformed
   else if input.subordinated || s.refreshBlocked then .subordinated
   else if s.retained input then .repeated
+  else if !s.room input then .history
   else if !input.present then .preflight
   else match input.violation s.config with
     | some reason => .violation reason

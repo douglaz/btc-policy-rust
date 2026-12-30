@@ -55,6 +55,18 @@ pub struct Resident {
     pub fee: u64,
 }
 
+/// What a request adds to the history that a guardian keeps for its lifetime (`STO-7`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct History {
+    /// Escape accounting records, and the inputs that they name.
+    pub records: u64,
+    pub refs: u64,
+    /// Transactions, and the inputs that lead to their ancestors.
+    pub entries: u64,
+    pub edges: u64,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Command {
@@ -102,6 +114,11 @@ pub struct Command {
     pub escape_violation: Option<Violation>,
     #[serde(default)]
     pub resident: Option<Resident>,
+    #[serde(default)]
+    pub history: History,
+    /// What the exact key takes while it is live.
+    #[serde(default)]
+    pub key_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -849,6 +866,69 @@ mod tests {
                 let mut before = 1001..1015;
                 let sweeps = before.any(|now| code(&engine, &release("escape-a", now)) == "release");
                 assert_eq!((sweeps, locked(&engine, 1015)), (frozen, frozen));
+            }
+        }
+    }
+
+    /// `STO-7`, `SPN-23` gate 20a: what is new needs room under every ceiling. A charge stays once the
+    /// user's signatures have verified, and only the bytes of a live key come back.
+    #[test]
+    fn a_full_history_refuses_only_what_is_new() {
+        const CEILING: u64 = 134_217_728;
+        let sized = |command: Command, bytes, key_bytes| Command {
+            history: History {
+                bytes,
+                ..History::default()
+            },
+            key_bytes,
+            ..command
+        };
+        let engine = engine();
+        let first = sized(spend("a"), CEILING / 2, 10);
+        assert_eq!(code(&engine, &first), "accepted");
+        let refused = Command {
+            escape_violation: Some(Violation::Change),
+            ..sized(spend("b"), CEILING / 4, 10)
+        };
+        assert_eq!(code(&engine, &refused), "escape:change");
+        let unsigned = Command {
+            early: Some(Violation::UserSignature),
+            ..sized(spend("c"), CEILING / 8, 10)
+        };
+        assert_eq!(code(&engine, &unsigned), "user_signature");
+        let rest = CEILING / 4 - 10;
+        assert_eq!(code(&engine, &sized(spend("d"), rest, 1)), "history");
+        assert_eq!(code(&engine, &sized(spend("e"), rest, 0)), "accepted");
+        let again = Command {
+            nonce: "f".into(),
+            ..first
+        };
+        assert_eq!(code(&engine, &again), "repeated");
+        let later = |id, bytes| at(1301, sized(spend(id), bytes, 0));
+        assert_eq!(code(&engine, &later("g", 11)), "history");
+        assert_eq!(code(&engine, &later("h", 10)), "accepted");
+
+        let ceilings = [4_096, 262_144, 65_536, 262_144, CEILING];
+        for (index, ceiling) in ceilings.into_iter().enumerate() {
+            for (over, answer) in [(1, "history"), (0, "accepted")] {
+                let mut row = [0; 5];
+                row[index] = ceiling + over;
+                let [records, refs, entries, edges, bytes] = row;
+                let history = History {
+                    records,
+                    refs,
+                    entries,
+                    edges,
+                    bytes,
+                };
+                for command in [spend("a"), refresh("a", 10)] {
+                    let command = Command {
+                        history: history.clone(),
+                        ..command
+                    };
+                    let reply = self::engine().step(&command, true).unwrap();
+                    assert_eq!((reply.code.as_str(), reply.relay), (answer, true));
+                }
             }
         }
     }

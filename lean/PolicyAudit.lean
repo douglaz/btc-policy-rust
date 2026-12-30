@@ -52,6 +52,10 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_a_marked_pair_arms_at_every_decision
   , ``PolicyProofs.revision5_only_a_right_pin_waits
   , ``PolicyProofs.revision5_ruling_reads_no_pin
+  , ``PolicyProofs.revision5_step_bounds_history
+  , ``PolicyProofs.revision5_history_bound
+  , ``PolicyProofs.revision5_full_history_refuses
+  , ``PolicyProofs.revision5_exact_replay_is_not_charged
   , ``PolicyProofs.revision5_admission_relay
   , ``PolicyProofs.revision5_violating_spend_stays_local
   , ``PolicyProofs.revision5_violation_preserved

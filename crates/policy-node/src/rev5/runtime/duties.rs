@@ -130,7 +130,7 @@ impl Runtime {
                             "WARNING: the Lockdown attribute was not stored: {error}"
                         ))
                     });
-                    Arc::clone(&state.authorized)
+                    state.authorized.clone()
                 };
                 let (spends, behind) = tower
                     .pass(&self.rpc, &mut |text| voice.say(text))
@@ -179,7 +179,7 @@ impl Runtime {
         for (spend, authorized) in spends.iter().filter_map(|spend| Some((spend, authorized?))) {
             let kind = if spend.recovery {
                 "RECOVERY_PATH_SPEND"
-            } else if !authorized.contains_key(&spend.txid) {
+            } else if authorized.get(&spend.txid).is_none() {
                 "UNRECOGNIZED_SPEND"
             } else {
                 continue;

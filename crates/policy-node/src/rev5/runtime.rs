@@ -46,7 +46,7 @@ mod alerts;
 mod duties;
 mod view;
 use alerts::Alerts;
-use view::{Authorized, EscapeMaterial, Fresh, History, Pinned, Presence, View};
+use view::{Authorized, EscapeMaterial, Fresh, History, Pinned, Presence, Retained, View};
 
 type Result<T> = std::result::Result<T, String>;
 const RETRY: Duration = Duration::from_millis(300);
@@ -394,8 +394,8 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
         outbound: BTreeMap::new(),
         candidates: BTreeMap::new(),
         kept: limits.duress_delay.saturating_add(limits.slack).max(3600),
-        authorized: Arc::default(),
-        escape_history: Arc::default(),
+        authorized: History::default(),
+        escape_history: Retained::default(),
         authority_epoch: 0,
         acceptance_keys: BTreeMap::new(),
         next_acceptance_key: 1,
@@ -524,9 +524,9 @@ struct State {
     /// and closes at `T` and the slack.
     kept: u64,
     /// The txid of every transaction this guardian accepted (`WTC-18`), for the process lifetime.
-    authorized: Arc<History>,
+    authorized: History,
     /// Both PIN paths retain the same checked slot through candidate and acceptance expiry.
-    escape_history: Arc<BTreeMap<String, EscapeMaterial>>,
+    escape_history: Retained<EscapeMaterial>,
     authority_epoch: u64,
     acceptance_keys: BTreeMap<[u8; 32], Vec<AcceptanceKey>>,
     next_acceptance_key: u64,
@@ -543,9 +543,7 @@ impl State {
     fn authorize(&mut self, candidate: &Candidate, role: Role) {
         let spend = Arc::clone(&candidate.spend);
         let txid = spend.tx.txid_display_hex();
-        Arc::make_mut(&mut self.authorized)
-            .entry(txid)
-            .or_insert(Authorized { spend, role });
+        self.authorized.insert(txid, Authorized { spend, role });
     }
 
     /// The core's name for the acceptance that retains exactly this request.
@@ -1073,7 +1071,7 @@ impl Runtime {
             if let Some(escape) = package.escape {
                 let escape = Candidate::new(escape, req.expiry(), true, 0);
                 state.authorize(&escape, Role::Escape);
-                Arc::make_mut(&mut state.escape_history).insert(
+                state.escape_history.insert(
                     command.escape.clone(),
                     EscapeMaterial {
                         spend: Arc::clone(&escape.spend),
@@ -1139,6 +1137,20 @@ impl Runtime {
                 .iter()
                 .fold(0, |sum, out| sum.saturating_add(out.amount));
         }
+        let inputs = |spend: &Spend| spend.tx.inputs.len() as u64;
+        let refs = escape.as_ref().map_or(0, inputs);
+        let bytes = escape.as_ref().map_or(0, Spend::retained_bytes);
+        let records = u64::from(escape.is_some());
+        command.history = policy_ffi::rev5::History {
+            records,
+            refs,
+            entries: 1 + records,
+            edges: inputs(primary) + refs,
+            bytes: primary.retained_bytes() + bytes,
+        };
+        // The index holds the exact text of both fields beside a fixed row.
+        let text = req.primary().len() + req.escape().unwrap_or_default().len();
+        command.key_bytes = 256 + text as u64;
         if command.subordinated {
             return Some(package);
         }
@@ -1467,6 +1479,7 @@ fn refusal(reason: &str, faults: Option<Value>) -> Reply {
         "class" => ("PSBT_INCONSISTENT", "transaction_class"),
         "identity" => ("PSBT_INCONSISTENT", "candidate_identity"),
         "capacity" => ("CANDIDATE_CAPACITY", "candidate_registry_capacity"),
+        "history" => ("HISTORY_CAPACITY", "retained_history_capacity"),
         "subordinated" => ("REFRESH_SUBORDINATED", "refresh_subordination"),
         "refresh_age" => ("REFRESH_TOO_SOON", "refresh_min_interval"),
         "refresh_fee" => ("REFRESH_FEE_EXCEEDS_CAP", "refresh_fee_cap"),
@@ -1478,6 +1491,7 @@ fn refusal(reason: &str, faults: Option<Value>) -> Reply {
         "pin_budget" => "PIN attempt budget exhausted",
         "hot_ledger" => "Hot reservation capacity of 4096 entries reached",
         "identity" => "commitment belongs to a resident pair",
+        "history" => "retained history reservation unavailable",
         _ => "validation failed",
     };
     let mut body = json!({"code": code, "check": format!("{role}{check}"), "detail": detail});
@@ -1808,9 +1822,8 @@ impl Runtime {
             if decision.locked_down {
                 // The core decides by holder quorum and by the Duress bit of every Carrier of the
                 // pair. Take all its due Escapes before this pass releases or settles one.
-                let materials = Arc::make_mut(&mut state.escape_history);
                 for (id, _) in &work {
-                    if let Some(material) = materials.get_mut(id) {
+                    if let Some(material) = state.escape_history.get_mut(id) {
                         material.selected = true;
                     }
                 }
@@ -1875,8 +1888,8 @@ impl Runtime {
             Pinned {
                 epoch: state.authority_epoch,
                 target: Arc::clone(spend),
-                history: Arc::clone(&state.authorized),
-                escape_history: Arc::clone(&state.escape_history),
+                history: state.authorized.clone(),
+                escape_history: state.escape_history.clone(),
                 cache: if locked {
                     self.vault.lock().expect("vault cache").clone()
                 } else {

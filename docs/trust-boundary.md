@@ -30,6 +30,8 @@ lists the theorems.
     the pair of an accepted Spend, and that a request with the Duress PIN marks that pair in
     its first step, for every later holder decision. That Rust takes this step before it asks
     the backend is tested, not proved.
+  - *Retained history.* Over any run of steps the charges stay within the fixed ceilings.
+    The size of each request comes from Rust.
 
   No theorem covers reorganizations, that an unused charge is refunded in the end, the
   threshold of the federation, or two guardians together.

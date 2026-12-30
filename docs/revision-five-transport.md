@@ -68,6 +68,14 @@ on the request and started to relay it. Until then it answers 429, and the peer
 retries. A request refused by policy is not relayed. An over-cap spend and
 refusals that depend on one guardian's own state, such as its clock, are.
 
+A guardian keeps every transaction that it accepted for as long as it runs, because a
+later check of an Escape needs them. That history has fixed ceilings: 4,096 Escapes,
+65,536 transactions, 262,144 inputs and 128 MiB. Each new request takes its part once the
+user's signatures have verified, even if a later check refuses it. A guardian without room
+answers `HISTORY_CAPACITY` to every new Spend and Refresh. Nothing frees the space. The
+requests that it accepted before stay in force, and so does Lockdown. If too few guardians
+have room for a quorum, move the coins with the recovery keys.
+
 ## Chain backend
 
 A start exits 120 with `backend check failed` unless the guardian's own Bitcoin

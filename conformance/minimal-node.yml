@@ -195,6 +195,28 @@ requirements:
       - mark-read-from-staged-requests-alone
       - arm-hook-finds-no-pair
       - backend-asked-before-the-arm-hook
+  - id: STO-7
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: partial
+    limits: >-
+      the five history ceilings and gate 20a only. The candidate registry has no bound in bytes, and
+      there is no retirement of authority, no pending certificate and no recorded refusal, so a
+      repeated policy refusal is charged again
+    implementation: lean/PolicyCore/Revision5.lean
+    theorems:
+      - PolicyProofs.revision5_history_bound
+      - PolicyProofs.revision5_step_bounds_history
+      - PolicyProofs.revision5_full_history_refuses
+      - PolicyProofs.revision5_exact_replay_is_not_charged
+    tests:
+      - crates/policy-ffi/src/rev5.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+      - crates/policy-node/src/rev5/runtime/view.rs
+    controls:
+      - fresh-spend-evaluated-without-a-reservation
+      - refused-request-gives-its-charge-back
+      - request-charged-without-its-own-bytes
+      - whole-history-copied-for-one-write
   - id: STO-14
     status: verified
     implementation: crates/policy-node/src/rev5/runtime/duties.rs

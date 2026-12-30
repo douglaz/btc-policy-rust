@@ -455,6 +455,15 @@ impl Spend {
         weight.div_ceil(4) as u64
     }
 
+    /// What this transaction takes in memory while a guardian retains it, at most. The fixed parts
+    /// cover the rows of each input and output, with spare vector capacity, a signature and the
+    /// allocator's own bytes, and the keys and rows of the maps that hold the transaction.
+    pub fn retained_bytes(&self) -> u64 {
+        let outputs = self.tx.outputs.iter().chain(&self.prevouts);
+        let scripts: usize = outputs.map(|out| out.script_pubkey.len()).sum();
+        (1024 + 512 * self.tx.inputs.len() + 128 * self.tx.outputs.len() + scripts) as u64
+    }
+
     pub fn commitment(&self, wallet: &[u8; 32], expiry: u64, policy: u32) -> [u8; 32] {
         let mut data = wallet.to_vec();
         data.extend(self.tx.version.to_be_bytes());
