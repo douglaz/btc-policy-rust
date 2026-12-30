@@ -736,7 +736,7 @@ pub(crate) struct Witnessed<'a> {
 }
 
 /// One signed transaction as its own bytes give it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signed {
     pub txid: String,
     pub wtxid: String,

@@ -9,7 +9,7 @@ use crate::rev5::{create_secret, publish};
 use crate::status::positive;
 use crate::submit::{Io, Live, KEY_FILE};
 use policy_btc::inventory::Signed;
-use policy_btc::rev5::{always_locked, standalone_rate};
+use policy_btc::rev5::{always_locked, incremental_rate, sats, standalone_rate};
 use policy_btc::secret::read_secret;
 use policy_btc::tx::{BitcoinTx, TxInput};
 use policy_btc::{content_length, BitcoinRpcClient, BtcError};
@@ -22,7 +22,7 @@ use policy_ffi::TxOut;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use socket2::SockRef;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -238,7 +238,9 @@ fn record(events: &mpsc::Receiver<Event>, connections: Option<u64>, io: &mut Io<
     Ok(())
 }
 
-/// Each connection has its own thread, so that a caller which stalls holds up no guardian.
+/// Each connection has its own thread, so a caller which stalls costs its own place alone, until its deadline.
+/// On a network anybody can take a place, because it is given before the handshake. Strangers who hold all of
+/// them keep the guardians out for as long as they go on. A guardian that finds no place asks again.
 fn accept(wallet: &Arc<Wallet>, listener: &TcpListener, tell: &mpsc::Sender<Event>) {
     let places = Arc::new(());
     loop {
@@ -357,15 +359,18 @@ impl Link {
 }
 
 /// A child that Bitcoin Core took with its parent.
+#[derive(Clone)]
 struct Package {
     child: Child,
-    /// What the two pay together, in sat/vB.
-    rate: u64,
+    /// What the parent pays by itself, as Bitcoin Core said it.
+    paid: Option<u64>,
 }
 
+#[derive(Clone)]
 struct Child {
     tx: Signed,
     hex: String,
+    fee: u64,
 }
 
 struct Wallet {
@@ -456,46 +461,67 @@ impl Wallet {
         if parent.vsize() != export.vsize {
             return Err("the stated size is not the parent's".into());
         }
-        let mut coins = BTreeMap::new();
+        let escape = &self.live.checked.escape;
+        let mut named = BTreeSet::new();
         for (index, amount) in &export.outputs {
             let output = parent.outputs.get(*index).filter(|output| output.amount == *amount);
             let output = output.ok_or("a named output is not the parent's")?;
-            if !self.live.checked.escape.contains(&output.script_pubkey) {
+            if !escape.contains(&output.script_pubkey) {
                 return Err("a named output does not pay the escape wallet".into());
             }
-            if coins.insert(*index as u32, output).is_some() {
+            if !named.insert(*index) {
                 return Err("an output is named twice".into());
             }
         }
+        if named.is_empty() {
+            return Err("the export names no output".into());
+        }
+        // All of them, whichever the export names: so two children of one parent never confirm both.
+        let coins = (0u32..).zip(&parent.outputs).filter(|(_, output)| escape.contains(&output.script_pubkey));
+        let coins: BTreeMap<_, _> = coins.collect();
 
         let mut packages = self.packages.lock().unwrap_or_else(PoisonError::into_inner);
         // Fees may have risen since the command started, and an Escape is exported because they did.
         let floor = standalone_rate(&self.core).map_err(|error| format!("getmempoolinfo: {error}"))?;
         let rate = self.rate.max(floor.div_ceil(1_000));
-        if let Some(known) = packages.get(&parent.txid).filter(|known| known.rate >= rate) {
-            self.submit(parent, raw, &known.child)?;
-            return Ok(known.child.tx.txid.clone());
+        let mut known = packages.get(&parent.txid).cloned();
+        let mut paid = known.as_ref().and_then(|known| known.paid).unwrap_or(export.fee);
+        // A guardian can state any fee, and Bitcoin Core tells the true one once it has the package. If that is
+        // lower, the second round pays for it.
+        for _ in 0..2 {
+            let enough = |child: &Child, paid| due(parent, paid, rate, child.tx.vsize()).is_some_and(|due| due <= child.fee);
+            let child = match &known {
+                Some(known) if enough(&known.child, paid) => known.child.clone(),
+                _ => self.child(parent, paid, &coins, rate, known.as_ref().map(|known| known.child.fee))?,
+            };
+            let base = self.submit(parent, raw, &child)?;
+            let package = Package {
+                child,
+                paid: base.or(known.and_then(|known| known.paid)),
+            };
+            packages.insert(parent.txid.clone(), package.clone());
+            paid = base.unwrap_or(paid);
+            if enough(&package.child, paid) {
+                return Ok(package.child.tx.txid);
+            }
+            known = Some(package);
         }
-        let child = self.child(parent, export.fee, &coins, rate)?;
-        self.submit(parent, raw, &child)?;
-        let id = child.tx.txid.clone();
-        packages.insert(parent.txid.clone(), Package { child, rate });
-        Ok(id)
+        Err("Bitcoin Core states another fee of the Escape each time".into())
     }
 
-    /// A signed child that spends every named output back to the escape wallet, at the least fee that lifts both
-    /// transactions to the rate. The fee that a guardian states can only lower it, and never below what the child
-    /// owes for itself.
+    /// A signed child that spends these outputs back to the escape wallet, at the least fee that lifts both
+    /// transactions to the rate. It takes the place of a child that paid the fee `before`.
     fn child(
         &self,
         parent: &Signed,
-        stated: u64,
+        paid: u64,
         coins: &BTreeMap<u32, &TxOut>,
         rate: u64,
+        before: Option<u64>,
     ) -> Result<Child, String> {
-        let first = coins.values().next().ok_or("the export names no output")?;
+        let first = coins.values().next().ok_or("the Escape pays the escape wallet nothing")?;
         let total = coins.values().try_fold(0u64, |sum, coin| sum.checked_add(coin.amount));
-        let total = total.ok_or("the named outputs hold too much")?;
+        let total = total.ok_or("the outputs hold too much")?;
         let inputs = coins.keys().map(|vout| TxInput::from_display_txid_hex(&parent.txid, *vout, 0xffff_fffd));
         let inputs = inputs.collect::<Result<_, BtcError>>().map_err(|error| error.to_string())?;
         let back = TxOut {
@@ -503,35 +529,40 @@ impl Wallet {
             script_pubkey: first.script_pubkey.clone(),
         };
         let mut plan = BitcoinTx::new_v2(inputs, vec![back], 0);
-        let due = |size: u64| {
-            let both = rate.checked_mul(parent.vsize() + size)?.saturating_sub(stated);
-            let fee = both.max(rate.checked_mul(size)?);
+        // A replacement has to pay for its own relay on top of what it replaces.
+        let relay = match before {
+            Some(_) => incremental_rate(&self.core).map_err(|error| format!("getnetworkinfo: {error}"))?,
+            None => 0,
+        };
+        let least = |size: u64| {
+            let more = relay.checked_mul(size)?.div_ceil(1_000);
+            let fee = due(parent, paid, rate, size)?.max(before.unwrap_or(0).checked_add(more)?);
             (fee <= self.most).then_some(fee)
         };
         let short = || {
             format!("a package at {rate} sat/vB needs a child fee above --max-child-fee {}", self.most)
         };
         // Only a signed child tells its size, and one signature can be longer than the last.
-        let mut fee = due(plan.serialize_legacy().len() as u64).ok_or_else(short)?;
+        let mut fee = least(plan.serialize_legacy().len() as u64).ok_or_else(short)?;
         for _ in 0..ROUNDS {
-            plan.outputs[0].amount = total.checked_sub(fee).ok_or("the named outputs cannot pay for a child")?;
+            plan.outputs[0].amount = total.checked_sub(fee).ok_or("the outputs cannot pay for a child")?;
             plan.validate_outputs_above_dust()
                 .map_err(|_| "the child would leave less than the dust limit")?;
-            let child = self.sign(&plan, &parent.txid, coins)?;
-            if parent.weight + child.tx.weight > PACKAGE_WEIGHT {
+            let (tx, hex) = self.sign(&plan, &parent.txid, coins)?;
+            if parent.weight + tx.weight > PACKAGE_WEIGHT {
                 return Err(format!("the package is heavier than {PACKAGE_WEIGHT} weight units"));
             }
-            let least = due(child.tx.vsize()).ok_or_else(short)?;
-            if least <= fee {
-                return Ok(child);
+            let needed = least(tx.vsize()).ok_or_else(short)?;
+            if needed <= fee {
+                return Ok(Child { tx, hex, fee });
             }
-            fee = least;
+            fee = needed;
         }
         Err("each signed child was larger than the one before".into())
     }
 
     /// The child as the wallet signs it, with nothing else changed.
-    fn sign(&self, plan: &BitcoinTx, txid: &str, coins: &BTreeMap<u32, &TxOut>) -> Result<Child, String> {
+    fn sign(&self, plan: &BitcoinTx, txid: &str, coins: &BTreeMap<u32, &TxOut>) -> Result<(Signed, String), String> {
         let known: Vec<_> = coins
             .iter()
             .map(|(vout, coin)| {
@@ -549,15 +580,13 @@ impl Wallet {
         let tx = hex::decode(hex).ok().and_then(|raw| Signed::read(&raw));
         let planned = coins.keys().map(|vout| format!("{txid}:{vout}"));
         let tx = tx.filter(|tx| planned.eq(tx.spent.iter().cloned()) && tx.outputs == plan.outputs);
-        Ok(Child {
-            tx: tx.ok_or("the wallet changed the child")?,
-            hex: hex.into(),
-        })
+        Ok((tx.ok_or("the wallet changed the child")?, hex.into()))
     }
 
     /// Both transactions in one call, and Bitcoin Core's word on each of them (`OPR-86` steps 3 and 4). The bound
     /// that it would put on the child's own rate is taken away, because the child pays for the parent as well.
-    fn submit(&self, parent: &Signed, raw: &str, child: &Child) -> Result<(), String> {
+    /// Returns the fee that the parent pays by itself, if Bitcoin Core tells it.
+    fn submit(&self, parent: &Signed, raw: &str, child: &Child) -> Result<Option<u64>, String> {
         let reply = self.core.call("submitpackage", json!([[raw, child.hex], 0]));
         let reply = reply.map_err(|error| format!("submitpackage: {error}"))?;
         for (name, tx) in [("the Escape", parent), ("the child", &child.tx)] {
@@ -569,8 +598,15 @@ impl Wallet {
         if reply["package_msg"] != "success" {
             return Err("Bitcoin Core did not take the package".into());
         }
-        Ok(())
+        Ok(sats(&reply["tx-results"][&parent.wtxid]["fees"]["base"]))
     }
+}
+
+/// What a child of this size owes, so that it and its parent, which `paid` for itself, reach the rate together.
+/// A parent that paid more leaves the child what it owes for itself.
+fn due(parent: &Signed, paid: u64, rate: u64, size: u64) -> Option<u64> {
+    let both = rate.checked_mul(parent.vsize() + size)?.saturating_sub(paid);
+    Some(both.max(rate.checked_mul(size)?))
 }
 
 #[cfg(test)]

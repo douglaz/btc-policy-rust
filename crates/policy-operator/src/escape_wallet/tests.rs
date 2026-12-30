@@ -153,6 +153,7 @@ fn core(desk: &Desk, floor: u64, bends: impl Fn(&str, &mut Value) + Send + 'stat
         let mut result = match method {
             "getwalletinfo" => json!({}),
             "getmempoolinfo" => json!({"mempoolminfee": floor as f64 / 1e8, "minrelaytxfee": 0.000001}),
+            "getnetworkinfo" => json!({"incrementalfee": 0.000001}),
             "signrawtransactionwithwallet" => {
                 let raw = hex::decode(params[0].as_str().unwrap()).unwrap();
                 let mut tx = BitcoinTx::deserialize_unsigned(&raw).unwrap();
@@ -188,7 +189,7 @@ fn children(desk: &Desk, coins: u64) -> Vec<(Signed, u64)> {
 fn a_child_pays_for_the_escape_and_is_made_once() {
     let desk = desk("127.0.0.1:9100");
     core(&desk, 100, |_, _| ());
-    let (address, lines, running) = serving(&desk, &["--connections", "5"]);
+    let (address, lines, running) = serving(&desk, &["--connections", "9"]);
     let link = link(&desk);
     let script = desk.live.checked.escape.first().unwrap();
     let paid = escape(&[(50_000, script)], 100);
@@ -219,6 +220,39 @@ fn a_child_pays_for_the_escape_and_is_made_once() {
     let (child, fee) = &children(&desk, 50_000)[0];
     assert_eq!(*fee, 13 * (paid.1.vsize + child.vsize()) - 100);
     assert_eq!(event(&lines)["child"], json!(child.txid));
+
+    // Each export names one output, and each child spends all that the Escape pays the wallet. Returns the fee of
+    // each child so far, with what it owes for itself and for the Escape at 10 sat/vB.
+    let all: Vec<_> = desk.live.checked.escape.iter().take(2).collect();
+    let pays = |first| escape(&[(first, all[0]), (7, b"else"), (80_000 - first, all[1])], 0);
+    let ask = |(txid, mut parent): (String, Parent), fee: u64, vout: usize| {
+        let amount = Signed::read(&hex::decode(&parent.hex).unwrap()).unwrap().outputs[vout].amount;
+        (parent.fee, parent.outputs) = (fee, vec![(vout, amount)]);
+        let paid = (txid, parent);
+        assert_eq!(export(&mut TcpStream::connect(address).unwrap(), &desk, &link, &paid), Some(Delivery::Delivered));
+        let sent = children(&desk, 80_000);
+        assert_eq!(event(&lines)["child"], json!(sent.last().unwrap().0.txid));
+        assert!(sent.iter().all(|(child, _)| child.spent == [0, 2].map(|vout| format!("{}:{vout}", paid.0))));
+        sent.iter().map(|(child, fee)| (*fee, 10 * child.vsize(), 10 * paid.1.vsize)).collect::<Vec<_>>()
+    };
+    // A guardian overstates the fee, and this Bitcoin Core does not tell it. The next export gets a child that pays.
+    core(&desk, 100, |_, _| ());
+    let sent = ask(pays(50_000), 100_000, 0);
+    assert!(matches!(sent[..], [(fee, own, _)] if fee == own), "{sent:?}");
+    let sent = ask(pays(50_000), 100, 2);
+    assert!(matches!(sent[1..], [(fee, own, parent)] if fee == own + parent - 100), "{sent:?}");
+    // Where Bitcoin Core tells it, that same export pays before its receipt. For one satoshi more, too, the second
+    // child pays for its own relay, or it would replace nothing.
+    core(&desk, 100, |method, result| {
+        if method == "submitpackage" {
+            let rows = result["tx-results"].as_object_mut().unwrap();
+            rows.values_mut().for_each(|row| row["fees"] = json!({"base": 0.000001}));
+        }
+    });
+    let sent = ask(pays(50_001), 101, 0);
+    let [(first, own, parent), (second, ..)] = sent[..] else { panic!("{sent:?}") };
+    assert_eq!((first, second), (own + parent - 101, first + own.div_ceil(100)));
+    assert_eq!(ask(pays(50_001), 100_000, 0).len(), 3, "the true fee is known, so the child stays");
 
     drop((stalled, looks));
     let mut ends = [event(&lines), event(&lines)];

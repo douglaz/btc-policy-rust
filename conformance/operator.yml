@@ -528,7 +528,7 @@ requirements:
   - id: OPR-86
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified
-    limits: the optional confirmed inputs of step 1 are not used
+    limits: the optional confirmed inputs of step 1 are not used; the true fee of the parent is known only where Bitcoin Core tells it in the reply of submitpackage
     implementation: crates/policy-operator/src/escape_wallet.rs
     tests:
       - crates/policy-operator/src/escape_wallet/tests.rs
@@ -539,9 +539,12 @@ requirements:
       - child-for-an-output-of-somebody-else
       - floor-of-the-start-kept
       - one-child-for-each-guardian
+      - known-child-whatever-it-pays
+      - stated-fee-is-believed
   - id: OPR-91
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified
+    limits: no place is kept for the guardians, so strangers on a network can hold all 512 places before the handshake
     implementation: crates/policy-operator/src/escape_wallet.rs
     tests:
       - crates/policy-operator/src/escape_wallet/tests.rs
