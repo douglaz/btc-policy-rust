@@ -1,8 +1,8 @@
-use super::{canonical_der, frame, REVISION};
+use super::{canonical_der, frame, MAX_BODY, REVISION};
 use crate::object_only;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use policy_btc::rev5::hex_bytes;
-use policy_crypto::rev5::{tagged_hash, Key};
+use policy_crypto::rev5::{random, tagged_hash, Key};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -172,10 +172,11 @@ impl Request {
         tagged_hash("btc-policy/coord-request/v0", &bytes)
     }
 
-    pub fn padded(&self, bound: usize) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-        let (kind, extra) = match self {
-            Self::Spend(_) => ("spend", 912),
-            Self::Refresh(_) => ("refresh", 528),
+    /// The canonical JSON in one allocation, with room for `room` more bytes (`NCH-43`).
+    fn canonical(&self, room: usize) -> Zeroizing<Vec<u8>> {
+        let kind = match self {
+            Self::Spend(_) => "spend",
+            Self::Refresh(_) => "refresh",
         };
         let prefix = format!("{{\"{kind}\":{{\"{kind}\":\"{}", self.primary());
         let pair = self
@@ -188,16 +189,14 @@ impl Request {
             self.policy_version()
         );
         let end = "\"}}";
-        let size = prefix.len()
+        let fixed = prefix.len()
             + pair.as_ref().map_or(0, String::len)
             + middle.len()
             + tail.len()
-            + end.len()
-            + extra;
-        if OUTER_OVERHEAD + 4 * size.div_ceil(3) > bound {
-            return Err("OVERSIZED_BODY");
-        }
-        let mut result = Zeroizing::new(Vec::with_capacity(size));
+            + end.len();
+        // Six bytes hold any one escaped byte, so the PIN never moves to a second allocation.
+        let secret = 6 * (self.pin().len() + self.nonce().len()) + self.signature().len();
+        let mut result = Zeroizing::new(Vec::with_capacity(fixed + secret.max(room)));
         result.extend_from_slice(prefix.as_bytes());
         if let Some(pair) = pair {
             result.extend_from_slice(pair.as_bytes());
@@ -210,12 +209,226 @@ impl Request {
         // of malformed coordinator signatures received from another implementation.
         result.extend_from_slice(self.signature().as_bytes());
         result.extend_from_slice(end.as_bytes());
+        result
+    }
+
+    /// The same request without its PIN, nonce and signature, whose room `NCH-43` fixes.
+    fn shell(primary: &str, escape: Option<&str>, expiry: u64, policy_version: u32) -> usize {
+        let (primary, nonce, coord_sig) = (primary.to_owned(), String::new(), String::new());
+        let shell = match escape {
+            Some(escape) => Self::Spend(SpendFields {
+                spend: primary,
+                escape: escape.to_owned(),
+                pin: String::new(),
+                nonce,
+                expiry,
+                policy_version,
+                coord_sig,
+            }),
+            None => Self::Refresh(RefreshFields {
+                refresh: primary,
+                nonce,
+                expiry,
+                policy_version,
+                coord_sig,
+            }),
+        };
+        shell.canonical(0).len()
+    }
+
+    pub fn padded(&self, bound: usize) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        let shell = Self::shell("", self.escape().map(|_| ""), self.expiry(), self.policy_version());
+        let room = extra(self.escape().is_some());
+        let size = shell + self.primary().len() + self.escape().map_or(0, str::len) + room;
+        if enveloped(size) > bound {
+            return Err("OVERSIZED_BODY");
+        }
+        let mut result = self.canonical(room);
         if result.len() > size {
             return Err("MALFORMED_PAYLOAD");
         }
         result.resize(size, b' ');
         Ok(result)
     }
+
+    /// Whether the largest request with members of these base64 lengths fits a guardian's body limit and
+    /// the sealed envelope: the longest PIN with every byte escaped, the longest expiry and signature
+    /// (`OPR-46`).
+    pub fn largest_fits(
+        primary: usize,
+        escape: Option<usize>,
+        policy_version: u32,
+        bound: usize,
+    ) -> bool {
+        let shell = Self::shell("", escape.map(|_| ""), u64::MAX, policy_version);
+        let shell = shell + primary + escape.unwrap_or(0);
+        let pin = if escape.is_some() { 6 * 64 } else { 0 };
+        shell + pin + 64 + 144 <= MAX_BODY && enveloped(shell + extra(escape.is_some())) <= bound
+    }
+
+    /// A Spend under this PIN, not signed yet. The PIN moves here and is wiped with the request.
+    pub fn spend(
+        spend: String,
+        escape: String,
+        mut pin: Zeroizing<String>,
+        expiry: u64,
+        policy_version: u32,
+    ) -> Self {
+        Self::Spend(SpendFields {
+            spend,
+            escape,
+            pin: std::mem::take(&mut *pin),
+            nonce: String::new(),
+            expiry,
+            policy_version,
+            coord_sig: String::new(),
+        })
+    }
+
+    pub fn refresh(refresh: String, expiry: u64, policy_version: u32) -> Self {
+        Self::Refresh(RefreshFields {
+            refresh,
+            nonce: String::new(),
+            expiry,
+            policy_version,
+            coord_sig: String::new(),
+        })
+    }
+
+    /// Give the request one fresh nonce and the coordinator's signature over all of it (`WIR-21`), and
+    /// return its body. It must fit a guardian as `largest_fits` counts.
+    pub fn authenticate(
+        mut self,
+        wallet: &[u8; 32],
+        credential: &Key,
+        bound: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        let fresh = hex::encode(random::<32>()?);
+        match &mut self {
+            Self::Spend(fields) => fields.nonce = fresh,
+            Self::Refresh(fields) => fields.nonce = fresh,
+        }
+        let signed = hex::encode(credential.sign(&self.digest(wallet))?);
+        match &mut self {
+            Self::Spend(fields) => fields.coord_sig = signed,
+            Self::Refresh(fields) => fields.coord_sig = signed,
+        }
+        let body = self.canonical(0);
+        if body.len() > MAX_BODY || self.padded(bound).is_err() {
+            return Err("the request is larger than a guardian takes".into());
+        }
+        Ok(body)
+    }
+}
+
+/// Every refusal code of a guardian (`API-13`).
+const REFUSALS: [&str; 22] = [
+    "WRONG_DESCRIPTOR",
+    "UNKNOWN_INPUT",
+    "DEST_NOT_ALLOWED",
+    "CHANGE_NOT_DERIVABLE",
+    "FEE_EXCEEDS_CAP",
+    "BAD_SIGHASH",
+    "USER_SIG_INVALID",
+    "COMMITMENT_EXPIRED",
+    "PSBT_INCONSISTENT",
+    "BAD_PIN",
+    "FRAUD_SUSPECTED",
+    "COORD_AUTH_INVALID",
+    "NONCE_REPLAYED",
+    "COORD_NONCE_CAPACITY",
+    "CANDIDATE_CAPACITY",
+    "EXPIRY_TOO_SHORT",
+    "REFRESH_TOO_SOON",
+    "REFRESH_FEE_EXCEEDS_CAP",
+    "REFRESH_SUBORDINATED",
+    "HOT_BUDGET_EXCEEDED",
+    "HOT_VELOCITY_EXCEEDED",
+    "HISTORY_CAPACITY",
+];
+
+/// A guardian's answer to `/sign`. It borrows from the reply, which can hold an echo of the PIN, and
+/// the reader takes nothing else out of it (`API-16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer<'a> {
+    Accepted(&'a str),
+    /// One of the closed codes, in this program's own copy.
+    Refused(&'static str),
+}
+
+/// The members of a JSON object that a reply can have. An array in the place of an object, a member that
+/// is there twice and a text with an escape are no answer of a guardian.
+struct Members<'a, const N: usize>([Option<&'a str>; N]);
+
+/// Reads the members of one object: `names`, and in place of a name's value the text at `inner` in it.
+struct Pick<const N: usize>([(&'static str, Option<&'static str>); N]);
+
+impl<'de, const N: usize> serde::de::DeserializeSeed<'de> for Pick<N> {
+    type Value = Members<'de, N>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, source: D) -> Result<Self::Value, D::Error> {
+        source.deserialize_map(self)
+    }
+}
+
+impl<'de, const N: usize> serde::de::Visitor<'de> for Pick<N> {
+    type Value = Members<'de, N>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = [None; N];
+        while let Some(name) = map.next_key::<&'de str>()? {
+            let Some(index) = self.0.iter().position(|(known, _)| *known == name) else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+                continue;
+            };
+            let value = match self.0[index].1 {
+                None => map.next_value::<&'de str>()?,
+                Some(inner) => map
+                    .next_value_seed(Pick([(inner, None)]))?
+                    .0[0]
+                    .ok_or_else(|| serde::de::Error::custom("a member is missing"))?,
+            };
+            if found[index].replace(value).is_some() {
+                return Err(serde::de::Error::custom("a member is there twice"));
+            }
+        }
+        Ok(Members(found))
+    }
+}
+
+/// Reads the body of a `200` reply to `/sign`.
+pub fn answer(body: &[u8]) -> Option<Answer<'_>> {
+    use serde::de::DeserializeSeed;
+    let mut source = serde_json::Deserializer::from_slice(body);
+    let pick = Pick([("accepted", Some("commitment_id")), ("refusal", Some("code"))]);
+    let members = pick.deserialize(&mut source).ok()?;
+    source.end().ok()?;
+    match members.0 {
+        [Some(id), None] => Some(Answer::Accepted(id)),
+        [None, Some(code)] => {
+            let known = REFUSALS.iter().find(|known| **known == code)?;
+            Some(Answer::Refused(known))
+        }
+        _ => None,
+    }
+}
+
+/// The room of a payload for its PIN, nonce and signature (`NCH-43`).
+fn extra(spend: bool) -> usize {
+    if spend {
+        912
+    } else {
+        528
+    }
+}
+
+/// The bytes of the envelope around a payload of this size.
+fn enveloped(payload: usize) -> usize {
+    OUTER_OVERHEAD + 4 * payload.div_ceil(3)
 }
 
 fn write_escaped(output: &mut Vec<u8>, text: &str) {
@@ -428,6 +641,60 @@ mod tests {
         frame.msg_type = "x".repeat(100);
         let oversize = serde_json::to_vec(&frame).unwrap();
         assert!(matches!(Envelope::parse(&oversize), Err("MALFORMED_JSON")));
+    }
+
+    /// The longest request of `OPR-46` is counted as it is written, and one byte over a limit is refused.
+    #[test]
+    fn the_largest_request_is_counted_before_there_is_a_pin() {
+        let credential = Key::generate().unwrap();
+        let send = |text: usize, bound: usize| {
+            let pin = Zeroizing::new("\u{1}".repeat(64));
+            let (hot, sweep) = ("A".repeat(text), "B".repeat(text));
+            Request::spend(hot, sweep, pin, u64::MAX, 7).authenticate(&[1; 32], &credential, bound)
+        };
+        let body = send(1000, MAX_BODY).unwrap();
+        // The guardian reads back what was signed, and no two requests share a nonce.
+        let request = Request::parse(&body).unwrap();
+        let signature = canonical_der(request.signature()).unwrap();
+        let point = credential.public_key();
+        assert!(policy_crypto::rev5::verify(&point, &request.digest(&[1; 32]), &signature));
+        let again = Request::parse(&send(1000, MAX_BODY).unwrap()).unwrap();
+        assert_ne!(request.nonce(), again.nonce());
+
+        let most = MAX_BODY - (body.len() - 2000) - (144 - request.signature().len());
+        for (over, fits) in [(0, true), (8, false)] {
+            assert_eq!(Request::largest_fits(most / 2 + over, Some(most / 2), 7, 1 << 24), fits);
+        }
+        let envelope = enveloped(Request::shell("", Some(""), u64::MAX, 7) + 2000 + extra(true));
+        assert!(Request::largest_fits(1000, Some(1000), 7, envelope));
+        assert!(!Request::largest_fits(1000, Some(1000), 7, envelope - 1));
+        assert!(send(1000, envelope).is_ok() && send(1000, envelope - 1).is_err());
+
+        let refresh = Request::refresh("YQ==".into(), 600, 7);
+        let refresh = refresh.authenticate(&[1; 32], &credential, MAX_BODY).unwrap();
+        assert!(matches!(Request::parse(&refresh), Ok(Request::Refresh(_))));
+    }
+
+    #[test]
+    fn an_answer_is_one_of_the_closed_kinds() {
+        let id = "ab".repeat(32);
+        let accepted = format!(r#"{{"accepted":{{"first_seen":true,"commitment_id":"{id}","x":[1]}}}}"#);
+        assert_eq!(answer(accepted.as_bytes()), Some(Answer::Accepted(&id)));
+        let refused = br#" {"refusal":{"code":"BAD_PIN","check":"1234","detail":"\u0031"}} "#;
+        assert_eq!(answer(refused), Some(Answer::Refused("BAD_PIN")));
+        for other in [
+            r#"{"refusal":{"code":"1234"}}"#,
+            r#"{"refusal":["BAD_PIN"]}"#,
+            r#"{"refusal":{"code":"BAD_PIN","code":"BAD_PIN"}}"#,
+            r#"{"refusal":{"code":"BAD_PIN"},"accepted":{"commitment_id":"x"}}"#,
+            r#"{"accepted":{}}"#,
+            r#"{"accepted":{"commitment_id":"\u0031"}}"#,
+            r#"{"accepted":{"commitment_id":"x"}}{}"#,
+            "{}",
+            "",
+        ] {
+            assert_eq!(answer(other.as_bytes()), None, "{other}");
+        }
     }
 
     #[test]

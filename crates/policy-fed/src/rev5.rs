@@ -3,6 +3,7 @@ mod health;
 mod manifest;
 mod object;
 pub mod operator;
+pub mod socket;
 mod template;
 pub mod tls;
 pub mod wire;

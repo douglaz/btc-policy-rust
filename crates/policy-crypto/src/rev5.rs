@@ -55,6 +55,25 @@ impl Key {
         }
     }
 
+    /// Read a key from its file text: 64 hexadecimal digits, with white space around them (`OPR-88`).
+    /// The digits are the caller's to wipe.
+    pub fn from_hex(text: &[u8]) -> Result<Self, String> {
+        let mut secret = Locked::<[u8; 32]>::new()?;
+        let digits = text.trim_ascii();
+        let whole = digits.len() == 64 && digits.iter().all(u8::is_ascii_hexdigit);
+        let public = whole.then(|| {
+            wiped(|| {
+                let digit = |byte: u8| char::from(byte).to_digit(16).unwrap_or(0) as u8;
+                for (byte, pair) in secret.iter_mut().zip(digits.chunks(2)) {
+                    *byte = digit(pair[0]) << 4 | digit(pair[1]);
+                }
+            });
+            public_of(&secret)
+        });
+        let public = public.flatten().ok_or("the file does not hold one private key")?;
+        Ok(Self { secret, public })
+    }
+
     /// The bytes in their locked memory. A copy is the caller's to wipe.
     pub fn secret_bytes(&self) -> &[u8; 32] {
         &self.secret
@@ -245,6 +264,21 @@ impl Pins {
 mod tests {
     use super::*;
     use crate::copies::copies;
+
+    #[test]
+    fn a_key_file_gives_its_key_or_nothing() {
+        let key = Key::generate().unwrap();
+        let digits = key.secret_bytes().iter().map(|byte| format!("{byte:02x}"));
+        let text: String = digits.collect();
+        for text in [text.clone(), format!("{text}\n")] {
+            let read = Key::from_hex(text.as_bytes()).unwrap();
+            assert_eq!(read.public_key(), key.public_key());
+        }
+        let (short, zero, order) = (&text[1..], "00".repeat(32), "ff".repeat(32));
+        for text in [short, "", &zero, &order, &text.replace(&text[..1], "g"), &format!("{text}00")] {
+            assert!(Key::from_hex(text.as_bytes()).is_err(), "{} bytes", text.len());
+        }
+    }
 
     #[test]
     fn public_keys_have_one_wire_form() {

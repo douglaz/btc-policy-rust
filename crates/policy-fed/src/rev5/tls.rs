@@ -297,6 +297,63 @@ pub fn classify(
     Caller::Unbound
 }
 
+type Identity = Arc<SingleCertAndKey>;
+
+/// A fresh Ed25519 key and its certificate, bound to a sealed key under one tag (`WIR-39`).
+fn identity(tag: &str, manifest: &[u8; 32], sealed: &Key) -> Result<Identity, String> {
+    let seed = Zeroizing::new(random::<32>()?);
+    let key = Ed25519KeyPair::from_seed_unchecked(seed.as_slice()).map_err(|err| err.to_string())?;
+    let public = key.public_key().as_ref().try_into().expect("Ed25519 key");
+    let der = certificate(&key, &sealed.sign_compact(&digest(tag, manifest, public))?);
+    // RFC 8410 PKCS#8 wraps the private seed in a nested OCTET STRING.
+    let mut pkcs8 =
+        Zeroizing::new(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec());
+    pkcs8.extend(seed.as_slice());
+    let signing = provider::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(pkcs8.as_slice()))
+        .map_err(|err| err.to_string())?;
+    let certified = CertifiedKey::new(vec![der.into()], signing);
+    Ok(Arc::new(SingleCertAndKey::from(certified)))
+}
+
+/// What dials one pinned server with this identity.
+fn dial(
+    identity: &Identity,
+    verifier: Arc<dyn ServerCertVerifier>,
+) -> Result<Arc<ClientConfig>, String> {
+    let mut client = ClientConfig::builder_with_provider(Arc::new(f74_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|err| err.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_cert_resolver(identity.clone());
+    client.enable_sni = false;
+    client.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(client))
+}
+
+fn dial_members(
+    identity: &Identity,
+    manifest: [u8; 32],
+    members: &[[u8; 33]],
+) -> Result<Vec<Arc<ClientConfig>>, String> {
+    let members = members.iter().map(|channel| {
+        let channel = *channel;
+        dial(identity, Arc::new(PinnedPeer { manifest, channel }))
+    });
+    members.collect()
+}
+
+/// What dials each guardian as the coordinator, whose credential binds the certificate (`WIR-38`). The
+/// credential itself is not kept.
+pub fn coordinator(
+    manifest: [u8; 32],
+    credential: &Key,
+    members: &[[u8; 33]],
+) -> Result<Vec<Arc<ClientConfig>>, String> {
+    let identity = identity(COORDINATOR, &manifest, credential)?;
+    dial_members(&identity, manifest, members)
+}
+
 pub struct Transport {
     pub server: Arc<ServerConfig>,
     pub peers: Vec<Arc<ClientConfig>>,
@@ -311,27 +368,8 @@ impl Transport {
         peers: &[[u8; 33]],
         operator: Option<[u8; 32]>,
     ) -> Result<Self, String> {
-        let seed = Zeroizing::new(random::<32>()?);
-        let key =
-            Ed25519KeyPair::from_seed_unchecked(seed.as_slice()).map_err(|err| err.to_string())?;
-        let public = key.public_key().as_ref().try_into().expect("Ed25519 key");
-        let der = certificate(
-            &key,
-            &channel.sign_compact(&digest(CHANNEL, &manifest, public))?,
-        );
-        // RFC 8410 PKCS#8 wraps the private seed in a nested OCTET STRING.
-        let mut pkcs8 = Zeroizing::new(
-            b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec(),
-        );
-        pkcs8.extend(seed.as_slice());
-        let signing = provider::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(pkcs8.as_slice()))
-            .map_err(|err| err.to_string())?;
-        let identity = Arc::new(SingleCertAndKey::from(CertifiedKey::new(
-            vec![der.into()],
-            signing,
-        )));
-        let provider = Arc::new(f74_provider());
-        let mut server = ServerConfig::builder_with_provider(provider.clone())
+        let identity = identity(CHANNEL, &manifest, channel)?;
+        let mut server = ServerConfig::builder_with_provider(Arc::new(f74_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|err| err.to_string())?
             .with_client_cert_verifier(Arc::new(OptionalClient))
@@ -339,31 +377,11 @@ impl Transport {
         server.send_tls13_tickets = 0;
         server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
 
-        let dial = |verifier: Arc<dyn ServerCertVerifier>| {
-            let mut client = ClientConfig::builder_with_provider(provider.clone())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|err| err.to_string())?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_client_cert_resolver(identity.clone());
-            client.enable_sni = false;
-            client.resumption = rustls::client::Resumption::disabled();
-            Ok::<_, String>(Arc::new(client))
-        };
-        let clients = peers
-            .iter()
-            .map(|channel| {
-                dial(Arc::new(PinnedPeer {
-                    manifest,
-                    channel: *channel,
-                }))
-            })
-            .collect::<Result<_, String>>()?;
         Ok(Self {
             server: Arc::new(server),
-            peers: clients,
+            peers: dial_members(&identity, manifest, peers)?,
             operator: operator
-                .map(|key| dial(Arc::new(PinnedOperator(key))))
+                .map(|key| dial(&identity, Arc::new(PinnedOperator(key))))
                 .transpose()?,
         })
     }
