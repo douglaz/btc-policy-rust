@@ -20,13 +20,51 @@ btc-policy-operator-rs backup-verify descriptor-backup.json
 
 ## 2. Fleet health
 
+### One look (`status`, `pending`)
+
 ```bash
-btc-policy-operator-rs status 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783
+btc-policy-operator-rs status --sealed sealed --journal vault.journal
+btc-policy-operator-rs pending --sealed sealed --journal vault.journal
+```
+
+Guardians on a network answer only a caller that they know. Add `--key coordinator.key`, or `--bearers` with a
+file that only you can read. That file has one line for each guardian: its index, a space, and the 64 digits of
+`bearer_hex` in its configuration. The coordinator credential signs nothing that a guardian could act on here.
+
+`--journal` is the authorization record that `spend submit`, `freeze` and `refresh submit` write. For a vault
+that has sent nothing yet, make an empty one: `install -m 600 /dev/null vault.journal`. Without the record,
+`status` treats every pending request as unknown.
+
+`status` writes one line for each guardian, a line for the federation, and then `status: ok` or
+`status: ATTENTION`. What is not well is in capital letters:
+
+| In a line | What to do |
+|---|---|
+| `UNREACHABLE`, `NOT SERVING`, `NO HEARTBEAT`, `HEARTBEAT OLDER THAN` | Count this guardian as lost until it is back. Look at its host and its log |
+| `LOCKED DOWN` | Someone used the second PIN, or a freeze came through. The guardian signs only the Escape. It stays so |
+| `POISONED` | The guardian stopped itself after a fault. Read its log before you start it again |
+| `Automatic Escape is unavailable` | Its Bitcoin Core is behind or scans. The guardian signs, but could not send an Escape now |
+| `VAULT WALLET NOT SERVING` | See "The vault wallet" below. Signing does not depend on it |
+| `DELIVERY FAILING to node` | Look at the link between these two guardians |
+| `NOT IN THE RECORD` | A request that this coordinator did not send. Run `pending`, and read the next paragraph |
+| `ALERTS` | Look at the vault's coins with your own Bitcoin Core (`balance`). One guardian alone can invent an alert |
+
+`pending` shows what each guardian holds and whether all of them hold the same. **A pending id that your record
+does not hold cannot tell you which coins it spends.** Do not guess, and do not send another spend to find out.
+If you did not send it, freeze the vault with the second PIN (`freeze`). The freeze needs no knowledge of the
+coins, and it is final. `pending` never writes such an id. It calls it `unrecognized 1` and so on, because a
+guardian that was given a PIN could hide it there. For the same reason counts stop at 512.
+
+The word of a guardian can be a lie, and `status` cannot say that an Escape will succeed.
+
+### The older `watch`
+
+```bash
 btc-policy-operator-rs watch 2 127.0.0.1:8781,127.0.0.1:8782,127.0.0.1:8783 descriptor-backup.json 127.0.0.1:18443 ~/.bitcoin/regtest/.cookie
 ```
 
-`status` and `watch` read guardians on plaintext loopback endpoints. They warn when Automatic
-Escape cannot work, and say so when a guardian does not report `vault_chain_sync`.
+This `watch` reads guardians on plaintext loopback endpoints. It warns when Automatic
+Escape cannot work, and says so when a guardian does not report `vault_chain_sync`.
 
 A guardian watches from 144 blocks below its startup tip,
 clamped to genesis. A spend confirmed before that height raises no alert on

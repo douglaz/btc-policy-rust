@@ -315,24 +315,27 @@ fn identity(tag: &str, manifest: &[u8; 32], sealed: &Key) -> Result<Identity, St
     Ok(Arc::new(SingleCertAndKey::from(certified)))
 }
 
-/// What dials one pinned server with this identity.
+/// What dials one pinned server with this identity, or without a certificate.
 fn dial(
-    identity: &Identity,
+    identity: Option<&Identity>,
     verifier: Arc<dyn ServerCertVerifier>,
 ) -> Result<Arc<ClientConfig>, String> {
-    let mut client = ClientConfig::builder_with_provider(Arc::new(f74_provider()))
+    let client = ClientConfig::builder_with_provider(Arc::new(f74_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| err.to_string())?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_client_cert_resolver(identity.clone());
+        .with_custom_certificate_verifier(verifier);
+    let mut client = match identity {
+        Some(identity) => client.with_client_cert_resolver(identity.clone()),
+        None => client.with_no_client_auth(),
+    };
     client.enable_sni = false;
     client.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(client))
 }
 
 fn dial_members(
-    identity: &Identity,
+    identity: Option<&Identity>,
     manifest: [u8; 32],
     members: &[[u8; 33]],
 ) -> Result<Vec<Arc<ClientConfig>>, String> {
@@ -351,7 +354,13 @@ pub fn coordinator(
     members: &[[u8; 33]],
 ) -> Result<Vec<Arc<ClientConfig>>, String> {
     let identity = identity(COORDINATOR, &manifest, credential)?;
-    dial_members(&identity, manifest, members)
+    dial_members(Some(&identity), manifest, members)
+}
+
+/// What dials each guardian as a caller without a certificate, whom only a read credential admits
+/// (`API-27`).
+pub fn unbound(manifest: [u8; 32], members: &[[u8; 33]]) -> Result<Vec<Arc<ClientConfig>>, String> {
+    dial_members(None, manifest, members)
 }
 
 pub struct Transport {
@@ -379,9 +388,9 @@ impl Transport {
 
         Ok(Self {
             server: Arc::new(server),
-            peers: dial_members(&identity, manifest, peers)?,
+            peers: dial_members(Some(&identity), manifest, peers)?,
             operator: operator
-                .map(|key| dial(&identity, Arc::new(PinnedOperator(key))))
+                .map(|key| dial(Some(&identity), Arc::new(PinnedOperator(key))))
                 .transpose()?,
         })
     }

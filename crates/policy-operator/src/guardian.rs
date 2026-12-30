@@ -12,13 +12,21 @@ use std::sync::Arc;
 use std::time::Instant;
 use zeroize::Zeroizing;
 
+/// The statuses that a guardian answers with, besides 200. Any other number is a text that it chose.
+pub(crate) const STATUSES: [u16; 8] = [400, 401, 404, 405, 408, 413, 429, 500];
+
 /// The guardians of one vault as this command reaches them.
 pub(crate) struct Guardians {
     /// The pinned endpoints in the order of the manifest.
     endpoints: Vec<Vec<String>>,
     /// What dials each guardian on a network. A loopback vault has none.
     dial: Option<Vec<Arc<ClientConfig>>>,
+    /// The read credential of each guardian on a network, where the command was given one.
+    bearers: Vec<Option<Bearer>>,
 }
+
+/// 64 hexadecimal digits (`WIR-40`).
+pub(crate) type Bearer = Zeroizing<Vec<u8>>;
 
 pub(crate) struct Call<'a> {
     /// The method and the path.
@@ -68,19 +76,23 @@ impl<T: Read + Write> Stream for T {}
 
 impl Guardians {
     /// The credential, where the vault's guardians are on a network, signs the certificate of this
-    /// command alone and is not kept (`OPR-47`).
+    /// command alone and is not kept (`OPR-47`). A command that only reads can do without it.
     pub(crate) fn new(
         manifest: &Manifest,
         checked: &CheckedManifest,
-        credential: &Key,
+        credential: Option<&Key>,
+        bearers: Vec<Option<Bearer>>,
     ) -> Result<Self, String> {
         let nodes = manifest.nodes.iter();
+        let (hash, members) = (checked.hash, &checked.channel_keys);
         Ok(Self {
             endpoints: nodes.map(|node| node.transport_endpoints.clone()).collect(),
-            dial: match checked.loopback {
-                true => None,
-                false => Some(tls::coordinator(checked.hash, credential, &checked.channel_keys)?),
+            dial: match (checked.loopback, credential) {
+                (true, _) => None,
+                (false, Some(credential)) => Some(tls::coordinator(hash, credential, members)?),
+                (false, None) => Some(tls::unbound(hash, members)?),
             },
+            bearers,
         })
     }
 
@@ -103,17 +115,29 @@ impl Guardians {
         let Some(mut stream) = opened else {
             return Exchange::NotSent;
         };
-        let size = call.body.len();
-        let head = format!(
-            "{} HTTP/1.1\r\nHost: {name}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n",
-            call.line
-        );
+        // A read has no body and says nothing of one.
+        let length = match call.body.len() {
+            0 => String::new(),
+            size => format!("Content-Length: {size}\r\n"),
+        };
+        // A loopback guardian needs no credential, and nothing hides one there.
+        let bearer = self.bearers.get(node).and_then(Option::as_ref).filter(|_| self.dial.is_some());
+        let start = format!("{} HTTP/1.1\r\nHost: {name}\r\n{length}", call.line);
+        // The credential is written into one allocation that is wiped.
+        let mut head = Zeroizing::new(Vec::with_capacity(start.len() + 128));
+        head.extend(start.as_bytes());
+        if let Some(bearer) = bearer {
+            head.extend(b"Authorization: Bearer ");
+            head.extend(bearer.as_slice());
+            head.extend(b"\r\n");
+        }
+        head.extend(b"Connection: close\r\n\r\n");
         let mut reply = Reply {
             raw: Zeroizing::new(Vec::with_capacity(call.cap + 1)),
             ended: false,
         };
         let written = stream
-            .write_all(head.as_bytes())
+            .write_all(&head)
             .and_then(|()| stream.write_all(call.body))
             .and_then(|()| stream.flush());
         if written.is_ok() {
@@ -183,10 +207,11 @@ mod tests {
             while session.is_handshaking() {
                 session.complete_io(&mut stream).ok()?;
             }
-            let caller = caller(session.peer_certificates()?.first()?);
+            let shown = session.peer_certificates().and_then(|shown| shown.first());
+            let caller = shown.map_or(Caller::Unbound, |der| caller(der));
             let mut stream = StreamOwned::new(session, stream);
             let mut request = Vec::new();
-            while !request.ends_with(b"BODY") {
+            while !request.ends_with(b"BODY") && !request.ends_with(b"close\r\n\r\n") {
                 let mut part = [0; 256];
                 let count = stream.read(&mut part).ok()?;
                 request.extend(&part[..count]);
@@ -217,6 +242,7 @@ mod tests {
         let guardians = Guardians {
             endpoints: vec![vec![gone, bad, good.clone()]],
             dial: Some(dial),
+            bearers: vec![],
         };
         let mut call = Call {
             line: "POST /sign",
@@ -240,11 +266,42 @@ mod tests {
         );
         assert_eq!(String::from_utf8(request).unwrap(), head);
 
+        // Without the coordinator's key a read shows its credential, and only behind TLS (`WIR-40`).
+        let (listener, bearer) = (TcpListener::bind("127.0.0.1:0").unwrap(), "ab".repeat(32));
+        let (secret, asked) = serve(Transport::new(manifest, &channel, &[], None).unwrap().server, who);
+        let mut reads = Guardians {
+            endpoints: vec![vec![secret.clone()]],
+            dial: Some(tls::unbound(manifest, &[member]).unwrap()),
+            bearers: vec![Some(Zeroizing::new(bearer.clone().into()))],
+        };
+        let get = Call {
+            line: "GET /healthz",
+            body: b"",
+            cap: 100,
+        };
+        assert!(matches!(reads.exchange(0, 0, &get, deadline), Exchange::Sent(_)));
+        let (caller, request) = asked.join().unwrap().unwrap();
+        assert_eq!(caller, Caller::Unbound);
+        let head = format!(
+            "GET /healthz HTTP/1.1\r\nHost: {secret}\r\nAuthorization: Bearer {bearer}\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(String::from_utf8(request).unwrap(), head);
+        reads.endpoints = vec![vec![listener.local_addr().unwrap().to_string()]];
+        reads.dial = None;
+        let plain = std::thread::spawn(move || {
+            let mut request = [0; 512];
+            let count = listener.accept().unwrap().0.read(&mut request).unwrap();
+            String::from_utf8(request[..count].into()).unwrap()
+        });
+        reads.exchange(0, 0, &get, deadline);
+        assert!(!plain.join().unwrap().contains("Authorization"));
+
         // A peer that takes the connection and stays silent has got nothing of the request either.
         let silent = TcpListener::bind("127.0.0.1:0").unwrap();
         let quiet = Guardians {
             endpoints: vec![vec![silent.local_addr().unwrap().to_string()]],
             dial: guardians.dial.clone(),
+            bearers: vec![],
         };
         let soon = Instant::now() + Duration::from_millis(300);
         assert!(matches!(quiet.exchange(0, 0, &call, soon), Exchange::NotSent));
@@ -257,6 +314,7 @@ mod tests {
         let plain = Guardians {
             endpoints: vec![vec![listener.local_addr().unwrap().to_string()]],
             dial: None,
+            bearers: vec![],
         };
         for (cap, whole) in [(40, true), (39, false)] {
             call.cap = cap;

@@ -98,7 +98,7 @@ impl Live {
     }
 
     /// The credential of this vault's coordinator (`OPR-14`).
-    fn credential(&self, path: &Path) -> Result<Key, String> {
+    pub(crate) fn credential(&self, path: &Path) -> Result<Key, String> {
         let text = read_secret("the coordinator credential", path, KEY_FILE);
         let text = text.map_err(|error| error.to_string())?;
         let named = |reason: &str| format!("the coordinator credential {}: {reason}", path.display());
@@ -273,7 +273,7 @@ pub(crate) fn deliver(
     };
     drop(pin);
     let request = request.authenticate(&live.checked.wallet, &credential)?;
-    let guardians = Guardians::new(&live.manifest, &live.checked, &credential)?;
+    let guardians = Guardians::new(&live.manifest, &live.checked, Some(&credential), vec![])?;
     drop(credential);
     let id = hex::encode(approved.primary.commitment(&live.checked.wallet, expiry, policy_version));
     let body = request.body(live.manifest.max_msg_bytes)?;

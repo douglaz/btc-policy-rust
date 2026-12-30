@@ -9,11 +9,12 @@ use policy_operator::recover::{self, At};
 use policy_operator::refresh;
 use policy_operator::sign;
 use policy_operator::spend;
+use policy_operator::status;
 use policy_operator::submit::Io;
 use policy_operator::timelock::Timelock;
 use policy_operator::watch::snapshot_vault;
 use policy_operator::workflow::{plan_escape_with_optional_cpfp, SpendInputRef};
-use policy_operator::{escape_warning, federation_status, verify_descriptor_backup_file};
+use policy_operator::verify_descriptor_backup_file;
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -75,23 +76,26 @@ fn usage() -> String {
            spend plan | spend submit (see spend --help)\n  \
            freeze (see freeze --help)\n  \
            refresh plan | refresh submit (see refresh --help)\n  \
+           status --sealed DIR (see status --help)\n  \
+           pending --sealed DIR --journal FILE (see pending --help)\n  \
            test-sign (see test-sign --help)\n  \
            psbt-inspect <psbt_hex_file>\n  \
-           watch <threshold> <peers> <descriptor-backup.json> [rpc_host rpc_cookie]\n  \
-           status <peers>\n",
+           watch <threshold> <peers> <descriptor-backup.json> [rpc_host rpc_cookie]\n",
     )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     let name = raw.first().and_then(|name| name.to_str()).unwrap_or_default();
-    if ["receive", "balance", "recover", "spend", "freeze", "refresh", "test-sign"].contains(&name) {
+    let ours =
+        ["receive", "balance", "recover", "spend", "freeze", "refresh", "status", "pending", "test-sign"];
+    if ours.contains(&name) {
         // The dust check needs it, and nobody should have to know that in an emergency.
         std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
         let at = Arc::new(Mutex::new(At::Reading));
         // Nobody may take the end of a command that submits for a statement about the request, so it has
-        // no handler (`OPR-51`). What the others of these hold is a key.
-        let holds = ["freeze", "test-sign"].contains(&name) || raw.get(1).is_some_and(|arg| arg == "submit");
+        // no handler (`OPR-51`). What the others of these hold is a key or a read credential.
+        let holds = ["freeze", "status", "pending", "test-sign"].contains(&name) || raw.get(1).is_some_and(|arg| arg == "submit");
         if holds {
             // The PIN and the credential stay out of a dump, and out of reach of a debugger.
             use rustix::process::{set_dumpable_behavior, DumpableBehavior};
@@ -126,6 +130,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match name {
                     "spend" => spend::spend(args, &mut io),
                     "refresh" => refresh::refresh(args, &mut io),
+                    "status" => status::status(args, &mut io),
+                    "pending" => status::pending(args, &mut io),
                     "test-sign" => sign::test_sign(args, &mut io),
                     _ => spend::freeze(args, &mut io),
                 }
@@ -233,22 +239,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Coins that were asked for and not read are a refusal (`OPR-82`).
             if !snap.quorum_healthy || rpc.is_some() != snap.utxo_count.is_some() {
                 std::process::exit(1);
-            }
-            Ok(())
-        }
-        "status" if args.len() == 2 => {
-            let peers = parse_peers(&args[1]);
-            let statuses = federation_status(&peers, Duration::from_secs(5));
-            for (id, res) in statuses {
-                match res {
-                    Ok(s) => {
-                        println!("peer {id}: {}", serde_json::to_string(&s)?);
-                        if let Some(warning) = escape_warning(&s) {
-                            eprintln!("WARN: peer {id}: {warning}");
-                        }
-                    }
-                    Err(e) => println!("peer {id}: ERROR {e}"),
-                }
             }
             Ok(())
         }

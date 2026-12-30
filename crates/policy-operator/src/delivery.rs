@@ -1,7 +1,7 @@
 //! The offer of one request to the guardians and the watch after it (`OPR-48`, `OPR-49`, `OPR-51`).
 //! Once an attempt may have delivered the request, nothing here can say that it did not.
 
-use crate::guardian::{Exchange, Reply};
+use crate::guardian::{Exchange, Reply, STATUSES};
 use policy_fed::rev5::wire::{answer, Answer};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,8 +18,8 @@ an independent chain check.";
 pub(crate) const NO_DELIVERY: &str = "DEFINITE NO DELIVERY: no /sign request byte was written; the \
 earlier pre-ingress warning does not apply to this batch";
 
-/// The two clocks of a command that submits, so that a test can hold them.
-pub trait Clock {
+/// The two clocks of a command that waits, so that a test can hold them.
+pub trait Clock: Sync {
     /// Seconds since 1970. A clock before that makes every request look expired, which refuses it.
     fn wall(&self) -> u64 {
         let time = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -111,9 +111,7 @@ fn judge(id: &str, reply: &Reply) -> Attempt {
             Some(Answer::Refused(code)) => Attempt::Refused(code),
             None => Attempt::NoAnswer,
         },
-        (Some(status), _) if [400, 401, 404, 405, 408, 413, 429, 500].contains(&status) => {
-            Attempt::Status(status)
-        }
+        (Some(status), _) if STATUSES.contains(&status) => Attempt::Status(status),
         _ => Attempt::NoAnswer,
     }
 }

@@ -1,16 +1,22 @@
 use super::*;
 use crate::copies::copies;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 const ID: &str = "abab";
 
 /// A clock that only sleeps and attempts move.
-pub(crate) struct Held(Instant, Cell<Duration>);
+pub(crate) struct Held(Instant, Mutex<Duration>);
 
 impl Held {
     pub(crate) fn new() -> Self {
-        Self(Instant::now(), Cell::default())
+        Self(Instant::now(), Mutex::default())
+    }
+
+    /// Back to its start.
+    pub(crate) fn reset(&self) {
+        *self.1.lock().unwrap() = Duration::ZERO;
     }
 
     fn after(&self, secs: u64) -> Instant {
@@ -20,15 +26,15 @@ impl Held {
 
 impl Clock for Held {
     fn wall(&self) -> u64 {
-        1_800_000_000 + self.1.get().as_secs()
+        1_800_000_000 + self.1.lock().unwrap().as_secs()
     }
 
     fn now(&self) -> Instant {
-        self.0 + self.1.get()
+        self.0 + *self.1.lock().unwrap()
     }
 
     fn sleep(&self, time: Duration) {
-        self.1.set(self.1.get() + time);
+        *self.1.lock().unwrap() += time;
     }
 }
 

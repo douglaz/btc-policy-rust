@@ -3,9 +3,10 @@
 
 use policy_btc::secret::private;
 use rustix::fs::OFlags;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -23,6 +24,46 @@ pub(crate) struct Entry<'a> {
     /// private, and no message has them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) outpoints_v1: Option<&'a [String]>,
+}
+
+/// What a record says that this coordinator sent. A member that says something else is not read.
+#[derive(Default)]
+pub(crate) struct Held {
+    pub(crate) ids: HashSet<String>,
+    pub(crate) txids: HashSet<String>,
+}
+
+#[derive(Deserialize)]
+struct Line {
+    commitment_id: String,
+    txids: Vec<String>,
+}
+
+/// Read a record. A line that a crash cut short names nothing, because its request was never sent. A path
+/// without a file is refused: as an empty record it would make every request a foreign one.
+pub(crate) fn read(path: &Path) -> Result<Held, String> {
+    collect(path).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => format!(
+            "the record {} does not exist. Check --journal. The record of a new vault is an empty file that \
+             only its owner can read",
+            path.display()
+        ),
+        _ => format!("the record {} cannot be read: {error}", path.display()),
+    })
+}
+
+fn collect(path: &Path) -> std::io::Result<Held> {
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = OpenOptions::new().read(true).custom_flags(flags.bits().cast_signed()).open(path)?;
+    judge(&file.metadata()?)?;
+    let mut held = Held::default();
+    for line in BufReader::new(file).split(b'\n') {
+        if let Ok(line) = serde_json::from_slice::<Line>(&line?) {
+            held.ids.insert(line.commitment_id);
+            held.txids.extend(line.txids);
+        }
+    }
+    Ok(held)
 }
 
 /// Add one whole line to the record. A new file is owner-only from birth.
@@ -120,11 +161,14 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let rest = text.strip_prefix(first).unwrap();
         assert!(rest.starts_with("cut\n{\"v\":1,") && rest.ends_with("\"time\":7}\n"), "{rest}");
+        let held = read(&path).unwrap();
+        assert!(held.ids.contains("id") && held.txids.contains("aa") && held.ids.len() == 1);
         // The coins in it are private.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(check(&path).is_err() && add(&path, &entry).is_err());
+        assert!(check(&path).is_err() && add(&path, &entry).is_err() && read(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         std::fs::remove_file(&path).unwrap();
+        assert!(read(&path).is_err_and(|error| error.contains("does not exist")));
         // What keeps no line is no record.
         assert!(add(Path::new("/dev/null"), &entry).is_err());
     }

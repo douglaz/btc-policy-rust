@@ -10,6 +10,7 @@ use crate::refresh::refresh;
 use crate::rev5::{assemble, seal};
 use crate::sign::test_sign;
 use crate::spend::{freeze, spend};
+use crate::status::{pending, status};
 use policy_btc::psbt::{Derivations, PsbtV0};
 use policy_btc::tx::{BitcoinTx, TxInput};
 use policy_btc::descriptor::base58check_encode;
@@ -38,6 +39,8 @@ pub(crate) struct Seen {
 
 /// The reply of one guardian to one request. Nothing closes the connection.
 pub(crate) type Answer = Box<dyn Fn(usize, &Request) -> Option<String> + Send>;
+/// The body of one guardian's answer to a read of this path, with its status.
+pub(crate) type Reads = Box<dyn Fn(usize, &str) -> Option<(u16, String)> + Send>;
 
 pub(crate) struct Desk {
     pub(crate) folder: PathBuf,
@@ -50,6 +53,7 @@ pub(crate) struct Desk {
     pub(crate) fault: Arc<Mutex<Fault>>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     answer: Arc<Mutex<Answer>>,
+    read: Arc<Mutex<Reads>>,
     pub(crate) seen: Arc<Mutex<Vec<Seen>>>,
     pub(crate) clock: Held,
 }
@@ -83,20 +87,25 @@ pub(crate) fn accept(id: &str) -> Option<String> {
     Some(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
 }
 
-/// One request, read without another copy of its PIN.
-fn read_request(stream: &mut TcpStream) -> Option<Zeroizing<Vec<u8>>> {
+/// One request, read without another copy of its PIN. A read is its path.
+fn read_request(stream: &mut TcpStream) -> Option<Result<Zeroizing<Vec<u8>>, String>> {
     let mut raw = Zeroizing::new(vec![0; 1 << 16]);
     let mut end = 0;
     loop {
         let head = raw[..end].windows(4).position(|part| part == b"\r\n\r\n");
         let body = head.and_then(|head| {
             let text = std::str::from_utf8(&raw[..head]).unwrap();
+            if text.starts_with("GET ") {
+                return Some(0..0);
+            }
             let size = text.lines().find_map(|line| line.strip_prefix("Content-Length: "));
             let size: usize = size.unwrap().parse().unwrap();
             (end == head + 4 + size).then_some(head + 4..end)
         });
         if let Some(body) = body {
-            return Some(Zeroizing::new(raw[body].to_vec()));
+            let line = std::str::from_utf8(&raw[..end]).unwrap_or_default().split(' ');
+            let path = line.clone().nth(1).filter(|_| body.is_empty());
+            return Some(path.map_or_else(|| Ok(Zeroizing::new(raw[body].to_vec())), |path| Err(path.into())));
         }
         match stream.read(&mut raw[end..]) {
             Ok(0) | Err(_) => return None,
@@ -196,6 +205,7 @@ impl Desk {
         let core = serve(deposits, hex::encode(&script), Arc::clone(&calls), Arc::clone(&fault));
         let nobody: Answer = Box::new(|_, _| None);
         let (answer, seen) = (Arc::new(Mutex::new(nobody)), Arc::new(Mutex::new(Vec::new())));
+        let silent: Reads = Box::new(|_, _| None);
         let desk = Self {
             folder,
             user,
@@ -206,6 +216,7 @@ impl Desk {
             fault,
             calls,
             answer,
+            read: Arc::new(Mutex::new(silent)),
             seen,
             clock: Held::new(),
         };
@@ -217,11 +228,23 @@ impl Desk {
 
     fn guard(&self, node: usize, listener: TcpListener) {
         let (answer, seen) = (Arc::clone(&self.answer), Arc::clone(&self.seen));
+        let read_answer = Arc::clone(&self.read);
         let (journal, saved) = (self.folder.join("journal"), self.folder.join("saved"));
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let Some(body) = read_request(&mut stream) else {
                     continue;
+                };
+                let body = match body {
+                    Ok(body) => body,
+                    Err(path) => {
+                        let given = (*read_answer.lock().unwrap())(node, &path);
+                        let given = given.map(|(status, body)| {
+                            format!("HTTP/1.1 {status} CHOSEN\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                        });
+                        let _ = stream.write_all(given.unwrap_or_default().as_bytes());
+                        continue;
+                    }
                 };
                 let request = Request::parse(&body).unwrap();
                 let read = |path| std::fs::read_to_string(path).unwrap_or_default();
@@ -245,6 +268,11 @@ impl Desk {
     pub(crate) fn guardians(&self, answer: impl Fn(usize, &Request) -> Option<String> + Send + 'static) {
         *self.answer.lock().unwrap() = Box::new(answer);
         self.seen.lock().unwrap().clear();
+    }
+
+    /// Every guardian answers a read in this way from now on.
+    pub(crate) fn reads(&self, read: impl Fn(usize, &str) -> Option<(u16, String)> + Send + 'static) {
+        *self.read.lock().unwrap() = Box::new(read);
     }
 
     /// The commitment that a guardian computes for a request.
@@ -283,7 +311,7 @@ impl Desk {
         let shared = ["--sealed", &sealed, "--core", &self.core, "--core-auth", &cookie];
         let (words, shared) = match args[0] {
             "freeze" => (1, &shared[..]),
-            "test-sign" => (1, &shared[..2]),
+            "test-sign" | "status" | "pending" => (1, &shared[..2]),
             _ => (2, &shared[..]),
         };
         let own = args[words..].iter().chain(shared);
@@ -303,6 +331,8 @@ impl Desk {
             "freeze" => freeze(&given, &mut io),
             "refresh" => refresh(&given, &mut io),
             "test-sign" => test_sign(&given, &mut io),
+            "status" => status(&given, &mut io),
+            "pending" => pending(&given, &mut io),
             _ => spend(&given, &mut io),
         };
         let text = |bytes| String::from_utf8(bytes).unwrap();
