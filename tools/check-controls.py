@@ -101,6 +101,14 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::a_refresh_waits_for_a_spend_in_its_preflight",
     ),
     (
+        "body-left-in-the-read-buffer",
+        "policy-node",
+        "policy-node/src/rev5/http.rs",
+        "io::Cursor<Zeroizing<Vec<u8>>>",
+        "io::Cursor<Vec<u8>>",
+        "rev5::http::tests::nothing_of_a_body_is_left_when_its_request_ends",
+    ),
+    (
         "running-keys-in-pages-that-can-be-swapped",
         "policy-node",
         "policy-ffi/src/locked.rs",

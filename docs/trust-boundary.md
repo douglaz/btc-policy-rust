@@ -69,7 +69,8 @@ worker stays.
 
 These are **not** locked:
 
-- request bodies and the queue of relayed requests, which hold PINs. They are wiped after use;
+- request bodies and the queue of relayed requests, which hold PINs. They are wiped after use, and
+  so is the read buffer in front of a body;
 - the PINs while the ceremony hashes them, and the Argon2 matrix, 64 MiB for each hash. Both are wiped;
 - the buffers of the TLS library and of the kernel's sockets, which can hold a request with its PIN.
   The guardian does not wipe these;

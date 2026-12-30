@@ -220,11 +220,41 @@ fn read_request(
     Ok((route, length.filter(|_| write).unwrap_or(0)))
 }
 
+/// Reads through a buffer that is wiped at the end. It takes in the start of a body, and so a PIN
+/// (`STO-11`).
+struct Wiped<R>(R, io::Cursor<Zeroizing<Vec<u8>>>);
+
+impl<R: Read> Read for Wiped<R> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        let len = self.fill_buf()?.read(into)?;
+        self.consume(len);
+        Ok(len)
+    }
+}
+
+impl<R: Read> BufRead for Wiped<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.1.fill_buf()?.is_empty() {
+            self.1.set_position(0);
+            let buffer = self.1.get_mut();
+            buffer.resize(8192, 0);
+            let read = self.0.read(buffer);
+            buffer.truncate(*read.as_ref().unwrap_or(&0));
+            read?;
+        }
+        self.1.fill_buf()
+    }
+
+    fn consume(&mut self, len: usize) {
+        self.1.consume(len);
+    }
+}
+
 fn exchange<R: Read>(
-    reader: &mut BufReader<R>,
+    reader: &mut Wiped<R>,
     admission: Option<Admission<'_>>,
     service: &impl Service,
-    renew: impl FnOnce(&mut BufReader<R>),
+    renew: impl FnOnce(&mut R),
 ) -> Option<Reply> {
     let (route, size) = match read_request(reader, admission) {
         Ok(request) => request,
@@ -242,7 +272,7 @@ fn exchange<R: Read>(
         let detail = format!("request body exceeds {MAX_BODY} bytes");
         return Some(Reply::error(413, &detail));
     }
-    renew(reader);
+    renew(&mut reader.0);
     let mut bytes = Zeroizing::new(vec![0; size]);
     let member = admission.and_then(|access| match access.caller {
         Caller::Member(id) => Some(id),
@@ -264,10 +294,8 @@ fn exchange<R: Read>(
 
 pub fn serve_plain(stream: TcpStream, service: &impl Service) -> io::Result<()> {
     let mut stream = DeadlineSocket::new(stream, Instant::now() + NET_TIMEOUT)?;
-    let mut reader = BufReader::new(&mut stream);
-    if let Some(reply) = exchange(&mut reader, None, service, |reader| {
-        reader.get_mut().renew();
-    }) {
+    let mut reader = Wiped(&mut stream, io::Cursor::default());
+    if let Some(reply) = exchange(&mut reader, None, service, |stream| stream.renew()) {
         stream.renew();
         stream.write_all(reply.header().as_bytes())?;
         stream.write_all(&reply.body)?;
@@ -288,12 +316,12 @@ pub fn serve_tls<'a>(
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     let access = authenticate(&tls);
-    let mut reader = BufReader::new(StreamOwned::new(tls, socket));
-    let reply = exchange(&mut reader, Some(access), service, |reader| {
-        reader.get_mut().sock.renew();
+    let mut reader = Wiped(StreamOwned::new(tls, socket), io::Cursor::default());
+    let reply = exchange(&mut reader, Some(access), service, |stream| {
+        stream.sock.renew();
     });
     if let Some(reply) = reply {
-        let mut stream = reader.into_inner();
+        let mut stream = reader.0;
         stream.sock.renew();
         stream.conn.writer().write_all(reply.header().as_bytes())?;
         stream.conn.writer().write_all(&reply.body)?;
@@ -408,8 +436,24 @@ mod tests {
     }
 
     fn answer(source: impl Read) -> (u16, String) {
-        let reply = exchange(&mut BufReader::new(source), None, &Stub, |_| {}).unwrap();
+        let mut reader = Wiped(source, io::Cursor::default());
+        let reply = exchange(&mut reader, None, &Stub, |_| {}).unwrap();
         (reply.status, String::from_utf8(reply.body).unwrap())
+    }
+
+    /// `STO-11`: a body arrives with its headers, so the reader in front of it holds its PIN too.
+    #[test]
+    fn nothing_of_a_body_is_left_when_its_request_ends() {
+        use crate::copies::copies;
+        let pin = Zeroizing::new(policy_crypto::rev5::random::<32>().unwrap());
+        let mut request = Zeroizing::new(Vec::with_capacity(8192));
+        request.extend(b"POST /sign HTTP/1.1\r\nContent-Length: 32\r\n\r\n");
+        request.extend(pin.as_slice());
+        let own = copies(&*pin);
+        // A thread frees into a heap of its own, which the scan does not write over.
+        let reply = std::thread::scope(|scope| scope.spawn(|| answer(request.as_slice())).join());
+        assert_eq!(reply.unwrap().0, 200);
+        assert!(copies(&*pin).iter().all(|copy| own.contains(copy)));
     }
 
     #[test]
