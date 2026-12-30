@@ -1,0 +1,60 @@
+{
+  "protocol_version": 5,
+  "network": "regtest",
+  "wallet_id": "b5128b78162d6182e2031d585f52918d86c32d3928049e59749cac6fbeef07bc",
+  "vault_descriptor": "wsh(or_i(and_v(v:pk(022bd640136b53c3d6baa3a3b3d929d7c1f0251bbe5df281ec524ba6553d101b09),multi(3,02010cc6b54acd1970f57ea59660ce3350fb12e63a1e54bcbb59c9a24dd96f8171,0315a48a479f5c920d7316ab7bfad05aa816c3211e01e6a53a1f1680f4c74daa81,038ead65af0f1087e0d70f11fa8e8dfe7e7918abc1e1ef7af0dd2bc6043bd823b4,03ab2bde8e282401155b63286bbe1a9daf1e9d8d42ae995f8cf13d84287a52f470,03c284bb920cac91d99f63d14c0c4236897804b5800ba3937d4a79cf29e7967cf2)),and_v(v:older(4194308),multi(2,0290e92bc6898c16e83a54008c9283f772fb7f108abffa7326f9e268cb5bb1debc,021b02a2c1018c66ec8a7224799299fb5a951789a1db2ed17161fd0be0889990df,020455751f9c6209cec19dd0da5502fbec6ad61051f08a5f7b50ff80dadaa233b3))))#xy92ntsp",
+  "manifest_hash": "b1c79acc3eff994436f09f19fe714c096c0ce3e858ea1c9db0ca7982a81ca8d5",
+  "coordinator_auth_pubkey": "02ef29bb5362372a873525199a48e8453025eeeab812a39cc027d73bc71f65ba77",
+  "escape_descriptor": "wpkh([c17ecc3d]tpubD6NzVbkrYhZ4Y8g9tr1b1UhnLrs4UwqtayTSjsSxCVQAjoSwoZEWazSuDddsydFHJ2aqGZ9FFz27ffVjccZKfMjbbx8Ji1T9AcXeSdnrCfu/*)#ajz2d9u5",
+  "hot_allowlist": ["wpkh([96e391fb]tpubD6NzVbkrYhZ4YiSCFaEuuTBNWR3th5n5LpVpDA416YEXoZ4J9MFHjLZjczFsLx6pgMy7M1GukFZfznux4MnhcgMLtuUcLNCTxENMKx6FcNZ/*)#q6j9ah8u"],
+  "t": 3,
+  "n": 5,
+  "recovery_timelock": 4194308,
+  "max_msg_bytes": 1048576,
+  "hot_max_per_tx": 50000000,
+  "hot_max_per_window": 100000000,
+  "hot_window_secs": 172800,
+  "max_derivation_index": 8,
+  "escape_feerate_floor": 1,
+  "escape_coverage_pct": 95,
+  "policy_version": 1,
+  "refresh_min_interval_secs": 60,
+  "refresh_max_feerate": 100,
+  "nodes": [
+    {
+      "node_id": 0,
+      "signing_pubkey": "02010cc6b54acd1970f57ea59660ce3350fb12e63a1e54bcbb59c9a24dd96f8171",
+      "channel_pubkey": "02bdaf518a9909f8f3e535366d5db694de75c6ef4afefdb14961b1021ff5b686b9",
+      "transport_endpoints": ["127.0.0.1:23002"],
+      "channel_endorsement": "304402202cbba1def3662ef40e255d5a75dc9e3b9d837ced4b76d13f1e8b85284dc0c73902200e75d276a7768c60e73926493e95cee5e1c7f7faeb7475ba011c38213ec9547c"
+    },
+    {
+      "node_id": 1,
+      "signing_pubkey": "0315a48a479f5c920d7316ab7bfad05aa816c3211e01e6a53a1f1680f4c74daa81",
+      "channel_pubkey": "02cb3ee08ac2795641d4442a29462e48dde0beb14be697e7568d67fc21217caf3f",
+      "transport_endpoints": ["127.0.0.1:23001"],
+      "channel_endorsement": "304402203e6a8b0a77df8261649ca421437fb0856489bc05e56058c8ec72ca88d5ebb65002200ebdd1175789b443b7b61f05e2bbeca563df0299cb8483658a19b080063cf23f"
+    },
+    {
+      "node_id": 2,
+      "signing_pubkey": "038ead65af0f1087e0d70f11fa8e8dfe7e7918abc1e1ef7af0dd2bc6043bd823b4",
+      "channel_pubkey": "03e754ef1fba3ea020e8eaabf44d99959880dd8a43643b50208f00589b20d03a6e",
+      "transport_endpoints": ["127.0.0.1:23003"],
+      "channel_endorsement": "30450221009026fa1ccadaf19ed575ef69e7d157b0ff94d0667dbb23f488fa10d338779909022058c6c2222f01c87dbdfcf50be912c9f3c98ec99817041e3c8f809b6969e5c02d"
+    },
+    {
+      "node_id": 3,
+      "signing_pubkey": "03ab2bde8e282401155b63286bbe1a9daf1e9d8d42ae995f8cf13d84287a52f470",
+      "channel_pubkey": "03b6573b26ce2ddf5f061359c647974758f045a8c709ce396f8154629f9bc0abdb",
+      "transport_endpoints": ["127.0.0.1:23005"],
+      "channel_endorsement": "304402207b5dd63720be2376f8fa34f89bf17ee9ce0ce8cd136e8263d4549e1b9796e3d0022046ad03a4dcf6fc0d1bcced02a268f2e5ecbdcceb9b98718651cfe26028d54cdd"
+    },
+    {
+      "node_id": 4,
+      "signing_pubkey": "03c284bb920cac91d99f63d14c0c4236897804b5800ba3937d4a79cf29e7967cf2",
+      "channel_pubkey": "02d469eaf494da63433ac86db1849c7a6c206725843ba2c9d283ece3d65f010ca7",
+      "transport_endpoints": ["127.0.0.1:23004"],
+      "channel_endorsement": "3045022100e45689d74b176e60e168831351d5a237bbdd94078fc85dd6a5f5954582dcd16102206fcc3d0819a39d218329aa862183779d770dc980b4d3101f23938ed5f50efadd"
+    }
+  ]
+}

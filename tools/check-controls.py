@@ -130,6 +130,14 @@ RUST_CONTROLS = [
         "submit::tests::a_device_finds_its_key_in_every_plan_and_no_guardian_sees_the_field",
     ),
     (
+        "validator-without-the-policy-core",
+        "policy-verify",
+        "policy-verify/src/main.rs",
+        "            std::env::set_var(\"LEAN_ABORT_ON_PANIC\", \"1\");\n",
+        "",
+        "validate.rs::the_validator_runs_without_an_environment",
+    ),
+    (
         "global-extended-key-taken",
         "policy-operator",
         "policy-btc/src/psbt.rs",

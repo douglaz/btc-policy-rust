@@ -31,6 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "validate" if args.len() == 3 => {
+            // The policy core starts only with it, and judges every transaction.
+            std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
             let [sealed, request] = [&args[1], &args[2]].map(std::path::Path::new);
             let display = policy_fed::rev5::validate_request(sealed, request)?;
             let mut out = std::io::stdout();
