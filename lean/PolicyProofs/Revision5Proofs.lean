@@ -4,6 +4,55 @@ namespace PolicyProofs
 
 open PolicyCore.Revision5
 
+/-! What the selections without a branch compute. -/
+theorem either_eq (a b : Bool) : either a b = (a || b) := by cases a <;> cases b <;> rfl
+theorem pick_eq (bit : Bool) (yes no : Nat) : pick bit yes no = if bit then yes else no := by
+  cases bit
+  · show 0 * yes + 1 * no = no; omega
+  · show 1 * yes + 0 * no = yes; omega
+theorem lowered_eq (start : Nat) (bit same : Bool) (firstSeen : Nat) :
+    lowered start bit same firstSeen = if bit && same then min start firstSeen else start := by
+  cases bit <;> cases same <;> simp [lowered, pick_eq] <;> split <;> omega
+
+private theorem marks_eq {α : Type} (bit same : α → Bool) (rows : List α) (start : Bool) :
+    rows.foldl (fun found row => found ||| ((bit row).toUInt8 &&& (same row).toUInt8)) start.toUInt8 =
+      (start || rows.any fun row => bit row && same row).toUInt8 := by
+  induction rows generalizing start with
+  | nil => simp
+  | cons row rest ih =>
+    have joined : start.toUInt8 ||| ((bit row).toUInt8 &&& (same row).toUInt8) =
+        (start || (bit row && same row)).toUInt8 := by
+      cases start <;> cases bit row <;> cases same row <;> rfl
+    rw [List.foldl_cons, joined, ih, List.any_cons, Bool.or_assoc]
+
+/-- `DUR-5`: the pair's bit is the OR over every record of the commitment, wherever it stands. -/
+theorem revision5_pair_bit_reads_every_record (s : State) (c : Candidate) :
+    s.pairDuress c = ((c.duress || s.candidates.any fun row =>
+      row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id) ||
+        s.consumed.any fun row => row.intent.duress && !c.id.isEmpty && row.intent.id == c.id) := by
+  unfold State.pairDuress
+  dsimp only
+  rw [marks_eq (·.duress) (fun row : Candidate => !row.refresh && !c.id.isEmpty && row.id == c.id),
+    marks_eq (·.intent.duress) (fun row : Consumed => !c.id.isEmpty && row.intent.id == c.id)]
+  simp only [← Bool.and_assoc]
+  generalize (_ || _ : Bool) = bit
+  cases bit <;> rfl
+
+/-- `DUR-13`: the start of a decision is the earliest first sight among the marked records of its
+Spend, and the latest time read if there is none. -/
+theorem revision5_deadline_reads_every_record (s : State) (c : Candidate) :
+    s.computeDeadline c =
+      let start := s.candidates.foldl (fun start row =>
+        if row.own && (row.nonce == c.nonce || (!c.id.isEmpty && row.id == c.id))
+        then min start row.firstSeen else start) s.latest
+      let start := s.consumed.foldl (fun start row =>
+        if row.intent.duress && (row.nonce == c.nonce || (!c.id.isEmpty && row.intent.id == c.id))
+        then min start row.intent.firstSeen else start) start
+      max s.wall (s.candidates.foldl (fun limit row =>
+        if row.admitted && !row.refresh && !row.broadcast && s.latest ≤ row.close s.config
+        then min limit (row.fireAt - s.config.epsilon) else limit) (start + s.config.duressDelay)) := by
+  simp only [State.computeDeadline, lowered_eq]
+
 section
 variable (s : State) (input other : Command) (gate : Gate) (endsAt : Nat) (intent : Intent) (nonce id escape : String)
 
@@ -193,7 +242,7 @@ theorem revision5_computed_deadline_bound (s : State) (c : Candidate) :
       refine Nat.le_trans (ih _) ?_
       dsimp only
       split <;> omega
-  unfold State.computeDeadline
+  rw [revision5_deadline_reads_every_record]
   dsimp only
   refine Nat.max_le.mpr ⟨Nat.le_trans (Nat.le_max_right _ _) (Nat.le_add_right _ _), ?_⟩
   exact Nat.le_trans (lowered _ _ _ _) (Nat.add_le_add_right
@@ -205,6 +254,7 @@ theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
   have reached : s.wall ≤ s.latest := Nat.le_max_right _ _
   have computed := revision5_computed_deadline_bound s c
   unfold State.noteHolder
+  simp only [either_eq, pick_eq]
   split
   · exact held
   · intro row known spend opened selected
@@ -233,8 +283,8 @@ theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
           cases d : old.duress with
           | false => rfl
           | true => simp [armed] at before; exact absurd d (by simp [before a b])
-        simp only [quorum, decide_true, Bool.true_and, Bool.false_or, Bool.not_true,
-          Bool.false_eq_true, ite_false]
+        simp only [quorum, decide_true, Bool.false_or, Bool.not_true,
+          Bool.false_eq_true, ite_true, ite_false]
         simp only [quorum, decide_true, ite_true, Bool.true_and] at same
         split at same
         · subst same; exact ⟨selected, computed⟩
@@ -247,7 +297,8 @@ theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
             | true => rfl
             | false =>
               simp only [shared, Bool.or_false] at selected
-              simp only [State.pairDuress, Bool.or_eq_false_iff, List.any_eq_false] at shared
+              rw [revision5_pair_bit_reads_every_record] at shared
+              simp only [Bool.or_eq_false_iff, List.any_eq_false] at shared
               cases already : old.opened with
               | true => simp [unselected spend already] at selected
               | false =>
@@ -255,7 +306,7 @@ theorem revision5_holder_holds_windows (s : State) (c : Candidate) (peer : Nat)
                 simp_all
           · subst same
             simp [unselected spend opened] at selected
-    · simp only [quorum, decide_false, Bool.not_false, ite_true, Bool.false_and, Bool.or_false]
+    · simp only [quorum, decide_false, Bool.not_false, ite_true, ite_false]
       simp only [quorum, decide_false, Bool.false_and, Bool.false_eq_true, ite_false] at same
       split at same
       · subst same; simp at opened
@@ -380,6 +431,7 @@ theorem revision5_remember_holds_windows (s : State) (input : Command) (gate : G
 theorem revision5_armed_cutoff_never_extends (s : State) (c : Candidate) (peer : Nat)
     (armed : s.armed = true) : (s.noteHolder c peer).deadline ≤ max s.deadline s.wall := by
   unfold State.noteHolder
+  simp only [pick_eq, armed, ite_true]
   split
   · exact Nat.le_max_left _ _
   · dsimp only
@@ -1472,7 +1524,7 @@ theorem revision5_a_marked_pair_arms_at_every_decision (s : State) (duress : Com
   have marked : t.pairDuress c = true := by
     rcases kept.2 _ (List.mem_cons_self ..) with ⟨row, known, _, _, bit, _, same⟩ | gone
     · have := (same (id ▸ named)).1
-      simp only [State.pairDuress, Bool.or_eq_true, List.any_eq_true]
+      simp only [revision5_pair_bit_reads_every_record, Bool.or_eq_true, List.any_eq_true]
       exact .inr ⟨row, known, by simp [bit, own, pin, this, id, named]⟩
     · have : t.highWater ≤ t.wall := Nat.le_max_left _ _
       dsimp only at gone
@@ -1480,8 +1532,8 @@ theorem revision5_a_marked_pair_arms_at_every_decision (s : State) (duress : Com
   have arms : (t.noteHolder c peer).armed = true := by
     have counted : ¬ c.expiry ≤ t.wall := Nat.not_le.mpr early
     unfold State.noteHolder
-    simp only [closed, fresh, counted, decide_false, Bool.or_self, Bool.false_eq_true, ite_false,
-      List.length_cons, quorum, decide_true, marked, Bool.and_self, Bool.or_true]
+    simp only [either_eq, closed, fresh, counted, decide_false, Bool.or_self, Bool.false_eq_true,
+      ite_false, List.length_cons, quorum, decide_true, ite_true, marked, Bool.or_true]
   exact ⟨arms, fun row elapsed => revision5_armed_blocks_hot _ row elapsed arms⟩
 
 /-- `SPN-18`: only a right PIN on a guardian that is not locked out gets as far as a ruling, and so as

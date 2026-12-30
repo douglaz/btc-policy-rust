@@ -277,13 +277,17 @@ requirements:
       - replaced-refresh-reported-without-its-fee
       - replacement-treats-an-absent-parent-as-confirmed
   - id: DUR-13
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial
-    limits: one wall time that never goes back stands for the ratchet and the effective time
+    limits: the time of a holder decision is not measured
     implementation: lean/PolicyCore/Revision5.lean
     theorems:
       - PolicyProofs.revision5_armed_cutoff_never_extends
+      - PolicyProofs.revision5_deadline_reads_every_record
     tests:
       - crates/policy-ffi/src/rev5.rs
+    controls:
+      - unmarked-record-starts-the-countdown
   - id: DUR-20
     status: verified
     implementation: lean/PolicyCore/Revision5.lean

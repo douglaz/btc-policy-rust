@@ -338,23 +338,43 @@ def State.advance (s : State) (raw : Nat) : State :=
     charges := s.charges.filter (!·.refundable raw candidates)
     acceptances := s.acceptances.filter (fun row => now ≤ row.expiry) }
 
+/-- `a` or `b`, computed from both and without a branch on either. -/
+def either (a b : Bool) : Bool := (a.toUInt8 ||| b.toUInt8) != 0
+
+/-- `yes` if `bit` is set and `no` if not, computed from both and without a branch on the bit. -/
+def pick (bit : Bool) (yes no : Nat) : Nat :=
+  bit.toUInt8.toNat * yes + (1 - bit.toUInt8.toNat) * no
+
 /-- Two Carriers of one Spend commitment share their duress bit (`DUR-5`). The intent of a request
-that is still being ruled on counts from gate 12 on, and so does the one of a request that ended. -/
+that is still being ruled on counts from gate 12 on, and so does the one of a request that ended.
+Every record is visited under both PINs, and what is compared is public: the ids, not the bits. -/
 def State.pairDuress (s : State) (c : Candidate) : Bool :=
-  (c.duress || s.candidates.any fun row =>
-    row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id) ||
-  s.consumed.any fun row => row.intent.duress && !c.id.isEmpty && row.intent.id == c.id
+  let bit := s.candidates.foldl (fun bit row =>
+    let same := !row.refresh && !c.id.isEmpty && row.id == c.id
+    bit ||| (row.duress.toUInt8 &&& same.toUInt8)) c.duress.toUInt8
+  let bit := s.consumed.foldl (fun bit row =>
+    let same := !c.id.isEmpty && row.intent.id == c.id
+    bit ||| (row.intent.duress.toUInt8 &&& same.toUInt8)) bit
+  bit != 0
+
+/-- The start of a holder decision, lowered to the first sight of a record of the same Spend. The
+record's bit masks only what it contributes: with a clear one, `start` is compared with itself. -/
+def lowered (start : Nat) (bit same : Bool) (firstSeen : Nat) : Nat :=
+  if same then
+    let seen := pick bit firstSeen start
+    pick (start ≤ seen) start seen
+  else start
 
 /-- `T` as a holder decision computes it (`DUR-13`). It starts at the latest time read, or at the
 first sight of the earliest Duress record of the same Spend. A Hot spend caps it while its window is
 open, unless this node sent that spend. -/
 def State.computeDeadline (s : State) (c : Candidate) : Nat :=
   let start := s.candidates.foldl (fun start row =>
-    if row.own && (row.nonce == c.nonce || (!c.id.isEmpty && row.id == c.id))
-    then min start row.firstSeen else start) s.latest
+    lowered start row.own (row.nonce == c.nonce || (!c.id.isEmpty && row.id == c.id)) row.firstSeen)
+    s.latest
   let start := s.consumed.foldl (fun start row =>
-    if row.intent.duress && (row.nonce == c.nonce || (!c.id.isEmpty && row.intent.id == c.id))
-    then min start row.intent.firstSeen else start) start
+    lowered start row.intent.duress
+      (row.nonce == c.nonce || (!c.id.isEmpty && row.intent.id == c.id)) row.intent.firstSeen) start
   max s.wall (s.candidates.foldl (fun limit row =>
     if row.admitted && !row.refresh && !row.broadcast && s.latest ≤ row.close s.config
     then min limit (row.fireAt - s.config.epsilon) else limit) (start + s.config.duressDelay))
@@ -367,8 +387,8 @@ def State.noteHolder (s : State) (c : Candidate) (peer : Nat) : State :=
     let duress := s.pairDuress c
     let computed := s.computeDeadline c
     let deadline := if !opened then s.deadline
-      else if s.armed then max s.wall (min s.deadline computed) else computed
-    let armed := s.armed || (opened && duress)
+      else pick s.armed (max s.wall (min s.deadline computed)) computed
+    let armed := if opened then either s.armed duress else s.armed
     let candidates := s.candidates.map fun row =>
       if row.nonce == c.nonce then
         { row with
@@ -379,7 +399,7 @@ def State.noteHolder (s : State) (c : Candidate) (peer : Nat) : State :=
         -- Selection is by Escape id. Only an accepted Carrier of this pair opens it.
         { row with
           opened := row.opened || (c.accepts && !c.id.isEmpty && row.id == c.id)
-          duress := row.duress || duress
+          duress := either row.duress duress
           decidedAt := s.latest }
       else row
     { s with

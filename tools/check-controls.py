@@ -1143,11 +1143,20 @@ def main() -> int:
         (
             "mark-read-from-staged-requests-alone",
             "PolicyCore/Revision5.lean",
-            "    row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id) ||\n"
-            "  s.consumed.any fun row => row.intent.duress && !c.id.isEmpty && row.intent.id == c.id\n",
-            "    row.duress && !row.refresh && !c.id.isEmpty && row.id == c.id)\n",
+            "  let bit := s.consumed.foldl (fun bit row =>\n"
+            "    let same := !c.id.isEmpty && row.intent.id == c.id\n"
+            "    bit ||| (row.intent.duress.toUInt8 &&& same.toUInt8)) bit\n",
+            "",
             ["lake", "build", "PolicyProofs"],
-            Theorem("revision5_a_marked_pair_arms_at_every_decision"),
+            Theorem("revision5_pair_bit_reads_every_record"),
+        ),
+        (
+            "unmarked-record-starts-the-countdown",
+            "PolicyCore/Revision5.lean",
+            "    let seen := pick bit firstSeen start\n",
+            "    let seen := firstSeen\n",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("lowered_eq"),
         ),
         (
             "refresh-does-not-see-a-spend-in-its-preflight",
