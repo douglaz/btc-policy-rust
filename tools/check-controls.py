@@ -178,8 +178,8 @@ RUST_CONTROLS = [
         "escape-export-on-the-verdict-alone",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
-        "export && self.below_floor(command.fee, vsize)",
-        "export",
+        ".is_ok_and(|rate| u128::from(fee) * 1000 < u128::from(vsize) * u128::from(rate))",
+        ".is_ok_and(|rate| u128::from(fee) * 1000 < u128::from(vsize) * u128::from(rate)) || true",
         "rev5::runtime::drills::the_verdict_and_the_exact_size_choose_the_delivery_of_an_escape",
     ),
     (
