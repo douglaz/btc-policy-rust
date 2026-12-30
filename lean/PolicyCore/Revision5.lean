@@ -588,8 +588,9 @@ def State.release (s : State) (input : Command) : State × Reply := Id.run do
   if !input.resident.all (c.replaces input.fee) then return reject "replacement"
   return (s, s.observe "release" (deadline := s.closesAt c escape))
 
-/-- A below-relay-fee Escape may leave only as an export to the provisioned operator, strictly
-after the concealment horizon and inside the Escape window (`DUR-38`). -/
+/-- An Escape that the backend refuses for its fee alone, and whose fee is below the standalone
+requirement at its exact size, may leave as an export to the provisioned operator (`DUR-37`). It does
+so strictly after the concealment horizon and inside the Escape window (`DUR-38`). -/
 def State.exportWindow (s : State) : Bool :=
   s.armed && s.deadline + s.config.deliveryHorizon < s.wall && s.wall ≤ s.deadline + s.config.slack
 
