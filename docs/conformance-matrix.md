@@ -89,6 +89,14 @@ These rows refer to specification commit `68e97d806b66107d5bd81ad0313a81645ca94f
 | `WIR-26` to `WIR-32`, `WIR-42` tagged digests | `policy-crypto::rev5`, `policy-fed::rev5`, `policy-btc::rev5` | `rev5::tls::tests` computes nine of the ten published digests with the functions that the guardian signs and verifies with, and `policy-crypto` the tenth, the channel key; controls `manifest-digest-with-a-constant-network`, `channel-key-under-another-tag` | The values are copied from the blocks of the wire contract |
 | `ADR-0023` decision 3: the programs run what the kernel checked | `PolicyAudit.lean`, step 3 of `tools/check-all.sh` | Control `compiled-code-replaced` plants an `implemented_by`, an `extern`, an `init`, an `unsafe`, a `partial`, an `opaque`, a body under another function's compiled name, a `csimp` lemma and a false constructor number, and each must be named | The C bridge, the Lean compiler and the audit itself are trusted |
 
+## Rule read at `253942b`
+
+This row refers to specification commit `253942be7e699dc5265d4d6b7cd06a93d1e46e3f`.
+
+| Requirement | Implementation | Theorem and test | Limits |
+| --- | --- | --- | --- |
+| `SPN-23`, `CNF-158` a Spend refused for its PIN or by a late clock check names its pair only by its exact bytes | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_early_refusal_names_only_a_retained_pair`; `drills`: a locked-out guardian, a Duress request with the exact bytes of an accepted pair and one with other bytes for the same transactions, then the quorum of that pair; control `similar-request-names-the-pair` | The guardian records no refusals, so only an acceptance can bind. A key that a clock step past the expiry has removed binds nothing (`DUR-34`). The equal work under the three PINs is not measured |
+
 ## Signing, the Hot window and the Escape window
 
 These rows are for the revision-five guardian. `rev5::tests` are the engine tests in

@@ -130,6 +130,11 @@ def Gate.stages : Gate → Bool
   | .violation .hotBudget | .velocity | .ledgerFull | .schedule | .identity | .capacity => true
   | _ => false
 
+/-- Gates 13, 14 and 16: they refuse a Spend before its commitments are looked up or computed. -/
+def Gate.precedesLookup : Gate → Bool
+  | .lateExpiry | .lateHorizon | .pinBudget | .pin => true
+  | _ => false
+
 /-- Node-local outcomes are relayed. A policy refusal is not, except an over-cap Spend (`SPN-19`).
 A Refresh relays only its acceptance and its subordination (`SPN-43`). -/
 def Gate.propagates (gate : Gate) (refresh : Bool) : Bool :=
@@ -380,6 +385,10 @@ def State.receipt (s : State) (input : Command) : State × Reply := Id.run do
 def State.acceptance (s : State) (input : Command) : Option Acceptance :=
   s.acceptances.find? (fun row => row.id == input.id && row.escape == input.escape)
 
+/-- Whether this node accepted exactly these bytes, in this commitment context, and retains that. -/
+def State.retained (s : State) (input : Command) : Bool :=
+  !input.key.isEmpty && s.acceptances.any (fun row => row.key == input.key)
+
 /-- `POL-19`: a charge is live while the monotonic window or the commitment's expiry is. -/
 def Charge.live (c : Charge) (window : Nat) (input : Command) : Bool :=
   input.elapsed ≤ c.reservedAt + 1000 * window || input.now ≤ c.expiry
@@ -415,8 +424,12 @@ def State.remember (s : State) (input : Command) (gate : Gate) (duress : Bool :=
     let answer := ((if gate == .repeated then s.acceptance input else none).getD
       { key := input.key, id := input.id, escape := input.escape, firstSeen
         remaining := fireAt - firstSeen, expiry := input.expiry })
+    -- `SPN-23`: before the lookup, only the exact retained key names the pair. An unbound intent has
+    -- empty ids, which group with nothing, and keeps its own Duress bit.
+    let bound := !gate.precedesLookup || s.retained input
     let c : Candidate := {
-      id := input.id, escape := input.escape, coins := input.coins,
+      id := if bound then input.id else "", escape := if bound then input.escape else ""
+      coins := input.coins,
       escapeCoins := input.escapeCoins, nonce := input.nonce
       signature := input.signature, carrier := input.carrier, expiry := input.expiry
       firstSeen, fireAt, holdAt := input.elapsed + 1000 * s.config.hold
@@ -470,9 +483,6 @@ def State.lateGate (s : State) (input : Command) : Option Gate :=
 /-- The first policy violation of the principal transaction, in `SPN-26` order. -/
 def Command.violation (input : Command) (cfg : Config) : Option Violation :=
   input.early.or ((if cfg.hotMaxTx < input.hotCharge then some .hotBudget else none).or input.late)
-
-def State.retained (s : State) (input : Command) : Bool :=
-  !input.key.isEmpty && s.acceptances.any (fun row => row.key == input.key)
 
 /-- The registered pair both commitments name, so changed PSBT bytes cannot charge it again. -/
 def State.resident (s : State) (input : Command) : Bool :=

@@ -970,6 +970,14 @@ def main() -> int:
             "Revision5Proofs",
         ),
         (
+            "similar-request-names-the-pair",
+            "PolicyCore/Revision5.lean",
+            "    let bound := !gate.precedesLookup || s.retained input\n",
+            "    let bound := true\n",
+            ["lake", "build", "PolicyProofs.Revision5Proofs"],
+            "Revision5Proofs",
+        ),
+        (
             "settlement-ends-an-escape",
             "PolicyCore/Revision5.lean",
             "    if escape then s.locked",

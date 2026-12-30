@@ -389,17 +389,22 @@ impl Federation {
         txid
     }
 
-    fn sign(&self, kind: &str, mut fields: Value, lives: u64) -> Value {
+    fn sign(&self, kind: &str, fields: Value, lives: u64) -> Value {
+        let body = self.request(kind, fields, wall() + lives);
+        http(self.ports[0], "POST", "/sign", body.as_bytes(), 10).expect("a ruling")
+    }
+
+    /// The signed body of a request under a fresh nonce.
+    fn request(&self, kind: &str, mut fields: Value, expiry: u64) -> String {
         fields["nonce"] = json!(hex::encode(random::<32>().unwrap()));
-        fields["expiry"] = json!(wall() + lives);
+        fields["expiry"] = json!(expiry);
         fields["policy_version"] = json!(1);
         fields["coord_sig"] = json!("");
         let mut body = json!({kind: fields});
         let unsigned = Request::parse(body.to_string().as_bytes()).unwrap();
         let signature = self.coordinator.sign(&unsigned.digest(&self.wallet));
         body[kind]["coord_sig"] = json!(hex::encode(signature.unwrap()));
-        let body = body.to_string();
-        http(self.ports[0], "POST", "/sign", body.as_bytes(), 10).expect("a ruling")
+        body.to_string()
     }
 
     /// Wait until every guardian's row of this transaction passes a check.
@@ -1581,6 +1586,58 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
         let locked = state.locked.load(Ordering::Acquire);
         assert!(locked || !slot.selected, "only Lockdown selects");
         assert!(materials.next().is_none());
+    }
+}
+
+/// `CNF-158`: a locked-out guardian binds a Duress request to a pair only by its exact bytes. With
+/// other bytes for the same transactions, the pair's own decision releases the Hot spend.
+#[test]
+fn a_refused_duress_request_names_only_the_pair_of_its_exact_bytes() {
+    let script = Arc::new(Script::default());
+    let federation = script.prepared(SLACK);
+    let spend = federation.psbt(COIN, &federation.hot, HOT_FEE).0;
+    let escape = federation.psbt(COIN, &federation.escape, ESCAPE_FEE).0;
+    let mut explicit = PsbtV0::deserialize(&STANDARD.decode(&spend).unwrap()).unwrap();
+    explicit.inputs[0].sighash_type = Some(1);
+    let explicit = STANDARD.encode(explicit.serialize());
+    assert_ne!(explicit, spend);
+    let expiry = wall() + 100;
+    for ((runtime, ..), (bytes, arms)) in federation
+        .members
+        .iter()
+        .zip([(&spend, true), (&explicit, false)])
+    {
+        let request = |spend: &str, pin| {
+            let fields = json!({"spend": spend, "escape": escape, "pin": pin});
+            let body = federation.request("spend", fields, expiry);
+            Request::parse(body.as_bytes()).unwrap()
+        };
+        let ask = |request: &Request, peer| -> Value {
+            let reply = runtime.request(request, peer, false).unwrap();
+            serde_json::from_slice(&reply.body).unwrap()
+        };
+        let normal = request(&spend, NORMAL_PIN);
+        let accepted = ask(&normal, None);
+        let id = accepted["accepted"]["commitment_id"].as_str().unwrap();
+        for _ in 0..5 {
+            ask(&request(&spend, "3333"), None);
+        }
+        let refused = ask(&request(bytes, DURESS_PIN), None);
+        assert_eq!(
+            refused["refusal"]["check"], "pin_attempt_budget",
+            "{refused}"
+        );
+        // The first Carrier is on its way, and the copy of one peer completes its quorum.
+        runtime.finish(&mut runtime.state(), normal.nonce());
+        let counted = ask(&normal, Some(1 - runtime.local));
+        assert_eq!(counted["status"], "ACCEPTED", "{counted}");
+        let mut release = runtime.command("release");
+        (release.id, release.present) = (id.into(), true);
+        release.now += HOLD + 1;
+        release.elapsed += 1000 * (HOLD + 1);
+        let answer = runtime.state().apply(&release, false).unwrap();
+        let released = answer.code == "release";
+        assert_eq!((released, answer.locked_down), (!arms, arms), "{answer:?}");
     }
 }
 

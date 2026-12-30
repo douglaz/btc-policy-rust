@@ -5,16 +5,16 @@ The verified policy kernel lives under `lean/` with zero Mathlib dependencies:
 - `PolicyCore/Revision5.lean`: the guardian calls this kernel for admission, replay checks, holder quorum, Lockdown, and signing eligibility.
 - `packages/btc-codec-lean/`: SegWit/legacy wire codec, BIP-143 preimages, and Bitcoin Core's script-specific dust thresholds.
 
-## Audited Theorem Inventory (46 Required Theorems)
+## Audited Theorem Inventory (47 Required Theorems)
 
-`lake exe policy-audit` enforces that all 46 required theorems are present and depend strictly on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound` — zero `sorryAx`, zero `Lean.ofReduceBool`), and `lake env leanchecker --fresh` independently replays `PolicyProofs` and `PolicyFfi`.
+`lake exe policy-audit` enforces that all 47 required theorems are present and depend strictly on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound` — zero `sorryAx`, zero `Lean.ofReduceBool`), and `lake env leanchecker --fresh` independently replays `PolicyProofs` and `PolicyFfi`.
 
 The audit also refuses what would let the programs run something else than the term that the kernel checked, in every module of the core, the codec, the proofs and the bridge: an `implemented_by`, `extern`, `init` or `csimp` attribute, an `unsafe`, `partial` or `opaque` declaration, and a definition with the name of another function's compiled body. It accepts two forms that Lean writes itself, a type's constructor number and the body of a structural recursion, after comparing them with the checked definition. A local `csimp` attribute leaves no trace in the compiled file, so no Lean source except the audit may contain that word. The audit does not see a program that runs while a module is compiled and puts the word together.
 
 The required theorems are:
 
 - **Codec:** `dust_*_exact` (5 script types), `dust_op_return_zero`, `bip143_all_signed_fields`, `parseTx_serializeSegwit` and `parseCompactSize_encodeCompactSize`.
-- **Guardian:** 36 theorems named `revision5_*`, described below, and `exhibit_repeated_decisions_keep_no_old_row`.
+- **Guardian:** 37 theorems named `revision5_*`, described below, and `exhibit_repeated_decisions_keep_no_old_row`.
 
 ## Proof boundary
 
@@ -42,6 +42,8 @@ The `revision5_*` theorems cover:
 - that the verdict on a node channel envelope reads none of the policy's clocks, and
   that judging one moves none of them. No theorem covers the other direction: that
   no policy step reads or moves the channel's freshness clock;
+- that a Spend refused by a late clock check or for its PIN names its pair only when its
+  exact bytes are retained as accepted, and keeps its own Duress bit either way;
 - that settlement ends a Hot spend and a Refresh, that nothing of an Escape is
   released or exported before its window opens at `T`, whatever has latched
   Lockdown, and that only the close of its window ends an Escape.

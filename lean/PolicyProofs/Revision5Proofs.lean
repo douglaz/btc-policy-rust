@@ -724,6 +724,16 @@ theorem revision5_policy_refusal_private (s : State) (input : Command) (gate : G
   obtain ⟨unstaged, unaccepted, unrelayed⟩ := quiet
   simp [State.remember, unstaged, unaccepted, unrelayed]
 
+/-- `SPN-23`: a Spend refused at gate 13, 14 or 16 names its pair only when its exact key is retained,
+and keeps its own Duress bit either way. -/
+theorem revision5_early_refusal_names_only_a_retained_pair (s : State) (input : Command) (gate : Gate)
+    (duress : Bool) (delay : Nat) (spend : input.refresh = false)
+    (early : gate = .lateExpiry ∨ gate = .lateHorizon ∨ gate = .pinBudget ∨ gate = .pin) :
+    ∃ c, (s.remember input gate duress delay).1.candidates = c :: s.candidates ∧ c.duress = duress ∧
+      (c.id, c.escape) = if s.retained input then (input.id, input.escape) else ("", "") := by
+  rcases early with h | h | h | h <;> subst h <;> cases known : s.retained input <;>
+    simp_all [State.remember, State.retained, Gate.stages, Gate.precedesLookup]
+
 /-- A relayed admission passed every gate that leaves the nonce unused, and the gate that
 answered it is one that may relay. -/
 theorem revision5_admission_relay (s : State) (input : Command)
