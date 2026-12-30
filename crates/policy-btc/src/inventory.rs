@@ -4,6 +4,7 @@
 use crate::chain::{bad, scan_rows, Anchor};
 use crate::scan::{text, Backend, Backoff, Limits, Scan};
 use crate::rev5::sats;
+use crate::view::Refusal;
 use crate::{BtcError, OPERATOR_RESPONSE_BYTES, OVER_CAP};
 use policy_ffi::TxOut;
 use serde_json::{json, Value};
@@ -74,6 +75,14 @@ impl Fees {
     /// The highest of them in sat/vB, rounded up.
     pub fn rate(&self) -> u64 {
         self.estimate.unwrap_or(0).max(self.floor).div_ceil(1_000)
+    }
+
+    /// What a plan says when the backend has no estimate.
+    pub fn unestimated(&self) -> &'static str {
+        match self.estimate {
+            Some(_) => "",
+            None => "Bitcoin Core has no fee estimate now: the floors of its mempool are its only fee signals\n",
+        }
     }
 
     /// Whether a transaction of this size and fee is below what the backend's mempool takes.
@@ -362,31 +371,33 @@ impl<B: Backend> Reader<'_, B> {
         Ok(parents)
     }
 
-    /// The backend's fee quotes. Read after the inventory.
-    pub fn fees(&mut self) -> Result<Fees> {
+    /// The backend's fee quotes (`OPR-39`). Read after the inventory. A failure names its step.
+    pub fn fees(&mut self) -> std::result::Result<Fees, Refusal> {
         let quote = |value: &Value| sats(value).ok_or_else(|| bad("a fee quote is malformed"));
-        let estimate = match self.ask("estimatesmartfee", json!([6, "CONSERVATIVE"])) {
-            // A backend that estimates no fees refuses the call, such as one with -blocksonly.
-            Err(BtcError::Rpc { .. }) => Value::Null,
-            reply => {
-                let reply = reply?;
-                let row = reply.as_object().ok_or_else(|| bad("a fee quote is malformed"))?;
-                row.get("feerate").cloned().unwrap_or_default()
-            }
+        let mut read = |method: &str, params, judge: &dyn Fn(&Value) -> Result<Fees>| {
+            let reply = self.ask(method, params).and_then(|reply| judge(&reply));
+            reply.map_err(|error| match Refusal::from(error) {
+                Refusal::Backend(_, error) => Refusal::Backend(method.into(), error),
+                refusal => refusal,
+            })
         };
-        let estimate = (!estimate.is_null()).then(|| quote(&estimate)).transpose()?;
-        let pool = self.ask("getmempoolinfo", json!([]))?;
-        let least = quote(&pool["mempoolminfee"])?;
-        let floor = quote(&pool["incrementalrelayfee"])?.max(least);
-        // Without this member the other one is a lower bound of what one transaction pays.
-        let alone = match pool.get("minrelaytxfee") {
-            Some(least) => quote(least)?,
-            None => 0,
-        };
-        Ok(Fees {
-            estimate,
-            floor,
-            alone: alone.max(least),
+        let estimated = read("estimatesmartfee", json!([6, "CONSERVATIVE"]), &|reply| {
+            let estimate = match (reply.get("feerate"), reply["errors"].as_array()) {
+                // Only this is the backend's word that it has none.
+                (None, Some(errors)) if !errors.is_empty() => None,
+                (rate, _) => Some(quote(rate.unwrap_or(&Value::Null))?),
+            };
+            Ok(Fees { estimate, floor: 0, alone: 0 })
+        })?;
+        read("getmempoolinfo", json!([]), &|pool| {
+            let least = quote(&pool["mempoolminfee"])?;
+            // Without this member the other one is a lower bound of what one transaction pays.
+            let alone = pool.get("minrelaytxfee").map_or(Ok(0), quote)?;
+            Ok(Fees {
+                floor: quote(&pool["incrementalrelayfee"])?.max(least),
+                alone: alone.max(least),
+                ..estimated
+            })
         })
     }
 

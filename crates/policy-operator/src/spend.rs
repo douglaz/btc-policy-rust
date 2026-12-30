@@ -13,7 +13,6 @@ use policy_btc::address::script_of;
 use policy_btc::compose::{self, Payment};
 use policy_btc::rev5::first_script;
 use policy_btc::signer::{Group, Stage};
-use policy_btc::view::Refusal;
 use policy_fed::rev5::{artifact_json, object, quote, read_public_file};
 use serde::Deserialize;
 use std::ffi::OsString;
@@ -171,10 +170,11 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     let vault = &live.checked.vault.script;
     let composed = with_reader(&core.client(), &vault.script_pubkey, network, io.err, io.at, |reader| {
         let view = reader.view(vault)?;
-        let fees = reader.fees().map_err(|error| reader.named(Refusal::from(error)))?;
-        compose::spend(&view, fees, &payment)
+        let fees = reader.fees()?;
+        compose::spend(&view, fees, &payment).map(|composed| (composed, fees))
     })?;
-    let composed = composed.map_err(|refusal| format!("{refusal}. Nothing was written"))?;
+    let (composed, fees) = composed.map_err(|refusal| format!("{refusal}. Nothing was written"))?;
+    say(io.err, fees.unestimated())?;
     let display = composed.group.display(&live.checked.wallet, vault, network);
     say(io.out, &format!("{display}{}", notice(&composed.facts)))?;
 

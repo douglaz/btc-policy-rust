@@ -148,3 +148,31 @@ fn a_plan_without_a_batch_writes_nothing() {
     assert!(err.contains("vault coin unavailable. ") && err.contains("Nothing was written"), "{err}");
     assert!(!Path::new(&desk.path("out")).exists());
 }
+
+#[test]
+fn a_plan_says_that_there_is_no_estimate_and_takes_no_other_failure_for_that() {
+    let desk = desk(&[(400_000, TIP - 20)]);
+    for (reply, taken) in [
+        (json!({"result": {"feerate": 0.00002001, "blocks": 6}}), true),
+        (json!({"result": {"errors": ["CHOSEN"], "blocks": 2}}), true),
+        (json!({"result": {"blocks": 2}}), false),
+        (json!({"result": {"errors": [], "blocks": 2}}), false),
+        (json!({"result": {"errors": ["CHOSEN"], "feerate": null}}), false),
+        (json!({"error": {"code": -32603, "message": "CHOSEN"}}), false),
+        (json!({"error": {"code": -32601, "message": "CHOSEN"}}), false),
+    ] {
+        let given = reply.clone();
+        *desk.fault.lock().unwrap() =
+            Box::new(move |method| (method == "estimatesmartfee").then(|| given.clone()));
+        for (folder, plan) in [("out", plan(&desk)), ("pay", desk.plan("100000", "pay"))] {
+            let (status, _, err) = plan;
+            assert_eq!(status, u8::from(!taken), "{reply}: {err}");
+            let without = taken && reply["result"].get("feerate").is_none();
+            assert_eq!(err.matches("has no fee estimate now").count(), usize::from(without), "{err}");
+            assert_eq!(err.contains("Bitcoin Core failed at estimatesmartfee: "), !taken, "{err}");
+            assert!(!err.contains("CHOSEN"), "{err}");
+            assert_eq!(Path::new(&desk.path(folder)).exists(), taken);
+            let _ = std::fs::remove_dir_all(desk.folder.join(folder));
+        }
+    }
+}

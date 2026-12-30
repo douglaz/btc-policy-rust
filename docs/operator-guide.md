@@ -304,7 +304,9 @@ Compare what the signer shows with the display above.
 ```
 
 The scan for the coins can take hours on a public chain, as for `recover plan`. `plan` takes no key and no
-PIN, asks no guardian, and writes only the new folder. It can spend the unconfirmed change of one earlier
+PIN, asks no guardian, and writes only the new folder. If your Bitcoin Core has too little data for a fee
+estimate, `plan` says so and uses the floors of its mempool. It refuses if the estimate fails in any other
+way. One that runs with `-blocksonly` always does. It can spend the unconfirmed change of one earlier
 payment of this vault. The lines after "what this display does not show" are those of the
 [list below](#what-the-display-cannot-show) that apply to this payment.
 

@@ -98,11 +98,12 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
                 (!batch.aside).then(artifact).transpose()
             })
             .collect();
-        Ok((batches, artifacts?, held, coins.anchor.height, evidence.time))
+        Ok((batches, artifacts?, held, fees, (coins.anchor.height, evidence.time)))
     })?;
-    let (batches, artifacts, held, height, time) =
+    let (batches, artifacts, held, fees, (height, time)) =
         found.map_err(|refusal: Refusal| format!("{refusal}. Nothing was written"))?;
 
+    say(io.err, fees.unestimated())?;
     if batches.is_empty() {
         return say(io.out, &format!("nothing is eligible for a refresh: {held} coin(s) held back\n"));
     }

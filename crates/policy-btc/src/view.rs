@@ -188,7 +188,7 @@ impl<B: Backend> Reader<'_, B> {
     }
 
     /// A backend refusal with the call that it came from.
-    pub fn named(&self, refusal: Refusal) -> Refusal {
+    fn named(&self, refusal: Refusal) -> Refusal {
         let step = self.meter.as_ref().map(|meter| meter.step.clone());
         match refusal {
             Refusal::Backend(_, error) => Refusal::Backend(step.unwrap_or_default(), error),

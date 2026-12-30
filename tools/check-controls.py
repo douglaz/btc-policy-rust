@@ -491,6 +491,14 @@ RUST_CONTROLS = [
         "amount::tests::an_amount_is_read_exactly_or_not_at_all",
     ),
     (
+        "any-failure-is-no-fee-estimate",
+        "policy-operator",
+        "policy-btc/src/inventory.rs",
+        "                (None, Some(errors)) if !errors.is_empty() => None,\n",
+        "                (None, _) => None,\n",
+        "refresh::tests::a_plan_says_that_there_is_no_estimate_and_takes_no_other_failure_for_that",
+    ),
+    (
         "unknown-refusal-number-is-printed",
         "policy-btc",
         "policy-btc/src/lib.rs",
