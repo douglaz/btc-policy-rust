@@ -316,6 +316,7 @@ requirements:
     controls:
       - refresh-without-its-margin
       - next-batch-sent-after-an-unseen-one
+      - second-read-bound-by-the-id-alone
   - id: OPR-30
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial

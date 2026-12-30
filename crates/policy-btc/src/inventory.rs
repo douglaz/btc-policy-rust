@@ -45,8 +45,9 @@ pub struct Proof {
     /// The coin's own block.
     pub block: String,
     pub coinbase: bool,
-    /// The bytes of the creating transaction.
+    /// The bytes of the creating transaction, and their digest with the witnesses, which its id leaves out.
     pub size: usize,
+    pub digest: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,6 +292,7 @@ impl<B: Backend> Reader<'_, B> {
                 .map_err(|_| bad("a creating transaction is not hexadecimal"))?;
             let differs = || BtcError::Evidence("a creating transaction does not make the scanned coin");
             let (tx, coinbase) = created(&raw, txid).ok_or_else(differs)?;
+            let digest = Sha256::digest(&raw).into();
             for (vout, point, coin) in &coins {
                 tx.outputs
                     .get(*vout as usize)
@@ -302,6 +304,7 @@ impl<B: Backend> Reader<'_, B> {
                     block: own.hash.clone(),
                     coinbase,
                     size: raw.len(),
+                    digest,
                 };
                 proofs.insert((*point).clone(), proof);
             }
@@ -352,7 +355,7 @@ impl<B: Backend> Reader<'_, B> {
     }
 
     /// The creating transactions of these proved coins, each read once more by its own block after the
-    /// bracket. Each is bound by its id.
+    /// bracket. Each has the same bytes, so that what was measured is what is held (`OPR-35`).
     pub fn parents<'p>(
         &mut self,
         proved: impl Iterator<Item = (&'p String, &'p Proof)>,
@@ -364,8 +367,8 @@ impl<B: Backend> Reader<'_, B> {
                 continue;
             }
             let raw = text(&self.ask("getrawtransaction", json!([txid, false, proof.block]))?)?;
-            let raw = hex::decode(raw).ok().filter(|raw| created(raw, txid).is_some());
-            let raw = raw.ok_or_else(|| BtcError::Evidence("a creating transaction does not have its id"))?;
+            let raw = hex::decode(raw).ok().filter(|raw| Sha256::digest(raw)[..] == proof.digest);
+            let raw = raw.ok_or_else(|| BtcError::Evidence("a creating transaction is not the one that was proved"))?;
             parents.insert(txid.to_owned(), Rc::new(raw));
         }
         Ok(parents)

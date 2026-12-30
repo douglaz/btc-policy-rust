@@ -491,6 +491,14 @@ RUST_CONTROLS = [
         "amount::tests::an_amount_is_read_exactly_or_not_at_all",
     ),
     (
+        "second-read-bound-by-the-id-alone",
+        "policy-btc",
+        "policy-btc/src/inventory.rs",
+        "filter(|raw| Sha256::digest(raw)[..] == proof.digest)",
+        "filter(|raw| created(raw, txid).is_some())",
+        "scripted::spend::refresh_batches_hold_the_oldest_coins_and_leave_what_no_guardian_releases",
+    ),
+    (
         "any-failure-is-no-fee-estimate",
         "policy-operator",
         "policy-btc/src/inventory.rs",

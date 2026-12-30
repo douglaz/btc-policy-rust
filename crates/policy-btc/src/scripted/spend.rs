@@ -574,12 +574,24 @@ fn refresh_batches_hold_the_oldest_coins_and_leave_what_no_guardian_releases() {
     let capped = &batches(5_000, 1).0[2];
     let mut policy = desk.policy();
     policy.refresh_max_feerate = 1;
-    let (parents, _) = operate_with(&desk.world, |reader| {
-        reader.parents(evidence.proofs.iter().filter(|(point, _)| capped.coins.contains(point)))
-    });
-    let (artifact, tx) = compose::refresh(capped, &inventory, &parents.unwrap(), &policy).unwrap();
+    let again = || {
+        let proved = evidence.proofs.iter().filter(|(point, _)| capped.coins.contains(point));
+        operate_with(&desk.world, |reader| reader.parents(proved)).0
+    };
+    let parents = again().unwrap();
+    let (artifact, tx) = compose::refresh(capped, &inventory, &parents, &policy).unwrap();
     assert_eq!((tx.outputs.len(), tx.outputs[0].amount), (1, 100_000 - capped.fee));
     let (signed, _) = desk.sign(&artifact);
     let group = Group::refresh(signed.to_base64().as_bytes(), &policy, Stage::Signed).unwrap();
     assert_eq!(group.0[0].spend.fee, group.0[0].spend.upper_vsize(&desk.vault.script));
+    // Another witness leaves the id as it is, and its size was never measured.
+    let shared = Rc::downgrade(&desk.world);
+    desk.world.fail(move |called, params| {
+        let world = shared.upgrade().unwrap();
+        let blocks = world.chain.borrow();
+        let mut tx = blocks.iter().flat_map(|block| &block.txs).find(|tx| params[0] == tx.txid_display_hex())?.clone();
+        tx.inputs[0].witness.push(vec![0; 50]);
+        (called == "getrawtransaction").then(|| Ok(json!(hex::encode(tx.serialize_wire()))))
+    });
+    assert!(again().unwrap_err().to_string().contains("is not the one that was proved"));
 }

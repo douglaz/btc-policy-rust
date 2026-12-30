@@ -596,6 +596,7 @@ fn the_earliest_maturity_is_by_time_and_shows_the_blocks_of_a_coinbase_output() 
                         block: block(coin.0),
                         coinbase: coin.1,
                         size: 100,
+                        digest: [0; 32],
                     }))
                     .collect(),
                 parents: BTreeMap::new(),
