@@ -1,7 +1,8 @@
 //! The escape-key independence check and its record (`MAN-28`).
 
 use policy_btc::rev5::{key_trails, pubkey, KeyTrail, Place, Vault};
-use policy_fed::rev5::Manifest;
+use policy_btc::account::Account;
+use policy_fed::rev5::{compare_accounts, Manifest};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -30,8 +31,8 @@ fn list_keys(report: &mut String, trail: &KeyTrail) {
 }
 
 /// Compare every escape cosigner with the vault's keys and the Hot wallet, and return the text of
-/// `independence.txt`. A shared key or fingerprint is an error, so a record always says `PASS`.
-pub fn report(manifest: &Manifest) -> Result<String, String> {
+/// `independence.txt`. A refused share is an error, so a record always says `PASS`.
+pub fn report(manifest: &Manifest, accounts: &[Account]) -> Result<String, String> {
     let mainnet = manifest.network == "bitcoin";
     let last = manifest.max_derivation_index;
     let vault = Vault::parse(&manifest.vault_descriptor)?;
@@ -112,6 +113,9 @@ pub fn report(manifest: &Manifest) -> Result<String, String> {
         .expect("write to a string");
         list_keys(&mut report, trail);
         report.push_str("  verdict PASS\n");
+    }
+    if !accounts.is_empty() {
+        report.push_str(&compare_accounts(manifest, accounts)?);
     }
     write!(report, "\noverall verdict PASS\n\n{LIMITS}").expect("write to a string");
     Ok(report)

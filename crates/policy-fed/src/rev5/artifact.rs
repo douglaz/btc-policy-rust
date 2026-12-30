@@ -1,6 +1,6 @@
 //! Bounded readers for the public files of a ceremony (`MAN-33`) and their JSON profile (`WIR-1`).
 
-use super::MAX_BODY;
+use super::{MAX_BODY, WALLET_POLICY};
 use serde::de::{DeserializeOwned, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
@@ -20,7 +20,7 @@ pub fn size_limit(name: &str) -> Option<usize> {
     match name {
         "manifest.json" => Some(MANIFEST_LIMIT),
         "ceremony.json" => Some(CONFIG_LIMIT),
-        "descriptor.txt" | "descriptor-backup.json" | "backup-index.json" => Some(16_384),
+        "descriptor.txt" | "descriptor-backup.json" | WALLET_POLICY | "backup-index.json" => Some(16_384),
         "wallet-id.txt" | "manifest-hash.txt" | "coordinator-auth.pubkey" => Some(256),
         _ if name.starts_with("node-") && name.ends_with(".toml") => Some(CONFIG_LIMIT),
         _ if name.starts_with("endorsement-") && name.ends_with(".txt") => Some(256),

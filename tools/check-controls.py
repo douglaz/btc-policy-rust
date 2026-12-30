@@ -122,6 +122,22 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::a_running_guardian_holds_its_keys_in_locked_memory_alone",
     ),
     (
+        "wallet-policy-in-another-key-order",
+        "policy-operator",
+        "policy-fed/src/rev5/wallet_policy.rs",
+        "        if account.definite() != *definite {",
+        "        if !vault_keys.contains(&account.definite()) {",
+        "ceremony.rs::a_changed_wallet_policy_is_refused_and_binds_no_other_command",
+    ),
+    (
+        "half-given-option-taken",
+        "policy-operator",
+        "policy-operator/src/rev5.rs",
+        "            if given != wanted {",
+        "            if wanted && !given {",
+        "ceremony.rs::a_half_given_option_and_a_key_out_of_place_are_refused",
+    ),
+    (
         "short-lock-takes-a-fixed-word",
         "policy-operator",
         "policy-operator/src/timelock.rs",

@@ -158,9 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(policy_operator::rev5::seal(Path::new(path), shared)?);
         }
         ["backup-verify-v2", path] => {
-            let manifest = policy_operator::rev5::check_backup(Path::new(path))?;
-            println!("ok: sealed descriptor backup for {} on {}", manifest.manifest_hash, manifest.network);
-            return Ok(());
+            return Ok(policy_operator::rev5::backup_verify(Path::new(path))?);
         }
         _ => {}
     }

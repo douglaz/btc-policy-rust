@@ -6,12 +6,14 @@ pub mod operator;
 pub mod socket;
 mod template;
 pub mod tls;
+mod wallet_policy;
 pub mod wire;
 
 pub use artifact::*;
 pub use health::*;
 pub use manifest::*;
 pub use template::check_template;
+pub use wallet_policy::*;
 
 pub const REVISION: u32 = 5;
 pub const MAX_BODY: usize = 1_048_576;

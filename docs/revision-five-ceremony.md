@@ -34,6 +34,36 @@ Read the rest of what it prints:
 - `duress_delay_secs` is a ceiling and not a guarantee. The report gives the floor of this vault beside it, and the one
   kind of Hot spend that can bring Lockdown forward below that floor.
 
+## The option for hardware signers
+
+A device that implements BIP-388 wallet policies can sign for the vault if the ceremony takes this option. Ask for it in
+`ceremony.json`, and give all of it:
+
+| Member | Instead of | Value |
+| --- | --- | --- |
+| `"wallet_policy": true` | | asks for the option. Nothing else does |
+| `user_xpub` | `user_pubkey` | the account of the user's device, `[<fingerprint>/<path>]<extended public key>` |
+| `recovery_xpubs` | `recovery_pubkeys` | the same from each of the three recovery devices |
+| `parent_pubkey` in each guardian's entry | | from that guardian's bundle, beside its `signing_pubkey` |
+
+An account is an `xpub` on mainnet and a `tpub` on the test networks, with nothing after it. The last step of its path is
+hardened, for example `48'/0'/0'/2'`. Make each on a device of its own, and use the account for nothing else. The vault's
+key is the account's child `/0/0`.
+
+`assemble` then compares more: the parent and both children of each vault key with every other key of the ceremony, and
+the fingerprints of the vault's devices with each other and with the escape wallet's. A recovery key's device may not hold
+the Hot wallet either. The user's device may, in another account, and `independence.txt` records that.
+
+`seal` adds `wallet-policy.json`, the file that the devices register. It is public. No endorsement covers it, because the
+descriptor does: a file passes only if the `/0/0` child of each of its keys is the descriptor's key at that place and its
+bytes are the canonical ones. `seal`, `backup-verify-v2` and `btc-policy-verify-rs ceremony-v2` check that. Only a command
+that writes the devices' fields into a PSBT needs the file, so a damaged one stops nothing else. `backup-verify-v2` says
+whether the set has it.
+
+The option is taken at the ceremony or not at all. Without it, the input, the set and the vault are what they were.
+
+## Reply and storage
+
 Store each guardian's reply as `ASSEMBLY/endorsement-<id>.txt` before sealing.
 
 ## What each step writes
@@ -50,6 +80,7 @@ Store each guardian's reply as `ASSEMBLY/endorsement-<id>.txt` before sealing.
 | `endorsement-<id>.txt` | from the guardian | no | 256 |
 | `node-<id>.toml` | no | yes | 262144 |
 | `descriptor-backup.json`, `backup-index.json` | no | yes | 16384 |
+| `wallet-policy.json` | no | with the option | 16384 |
 
 Limits include the limit itself. Readers apply them before parsing, and a step that
 would exceed one writes nothing. Folders are created with mode 0700 and files with

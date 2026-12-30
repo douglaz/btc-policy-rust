@@ -14,7 +14,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mode @ ("ceremony-v2" | "manifest-v2") if args.len() == 2 => {
             let path = std::path::Path::new(&args[1]);
             let manifest = if mode == "ceremony-v2" {
-                policy_fed::rev5::read_ceremony(path)?
+                let manifest = policy_fed::rev5::read_ceremony(path)?;
+                policy_fed::rev5::verify_policy(path, &manifest)?;
+                manifest
             } else {
                 policy_fed::rev5::read_manifest(path)?
             };

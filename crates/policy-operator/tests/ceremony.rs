@@ -1,9 +1,10 @@
 //! Revision-five ceremony rules, from the ceremony input to the check of a backup.
 
 use policy_btc::descriptor::{base58check_decode, base58check_encode};
-use policy_crypto::rev5::{public_child, random, Key};
+use policy_btc::account::Account;
+use policy_crypto::rev5::{child_mac, public_child, random, Key};
 use policy_crypto::sha256;
-use policy_fed::rev5::{read_ceremony, GuardianConfig, Manifest};
+use policy_fed::rev5::{read_ceremony, verify_policy, GuardianConfig, Manifest, WALLET_POLICY};
 use policy_operator::funding::deposit_address;
 use policy_operator::rev5::{assemble, check_backup, seal};
 use serde_json::{json, Value};
@@ -126,6 +127,44 @@ impl Ceremony {
         }
         self.spec["network"] = json!("bitcoin");
         self
+    }
+
+    /// The ceremony of one of `WIR-44`'s vaults, whose guardians draw the published parent secrets.
+    fn published(vector: &Value) -> Self {
+        let mut ceremony = Self::new();
+        if vector["network"] == "bitcoin" {
+            ceremony = ceremony.mainnet();
+        }
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        ceremony.members.clear();
+        let mut guardians = Vec::new();
+        for (index, guardian) in vector["guardians"].as_array().unwrap().iter().enumerate() {
+            let draw = || Key::from_hex(text(&guardian["parent_secret"]).as_bytes());
+            let (key, parent) = Key::guardian(draw, child_mac).unwrap();
+            assert_eq!((point(&key), hex::encode(parent)), (text(&guardian["signing_pubkey"]), text(&guardian["parent_pubkey"])));
+            guardians.push(json!({
+                "signing_pubkey": point(&key),
+                "parent_pubkey": hex::encode(parent),
+                "channel_pubkey": point(&key.channel_key().unwrap()),
+                "endpoints": [format!("127.0.0.1:{}", 10_000 + index)],
+                "chain_backend": "127.0.0.1:18443",
+            }));
+            ceremony.members.push(key);
+        }
+        ceremony.members.sort_by_key(point);
+        let spec = ceremony.spec.as_object_mut().unwrap();
+        spec.remove("user_pubkey");
+        spec.remove("recovery_pubkeys");
+        let recovery: Vec<_> = vector["recovery"].as_array().unwrap().iter().map(|key| &key["xpub"]).collect();
+        spec.extend([
+            ("network".into(), vector["network"].clone()),
+            ("wallet_policy".into(), json!(true)),
+            ("user_xpub".into(), vector["user"]["xpub"].clone()),
+            ("recovery_xpubs".into(), json!(recovery)),
+            ("recovery_timelock".into(), vector["recovery_timelock"].clone()),
+            ("guardians".into(), json!(guardians)),
+        ]);
+        ceremony
     }
 
     /// Run the program's `ceremony assemble` under this umask and with this standard input.
@@ -255,6 +294,214 @@ fn the_published_input_gives_the_published_template() {
     // Three cosigners and one Hot key, each supplied once and derived at 0 to 1000.
     assert_eq!(record.matches("  supplied ").count(), 4);
     assert_eq!(record.matches("  branch 0 index ").count(), 4 * 1001);
+}
+
+fn vectors() -> Vec<Value> {
+    serde_json::from_str(include_str!("data/wallet-policy.json")).unwrap()
+}
+
+/// `CNF-186`: from the public keys alone the ceremony seals `WIR-44`'s files. The option changes no other
+/// file of the set, and the same definite keys without it seal none.
+#[test]
+fn the_published_vaults_seal_the_published_wallet_policies() {
+    for vector in vectors() {
+        let mut ceremony = Ceremony::published(&vector);
+        let sealed = ceremony.sealed("with");
+        let read = |name: &str| fs::read_to_string(sealed.join(name)).unwrap();
+        assert_eq!(json!(read(WALLET_POLICY)), vector["wallet_policy_json"]);
+        assert_eq!(json!(read("descriptor.txt").trim()), vector["vault_descriptor"]);
+        assert_eq!(json!(read("wallet-id.txt").trim()), vector["wallet_id"]);
+        let manifest = read_ceremony(&sealed).unwrap();
+        assert_eq!(json!(deposit_address(&manifest).unwrap()), vector["address"]);
+        let people = std::iter::once(&vector["user"]).chain(vector["recovery"].as_array().unwrap());
+        for person in people.clone() {
+            let account = Account::admit(person["xpub"].as_str().unwrap(), vector["network"] == "bitcoin");
+            assert_eq!(json!(hex::encode(account.unwrap().derivation())), person["derivation"]);
+        }
+        assert!(!names(sealed.parent().unwrap()).contains(&WALLET_POLICY.into()));
+
+        let keys: Vec<_> = people.map(|person| person["pubkey"].clone()).collect();
+        let spec = ceremony.spec.as_object_mut().unwrap();
+        for added in ["wallet_policy", "user_xpub", "recovery_xpubs"] {
+            spec.remove(added);
+        }
+        spec.extend([("user_pubkey".into(), keys[0].clone()), ("recovery_pubkeys".into(), json!(keys[1..]))]);
+        for guardian in ceremony.spec["guardians"].as_array_mut().unwrap() {
+            guardian.as_object_mut().unwrap().remove("parent_pubkey");
+        }
+        let plain = ceremony.sealed("without");
+        let mut expected = names(&sealed);
+        expected.retain(|name| name != WALLET_POLICY);
+        assert_eq!(names(&plain), expected);
+        for name in expected.iter().filter(|name| *name != "backup-index.json") {
+            assert_eq!(fs::read_to_string(plain.join(name)).unwrap(), read(name), "{name}");
+        }
+        // Each new member is refused without the option.
+        ceremony.refuses_change(|spec| spec["user_xpub"] = vector["user"]["xpub"].clone(), "wallet_policy false refuses user_xpub");
+        ceremony.refuses_change(|spec| spec["recovery_xpubs"] = json!([]), "wallet_policy false refuses recovery_xpubs");
+        ceremony.refuses_change(
+            |spec| spec["guardians"][1]["parent_pubkey"] = vector["guardians"][1]["parent_pubkey"].clone(),
+            "wallet_policy false refuses parent_pubkey",
+        );
+    }
+}
+
+/// The text of an extended key after a change of its bytes.
+fn altered(text: &str, change: impl Fn(&mut Vec<u8>)) -> String {
+    let (origin, key) = text.rsplit_once(']').unwrap();
+    let mut bytes = base58check_decode(key).unwrap();
+    change(&mut bytes);
+    format!("{origin}]{}", base58check_encode(&bytes))
+}
+
+/// `CNF-186` and `CNF-188`: what the ceremony refuses with the option, each alone.
+#[test]
+fn a_half_given_option_and_a_key_out_of_place_are_refused() {
+    let vector = &vectors()[0];
+    let mut ceremony = Ceremony::published(vector);
+    let xpub = vector["user"]["xpub"].as_str().unwrap();
+    let recovery = vector["recovery"][0]["xpub"].as_str().unwrap();
+    let remove = |spec: &mut Value, name: &str| drop(spec.as_object_mut().unwrap().remove(name).unwrap());
+    ceremony.refuses_change(|spec| remove(spec, "user_xpub"), "wallet_policy true requires user_xpub");
+    ceremony.refuses_change(|spec| remove(spec, "recovery_xpubs"), "wallet_policy true requires recovery_xpubs");
+    ceremony.refuses_change(|spec| remove(&mut spec["guardians"][1], "parent_pubkey"), "true requires parent_pubkey");
+    ceremony.refuses_change(|spec| drop(spec["recovery_xpubs"].as_array_mut().unwrap().pop()), "three keys");
+    ceremony.refuses_change(|spec| spec["user_pubkey"] = vector["user"]["pubkey"].clone(), "true refuses user_pubkey");
+    ceremony.refuses_change(|spec| spec["recovery_pubkeys"] = json!([]), "true refuses recovery_pubkeys");
+    ceremony.refuses_change(|spec| remove(spec, "wallet_policy"), "wallet_policy false refuses user_xpub");
+    ceremony.refuses_change(|spec| spec["wallet_policy"] = json!(null), "invalid type: null");
+    ceremony.refuses_change(
+        |spec| spec["guardians"][0]["parent_pubkey"] = vector["guardians"][1]["parent_pubkey"].clone(),
+        "its /0/0 child is not the signing_pubkey",
+    );
+    let bare = xpub.rsplit_once(']').unwrap().1;
+    let version = |bytes: [u8; 4]| altered(xpub, |key| key[..4].copy_from_slice(&bytes));
+    for (text, reason) in [
+        (version([0x04, 0x88, 0xad, 0xe4]), "not an extended public key of this network"),
+        (version([0x04, 0x35, 0x87, 0xcf]), "not an extended public key of this network"),
+        (version([0x04, 0xb2, 0x47, 0x46]), "not an extended public key of this network"),
+        (format!("{}2", &xpub[..xpub.len() - 1]), "not a Base58Check key"),
+        (vector["user"]["pubkey"].as_str().unwrap().into(), "not an extended public key with nothing after it"),
+        (bare.into(), "its origin needs a fingerprint and a path"),
+        (format!("[3442193e]{bare}"), "its origin needs a fingerprint and a path"),
+        (altered(&xpub.replace("2']", "2]"), |key| key[9] = 0), "the last step of its origin's path is not hardened"),
+        (altered(xpub, |key| key[4] = 3), "its depth or child number"),
+        (altered(xpub, |key| key[12] = 3), "its depth or child number"),
+        (format!("{xpub}/0"), "not an extended public key with nothing after it"),
+        (format!("{xpub}/*"), "not an extended public key with nothing after it"),
+    ] {
+        ceremony.refuses_change(|spec| spec["user_xpub"] = json!(text), &format!("user_xpub: {reason}"));
+        ceremony.refuses_change(|spec| spec["recovery_xpubs"][2] = json!(text), &format!("recovery_xpubs 2: {reason}"));
+    }
+    // Another spelling of the origin is the same key.
+    let respelled = xpub.replace('\'', "h").replace("3442193e", "3442193E");
+    ceremony.accepts_change(|spec| spec["user_xpub"] = json!(respelled));
+
+    // The origins bind nothing, so a fingerprint can be given to a key at will.
+    let mark = |text: &str, fingerprint: &str| format!("[{fingerprint}{}", &text[9..]);
+    let shares = "shares a master fingerprint with";
+    ceremony.refuses_change(|spec| spec["recovery_xpubs"][0] = json!(mark(recovery, "3442193e")), &format!("recovery 0 {shares} user"));
+    ceremony.refuses_change(
+        |spec| spec["recovery_xpubs"][0] = json!(mark(recovery, &vector["recovery"][1]["xpub"].as_str().unwrap()[1..9])),
+        &format!("recovery 1 {shares} recovery 0"),
+    );
+    ceremony.refuses_change(|spec| spec["user_xpub"] = json!(mark(xpub, "11111111")), &format!("user {shares} escape cosigner 0"));
+    ceremony.refuses_change(|spec| spec["recovery_xpubs"][0] = json!(mark(recovery, "33333333")), &format!("recovery 0 {shares} hot 0"));
+    // These change what the guardians endorsed, so only `assemble` reaches the comparison.
+    let refuses = |change: &dyn Fn(&mut Value), reason: &str| {
+        let mut spec = ceremony.spec.clone();
+        change(&mut spec);
+        let refused = ceremony.assemble(&spec.to_string(), "refused").unwrap_err();
+        assert!(refused.contains(reason), "{refused}: {reason}");
+    };
+    refuses(&|spec| spec["recovery_xpubs"][0] = spec["recovery_xpubs"][1].clone(), "invalid vault descriptor");
+    for path in ["/*", "/0/*"] {
+        let wallet = format!("wpkh([44444444]{bare}{path})");
+        refuses(&|spec| spec["hot_allowlist"] = json!([wallet]), "hot 0 key 0 shares a public key with user");
+        refuses(&|spec| spec["escape_descriptor"] = json!(wallet), "escape cosigner 0 shares a public key with user");
+    }
+    let parent = vector["guardians"][0]["parent_pubkey"].clone();
+    refuses(&|spec| spec["coordinator_auth_pubkey"] = parent.clone(), "the coordinator auth key is a public key of node");
+
+    ceremony.spec["user_xpub"] = json!(mark(xpub, "33333333"));
+    let out = ceremony.assemble(&ceremony.spec.to_string(), "hot-user").unwrap();
+    let record = fs::read_to_string(out.join("independence.txt")).unwrap();
+    assert!(record.contains(&format!("user {shares} hot 0 key 0. That is allowed")), "{record}");
+}
+
+/// `CNF-187`: the check of the sealed file, by both readers of a whole set. The index is refreshed, so
+/// that only the content can be refused.
+#[test]
+fn a_changed_wallet_policy_is_refused_and_binds_no_other_command() {
+    let vector = &vectors()[0];
+    let ceremony = Ceremony::published(vector);
+    let sealed = ceremony.sealed("set");
+    let text = vector["wallet_policy_json"].as_str().unwrap();
+    let keys: Vec<String> = serde_json::from_str::<Value>(text).unwrap()["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key.as_str().unwrap().to_owned())
+        .collect();
+    let verify = |folder: &Path| read_ceremony(folder).and_then(|manifest| verify_policy(folder, &manifest));
+    let swap = |text: &str, first: &str, second: &str| text.replace(first, "\0").replace(second, first).replace('\0', second);
+    let other = Account::guardian(Key::generate().unwrap().public_key(), true).unwrap().text;
+    let exchanged = swap(text, &keys[1], &keys[2]);
+    for (changed, reason) in [
+        (swap(text, &keys[0], &keys[4]), "child of key 0 is not"),
+        (text.replace(&keys[2], &other), "child of key 2 is not"),
+        (swap(text, &keys[5], &keys[6]), "child of key 5 is not"),
+        (exchanged.clone(), "child of key 1 is not"),
+        (swap(text, "@1/", "@2/"), "canonical"),
+        (swap(&exchanged, "@1/", "@2/"), "child of key 1 is not"),
+        (text.replace("multi(2,@1", "multi(3,@1"), "canonical"),
+        (text.replace("4224679", "4224678"), "canonical"),
+        (text.replace("/**", "/<0;1>/*"), "canonical"),
+        (text.replace("/**", "/<1;0>/*"), "canonical"),
+        (text.replace(&keys[1], &altered(&keys[1], |key| key[13] ^= 1)), "key 1 is not written"),
+        (text.replace(&keys[1], &altered(&keys[1], |key| key[4] = 1)), "key 1 is not written"),
+        (text.replace(&keys[1], &keys[1].replace("/0]", "/1]")), "key 1 is not written"),
+        (text.replace(&format!(",\"{}\"", keys[6]), ""), "it has 6 keys and the vault 7"),
+        (text.replace("]}", "],\"name\":\"vault\"}"), "unknown field"),
+        (format!("{{{},{}}}", &text[text.find("\"keys\"").unwrap()..text.len() - 1], &text[1..text.find(",\"keys\"").unwrap()]), "canonical"),
+        (text.replace("\"keys\":", "\"keys\": "), "canonical"),
+        (format!("{text}\n"), "canonical"),
+        (text.replace("wsh", "\\u0077sh"), "canonical"),
+        (text.replace("48'", "48h"), "key 0 is not written"),
+        (text.replace("48'", &"9".repeat(16_384)), "size limit"),
+    ] {
+        assert_ne!(changed, text, "{reason}");
+        replace(&sealed, WALLET_POLICY, &changed);
+        for refused in [check_backup(&sealed).map(drop).unwrap_err(), verify(&sealed).unwrap_err()] {
+            assert!(refused.starts_with("wallet-policy.json: ") && refused.contains(reason), "{refused}: {reason}");
+        }
+        // The commands that need nothing of the file still take the vault.
+        read_ceremony(&sealed).unwrap();
+    }
+    // Nothing binds the fingerprint of a person's origin.
+    replace(&sealed, WALLET_POLICY, &text.replace("3442193e", "3442193f"));
+    check_backup(&sealed).unwrap();
+    verify(&sealed).unwrap();
+
+    let says = |part: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
+            .args([Path::new("backup-verify-v2"), &sealed])
+            .output()
+            .unwrap();
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(text.contains(part), "{text}");
+        output.status.success()
+    };
+    assert!(says("wallet policy file: yes"));
+    fs::remove_file(sealed.join(WALLET_POLICY)).unwrap();
+    assert!(!says("wallet-policy.json: No such file"));
+    let path = sealed.join("backup-index.json");
+    let mut index: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    index["files"].as_object_mut().unwrap().remove(WALLET_POLICY).unwrap();
+    fs::write(&path, index.to_string()).unwrap();
+    assert!(says("wallet policy file: none"));
+    fs::write(sealed.join(WALLET_POLICY), text).unwrap();
+    assert!(!says("unexpected backup directory entry"));
 }
 
 /// The constants are what `deriveaddresses` of an offline Bitcoin Core 31.1 and 32.1 gives for the

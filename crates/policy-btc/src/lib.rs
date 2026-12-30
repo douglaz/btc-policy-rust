@@ -3,6 +3,7 @@
 //! Pure-std Bitcoin Core JSON-RPC client, supervised full UTXO-set scan with the readers built on
 //! it, vault scripts and transactions.
 
+pub mod account;
 pub mod address;
 pub mod amount;
 pub mod chain;

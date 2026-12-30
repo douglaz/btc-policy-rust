@@ -1,14 +1,15 @@
 use crate::independence;
 use crate::timelock::{advice, Timelock};
-use policy_btc::rev5::{canonical_destination, vault_descriptor};
+use policy_btc::account::Account;
+use policy_btc::rev5::{canonical_destination, pubkey, vault_descriptor, Vault};
 use policy_crypto::rev5::{random, Key};
 use policy_crypto::sha256;
 use policy_fed::object_only;
 use policy_fed::rev5::{
-    artifact_json, check_template, endpoint, object, quote, read_artifact, read_ceremony,
-    read_public_file, size_limit, trimmed, ChainBackend, ChannelConfig, ConfigMember,
+    artifact_json, check_policy, check_template, compare_accounts, endpoint, object, quote, read_artifact, read_ceremony,
+    read_public_file, render_policy, size_limit, trimmed, verify_policy, ChainBackend, ChannelConfig, ConfigMember,
     EscapeOperator, GuardianConfig, Manifest, Member, PinBudget, ReadAuth, ARTIFACT_NAMES,
-    CONFIG_LIMIT, OPERATOR_PLACEHOLDER, READ_PLACEHOLDER, REVISION, RPC_PLACEHOLDER,
+    CONFIG_LIMIT, OPERATOR_PLACEHOLDER, READ_PLACEHOLDER, REVISION, RPC_PLACEHOLDER, WALLET_POLICY,
 };
 use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,8 +24,20 @@ use zeroize::Zeroizing;
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Spec {
     network: String,
-    user_pubkey: String,
-    recovery_pubkeys: Vec<String>,
+    /// The option of `MAN-47`. The two members below it take the place of the two after them.
+    #[serde(default)]
+    wallet_policy: bool,
+    #[serde(default, deserialize_with = "present")]
+    user_xpub: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    recovery_xpubs: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    user_pubkey: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    recovery_pubkeys: Option<Vec<String>>,
+    /// The extended keys in the order of the descriptor, and none without the option.
+    #[serde(skip)]
+    accounts: Vec<Account>,
     recovery_timelock: u32,
     coordinator_auth_pubkey: String,
     escape_descriptor: String,
@@ -68,6 +81,8 @@ struct SpecPolicy {
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Guardian {
     signing_pubkey: String,
+    #[serde(default, deserialize_with = "present")]
+    parent_pubkey: Option<String>,
     channel_pubkey: String,
     endpoints: Vec<String>,
     chain_backend: String,
@@ -163,7 +178,69 @@ impl Spec {
         }
         spec.hot_allowlist.sort();
         spec.hot_allowlist.dedup();
+        spec.option()?;
         Ok(spec)
+    }
+
+    /// `MAN-47`: the option is taken whole or not at all. With it, the definite keys are derived here.
+    fn option(&mut self) -> Result<(), String> {
+        let (taken, mainnet) = (self.wallet_policy, self.network == "bitcoin");
+        let parents = self.guardians.iter().map(|member| member.parent_pubkey.is_some());
+        let members = [
+            ("user_xpub", self.user_xpub.is_some(), taken),
+            ("recovery_xpubs", self.recovery_xpubs.is_some(), taken),
+            ("user_pubkey", self.user_pubkey.is_some(), !taken),
+            ("recovery_pubkeys", self.recovery_pubkeys.is_some(), !taken),
+        ];
+        let parents = parents.map(|given| ("parent_pubkey", given, taken));
+        for (name, given, wanted) in members.into_iter().chain(parents) {
+            if given != wanted {
+                let fault = if given { "refuses" } else { "requires" };
+                return Err(format!("wallet_policy {taken} {fault} {name}"));
+            }
+        }
+        let (Some(user), Some(recovery)) = (&self.user_xpub, &self.recovery_xpubs) else {
+            return Ok(());
+        };
+        if recovery.len() != 3 {
+            return Err("recovery_xpubs must have three keys".into());
+        }
+        let admit = |name: String, text: &str| {
+            Account::admit(text, mainnet).map_err(|reason| format!("{name}: {reason}"))
+        };
+        let user = admit("user_xpub".into(), user)?;
+        let recovery = recovery.iter().enumerate().map(|(index, text)| admit(format!("recovery_xpubs {index}"), text));
+        let recovery = recovery.collect::<Result<Vec<_>, _>>()?;
+        self.user_pubkey = Some(hex::encode(user.definite()));
+        self.recovery_pubkeys = Some(recovery.iter().map(|key| hex::encode(key.definite())).collect());
+        self.accounts.push(user);
+        for member in &self.guardians {
+            let named = |reason: String| format!("guardian {}: parent_pubkey: {reason}", member.signing_pubkey);
+            let parent = pubkey(member.parent_pubkey.as_deref().unwrap_or_default()).map_err(named)?;
+            let account = Account::guardian(parent, mainnet).map_err(named)?;
+            if hex::encode(account.definite()) != member.signing_pubkey {
+                return Err(named("its /0/0 child is not the signing_pubkey".into()));
+            }
+            self.accounts.push(account);
+        }
+        self.accounts.extend(recovery);
+        Ok(())
+    }
+
+    /// The wallet policy file that this ceremony seals, checked as every reader checks it.
+    fn wallet_policy(&self, manifest: &Manifest) -> Result<Option<(String, String)>, String> {
+        if !self.wallet_policy {
+            return Ok(None);
+        }
+        let vault = Vault::parse(&manifest.vault_descriptor)?;
+        let text = render_policy(&vault, &self.accounts);
+        check_policy(&text, &vault, manifest.network == "bitcoin")
+            .and_then(|accounts| compare_accounts(manifest, &accounts))
+            .map_err(|reason| format!("{WALLET_POLICY}: {reason}"))?;
+        if size_limit(WALLET_POLICY).is_some_and(|limit| text.len() > limit) {
+            return Err(format!("{WALLET_POLICY} would exceed its size limit"));
+        }
+        Ok(Some((WALLET_POLICY.into(), text)))
     }
 
     fn manifest(&self, endorsements: Vec<String>) -> Result<Manifest, String> {
@@ -176,11 +253,11 @@ impl Spec {
         let n = u8::try_from(keys.len()).map_err(|_| "too many guardians")?;
         let t = n.div_ceil(2);
         let descriptor = vault_descriptor(
-            &self.user_pubkey,
+            self.user_pubkey.as_deref().unwrap_or_default(),
             t,
             &keys,
             self.recovery_timelock,
-            &self.recovery_pubkeys,
+            self.recovery_pubkeys.as_deref().unwrap_or_default(),
         )?;
         let nodes = self
             .guardians
@@ -397,8 +474,9 @@ pub fn assemble(
     let manifest = spec.manifest(vec![String::new(); spec.guardians.len()])?;
     // This check names the two roles that collide. The shared validator then refuses the same
     // collisions in every phase.
-    let independence = independence::report(&manifest)?;
+    let independence = independence::report(&manifest, &spec.accounts)?;
     manifest.validate(false)?;
+    spec.wallet_policy(&manifest)?;
     let mut files = manifest.artifacts();
     files.push(("independence.txt".into(), independence));
     files.extend(spec.templates(&manifest, "unsigned.toml")?);
@@ -444,6 +522,7 @@ pub fn seal(assembly: &Path, allow_shared: bool) -> Result<(), String> {
         "",
     );
     files.push(("descriptor-backup.json".into(), format!("{backup}\n")));
+    files.extend(spec.wallet_policy(&manifest)?);
     let hashes: Vec<_> = files
         .iter()
         .map(|(name, body)| (name.as_str(), quote(&hex::encode(sha256(body.as_bytes())))))
@@ -498,7 +577,7 @@ pub fn check_backup(directory: &Path) -> Result<Manifest, String> {
     {
         return Err(format!("backup index is missing {name}"));
     }
-    if let Some(name) = index.files.keys().find(|name| !required.contains(*name)) {
+    if let Some(name) = index.files.keys().find(|name| !required.contains(*name) && *name != WALLET_POLICY) {
         return Err(format!("backup index names an unknown file: {name:?}"));
     }
     for (name, expected) in &index.files {
@@ -533,7 +612,24 @@ pub fn check_backup(directory: &Path) -> Result<Manifest, String> {
         check_template(&read_artifact(directory, &name)?, &manifest, id)
             .map_err(|err| format!("{name}: {err}"))?;
     }
+    verify_policy(directory, &manifest)?;
     Ok(manifest)
+}
+
+/// `backup-verify-v2`: check a copy of the sealed set, and say what it holds.
+pub fn backup_verify(directory: &Path) -> Result<(), String> {
+    let manifest = check_backup(directory)?;
+    // The set is closed, so the file is there if and only if the index has it.
+    let policy = if directory.join(WALLET_POLICY).exists() {
+        "yes, and it is this vault's"
+    } else {
+        "none. If the ceremony took wallet_policy, this copy has lost the file"
+    };
+    let report = format!(
+        "ok: sealed descriptor backup for {} on {}\nwallet policy file: {policy}\n",
+        manifest.manifest_hash, manifest.network
+    );
+    tell(std::io::stdout(), &report)
 }
 
 #[cfg(test)]

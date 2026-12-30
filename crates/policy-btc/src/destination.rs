@@ -17,31 +17,48 @@ pub struct Destination {
 }
 
 #[derive(Clone, Copy)]
-struct Extended {
-    point: [u8; 33],
-    chain: [u8; 32],
-    depth: u8,
+pub(crate) struct Extended {
+    pub(crate) point: [u8; 33],
+    pub(crate) chain: [u8; 32],
+    pub(crate) depth: u8,
+    pub(crate) number: u32,
 }
 
 impl Extended {
-    fn child(self, index: u32) -> Option<Self> {
+    pub(crate) fn child(self, index: u32) -> Option<Self> {
         let depth = self.depth.checked_add(1)?;
         let (point, chain) = public_child(&self.point, &self.chain, index)?;
         Some(Self {
             point,
             chain,
             depth,
+            number: index,
         })
     }
 }
 
-struct Key {
-    point: [u8; 33],
-    root: Option<Extended>,
-    steps: Vec<Vec<u32>>,
-    ranged: bool,
-    origin: Option<[u8; 4]>,
-    canonical: String,
+pub(crate) struct Key {
+    pub(crate) point: [u8; 33],
+    pub(crate) root: Option<Extended>,
+    pub(crate) steps: Vec<Vec<u32>>,
+    pub(crate) ranged: bool,
+    pub(crate) origin: Option<[u8; 4]>,
+    /// The path of the origin.
+    pub(crate) path: Vec<u32>,
+    pub(crate) canonical: String,
+}
+
+/// The version bytes of an extended public key (`POL-8`).
+pub(crate) fn version(mainnet: bool) -> [u8; 4] {
+    if mainnet {
+        [0x04, 0x88, 0xb2, 0x1e]
+    } else {
+        [0x04, 0x35, 0x87, 0xcf]
+    }
+}
+
+pub(crate) fn hash160(value: &[u8]) -> [u8; 20] {
+    Ripemd160::digest(Sha256::digest(value)).into()
 }
 
 fn child(text: &str) -> Result<(u32, String), String> {
@@ -59,7 +76,8 @@ fn child(text: &str) -> Result<(u32, String), String> {
 }
 
 impl Key {
-    fn parse(text: &str, mainnet: bool) -> Result<Self, String> {
+    pub(crate) fn parse(text: &str, mainnet: bool) -> Result<Self, String> {
+        let mut origin_path = Vec::new();
         let (origin, material, mut canonical) = if let Some(rest) = text.strip_prefix('[') {
             let (origin, material) = rest.split_once(']').ok_or("invalid key origin")?;
             let mut parts = origin.split('/');
@@ -71,8 +89,10 @@ impl Key {
             )?;
             let mut canonical = format!("[{}", hex::encode(fingerprint));
             for part in parts {
+                let (step, rendered) = child(part)?;
+                origin_path.push(step);
                 canonical.push('/');
-                canonical.push_str(&child(part)?.1);
+                canonical.push_str(&rendered);
             }
             canonical.push(']');
             (Some(fingerprint), material, canonical)
@@ -94,21 +114,17 @@ impl Key {
                 steps: vec![],
                 ranged: false,
                 origin,
+                path: origin_path,
                 canonical,
             });
         }
-        let bytes = base58check_decode(key).map_err(|err| err.to_string())?;
-        let version = if mainnet {
-            [0x04, 0x88, 0xb2, 0x1e]
-        } else {
-            [0x04, 0x35, 0x87, 0xcf]
-        };
+        let bytes = base58check_decode(key).map_err(|_| "not a Base58Check key")?;
         if bytes.len() != 78
-            || bytes[..4] != version
+            || bytes[..4] != version(mainnet)
             || !point(&bytes[45..])
             || (bytes[4] == 0 && bytes[5..13] != [0; 8])
         {
-            return Err("invalid destination extended public key".into());
+            return Err("not an extended public key of this network".into());
         }
         canonical.push_str(key);
         let point = bytes[45..].try_into().expect("extended public point");
@@ -116,6 +132,7 @@ impl Key {
             point,
             chain: bytes[13..45].try_into().expect("chain code"),
             depth: bytes[4],
+            number: u32::from_be_bytes(bytes[9..13].try_into().expect("child number")),
         };
         let mut steps = Vec::new();
         let mut ranged = false;
@@ -159,6 +176,7 @@ impl Key {
             steps,
             ranged,
             origin,
+            path: origin_path,
             canonical,
         })
     }
@@ -364,7 +382,6 @@ impl Expr {
     }
 
     fn script(&self, points: &[[u8; 33]]) -> Vec<u8> {
-        let hash160 = |value: &[u8]| Ripemd160::digest(Sha256::digest(value));
         match self {
             Self::Pk(index) => {
                 let mut script = vec![33];
