@@ -123,11 +123,12 @@ fn a_failing_link_is_told_until_the_guardian_says_that_it_works() {
         asked: NOW,
         health: since.map_or(Err(Unread::Unreachable), |since| {
             let mut health = good("/healthz");
-            health["peers"] = json!([{"member": 1, "ok": true, "failing_since": since}]);
+            health["peers"] = json!([{"member": 1, "ok": since.is_null(), "failing_since": since}]);
             Ok(read_health(&health, &[1]).unwrap())
         }),
         pending: Ok(BTreeSet::new()),
         events: Err(Unread::Unreadable),
+        heard: Instant::now(),
     };
     let rules = Rules {
         stale: 60,
@@ -138,7 +139,7 @@ fn a_failing_link_is_told_until_the_guardian_says_that_it_works() {
     let mut memory = Memory::new(vec![Default::default(); 2]);
     let mut links = |since: Option<Value>| {
         let rows = [row(since), row(None)];
-        let news = memory.assess(&rows, &Held::default(), &rules, Instant::now());
+        let news = memory.assess(&rows, &Held::default(), &rules);
         let own = |news: Vec<(About, Alarm)>| {
             news.into_iter().filter(|((class, _), _)| class.name() == "PEER_DELIVERY_FAILING").map(|((_, key), _)| key).collect()
         };
@@ -152,6 +153,12 @@ fn a_failing_link_is_told_until_the_guardian_says_that_it_works() {
     assert_eq!(links(Some(Value::Null)), (none, link));
     // A link without its row would pass for one that works.
     assert!(read_health(&good("/healthz"), &[1]).is_none());
+    // So would one whose row contradicts itself (`API-19`).
+    for (ok, since) in [(json!(true), json!(NOW)), (json!(false), Value::Null), (Value::Null, Value::Null)] {
+        let mut health = good("/healthz");
+        health["peers"] = json!([{"member": 1, "ok": ok, "failing_since": since}]);
+        assert!(read_health(&health, &[1]).is_none(), "{health}");
+    }
 }
 
 /// The second theft has its own alarm, and a list that is not read hides none.
@@ -289,21 +296,37 @@ fn a_burst_is_a_rise_that_this_run_saw_within_its_time() {
             0 => queue(1, &[reject(50)]),
             1 => queue(1, &[reject(52)]),
             2 => queue(9, &[]),
-            3 => queue(9, &[reject(53)]),
+            3 | 5 => queue(9, &[reject(53)]),
+            // An answer that cannot be read ends nothing.
+            4 => ok(json!("CHOSEN")),
             // One below the last, or none after a clean queue, starts the count again.
-            4..=6 => queue(9, &[reject(10)]),
-            7 => queue(0, &[]),
+            6..=8 => queue(9, &[reject(10)]),
+            9 => queue(0, &[]),
             _ => queue(1, &[reject(u64::MAX)]),
         })
     });
     // What is older than the run is no burst of it.
     assert_eq!(run(&desk, &["--once"], ("", "")), (0, vec![], String::new()));
     desk.clock.reset();
-    let window = (3 * PAUSE).to_string();
-    let (_, lines, _) = run(&desk, &["--count", "9", "--burst-secs", &window], ("", ""));
+    let window = (4 * PAUSE).to_string();
+    let (_, lines, _) = run(&desk, &["--count", "11", "--burst-secs", &window], ("", ""));
     let own: Vec<_> = lines.iter().filter(|line| line.contains("BURST")).collect();
     let line = |state: &str| format!("{state} CHANNEL_FRESHNESS_REJECT_BURST 0: burst");
     assert_eq!(own, [&line("raised"), &line("cleared"), &line("raised")], "{lines:?}");
+
+    // The time is that of the guardian's own answer. The poll goes on for 15 seconds, because another is behind.
+    script(&desk, |_, node, path, now| match (node, path) {
+        (0, "/events") => {
+            let count = if now == NOW { 1 } else { 4 };
+            let reject = json!({"kind": "CHANNEL_FRESHNESS_REJECT", "peer_node_id": 2, "reject_count": count, "skew_secs": 9});
+            Some(queue(1, &[reject]))
+        }
+        (1, "/healthz") if now > NOW => Some(health(now, "vault_chain_sync", chain("catching_up", None))),
+        _ => None,
+    });
+    let args = ["watch", "--interval", "5", "--count", "2", "--burst-secs", "10"];
+    let (_, out, _) = desk.run(&args, "", ("", ""));
+    assert!(out.contains("CHANNEL_FRESHNESS_REJECT_BURST"), "{out}");
 }
 
 /// `OPR-87`, "The hook": what it gets, what it does not get, and what its failure is.
@@ -318,21 +341,27 @@ fn the_hook_runs_apart_from_the_watch_and_its_failure_is_told() {
     let given = std::fs::File::create(desk.path("given")).unwrap();
     rustix::io::fcntl_setfd(&given, rustix::io::FdFlags::empty()).unwrap();
     let folders = std::env::var_os("PATH").unwrap();
-    let sleep = std::env::split_paths(&folders).map(|folder| folder.join("sleep")).find(|path| path.exists()).unwrap();
+    let program = |name: &str| {
+        let mut paths = std::env::split_paths(&folders).map(|folder| folder.join(name));
+        paths.find(|path| path.exists()).unwrap().display().to_string()
+    };
     let alarm = |body: &str| {
         std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
         run(&desk, &["--once", "--hook-secs", "1", "--on-alert", &hook], ("", ""))
     };
+    let (own, open) = (desk.path("own"), desk.path("open"));
     let (status, lines, errors) = alarm(&format!(
-        "exec >{seen}\necho \"$#\" \"$1\" \"$2\"\nread -r pid name state parent group session rest </proc/$$/stat\n\
+        "exec >{seen}\nprintf '%s\\n' \"$# $1 $2\"\nread -r pid name state parent group session rest </proc/$$/stat\n\
          [ $group$session = $$$$ ] && echo apart\nread -r line && echo input\n\
-         for file in /proc/$$/fd/*; do [ $file -ef {} ] && echo open; done\n\
-         while IFS= read -r -d '' pair; do echo \"$pair\"; done </proc/$$/environ",
-        desk.path("given")
+         {} -l /proc/$$/fd/ >{open}\n{} /proc/$$/environ >{own}\nexit 0",
+        program("ls"),
+        program("cat")
     ));
     assert_eq!((status, lines.len(), errors.as_str()), (3, 1, ""));
-    let seen = std::fs::read_to_string(&seen).unwrap();
+    let open = std::fs::read_to_string(open).unwrap();
+    assert!(open.contains("/seen") && !open.contains("/given"), "{open}");
+    let seen = std::fs::read_to_string(&seen).unwrap() + &std::fs::read_to_string(own).unwrap().replace('\0', "\n");
     let mut seen: Vec<_> = seen.lines().collect();
     let line = seen[0].strip_prefix("2 LOCKED_DOWN ").unwrap();
     assert_eq!(short(line), lines[0]);
@@ -349,7 +378,7 @@ fn the_hook_runs_apart_from_the_watch_and_its_failure_is_told() {
     failed(&alarm("exit 3").1, "it ended with the exit status 3");
     // The whole group ends, also what the program started and left.
     let pid = desk.path("pid");
-    failed(&alarm(&format!("{} 60 &\necho $! >{pid}\nwait", sleep.display())).1, "it was killed after 1 s");
+    failed(&alarm(&format!("{} 60 &\necho $! >{pid}\nwait", program("sleep"))).1, "it was killed after 1 s");
     let pid = std::fs::read_to_string(pid).unwrap();
     let ended = || std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).map_or(true, |stat| stat.contains(") Z "));
     let limit = Instant::now() + Duration::from_secs(20);

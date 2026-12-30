@@ -98,12 +98,12 @@ impl Memory {
     }
 
     /// Take in one poll. `held` is the record as it stood after the last answer.
-    pub(super) fn assess(&mut self, rows: &[Row], held: &Held, rules: &Rules, now: Instant) -> News {
+    pub(super) fn assess(&mut self, rows: &[Row], held: &Held, rules: &Rules) -> News {
         let mut news = News::default();
         let events = self.events(rows, held);
         let (mut conditions, renewed) = self.pending(rows, held);
         self.states(rows, rules, &mut conditions);
-        self.bursts(rows, rules, now, &mut conditions);
+        self.bursts(rows, rules, &mut conditions);
         for (about, alarm) in &conditions {
             let before = self.conditions.get(about).map(|alarm| &alarm.level);
             if before != Some(&alarm.level) || renewed.contains(about) {
@@ -217,13 +217,15 @@ impl Memory {
     }
 
     /// Rejects of stale messages. The first count of a run, one after a longer pause and one below the last
-    /// are where counting starts, and only a rise after it counts.
-    fn bursts(&mut self, rows: &[Row], rules: &Rules, now: Instant, conditions: &mut BTreeMap<About, Alarm>) {
-        let recent = |at: &Instant| now.saturating_duration_since(*at) <= rules.window;
-        self.rises.retain(|(_, _, at)| recent(at));
+    /// are where counting starts, and only a rise after it counts. All times of a guardian are those of its own
+    /// answers. The rises that are recorded make the condition, also when this poll read nothing.
+    fn bursts(&mut self, rows: &[Row], rules: &Rules, conditions: &mut BTreeMap<About, Alarm>) {
         for (node, row) in rows.iter().enumerate() {
-            let Ok(queue) = &row.events else { continue };
+            let now = row.heard;
+            let recent = |at: &Instant| now.saturating_duration_since(*at) <= rules.window;
+            self.rises.retain(|(of, _, at)| *of != node || recent(at));
             for peer in 0..rows.len() {
+                let Ok(queue) = &row.events else { break };
                 // A queue that dropped something may have dropped the reject that it does not name.
                 let none = (queue.cursor == queue.held).then_some(0);
                 let Some(count) = queue.rejects.get(&peer).copied().or(none) else {

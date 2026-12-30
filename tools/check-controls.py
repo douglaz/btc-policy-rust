@@ -1386,6 +1386,22 @@ RUST_CONTROLS = [
         "watch::tests::a_burst_is_a_rise_that_this_run_saw_within_its_time",
     ),
     (
+        "unread-alerts-end-a-burst",
+        "policy-operator",
+        "policy-operator/src/watch/alarm.rs",
+        "            let now = row.heard;\n",
+        "            let now = row.heard;\n            if row.events.is_err() {\n                continue;\n            }\n",
+        "watch::tests::a_burst_is_a_rise_that_this_run_saw_within_its_time",
+    ),
+    (
+        "burst-by-the-end-of-the-poll",
+        "policy-operator",
+        "policy-operator/src/watch.rs",
+        "        let rows = poller.poll();\n",
+        "        let mut rows = poller.poll();\n        rows.iter_mut().for_each(|row| row.heard = io.clock.now());\n",
+        "watch::tests::a_burst_is_a_rise_that_this_run_saw_within_its_time",
+    ),
+    (
         "hook-outlives-its-time",
         "policy-operator",
         "policy-operator/src/watch.rs",

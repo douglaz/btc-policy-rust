@@ -105,6 +105,8 @@ pub(crate) struct Row {
     /// Each id once and in order: how often and where a guardian puts one is its own choice.
     pub(crate) pending: Result<BTreeSet<String>, Unread>,
     pub(crate) events: Result<Queue, Unread>,
+    /// When the read of `events` ended, on the clock that is never set back.
+    pub(crate) heard: Instant,
 }
 
 impl Row {
@@ -197,16 +199,21 @@ impl<'a> Poller<'a> {
     }
 
     fn first(&self, node: usize) -> Row {
-        let asked = self.clock.wall();
-        let health = self.health(node);
-        // Without any answer the other reads would only wait as long again.
-        let silent = matches!(health, Err(Unread::Unreachable));
-        Row {
-            asked,
-            health,
-            pending: if silent { Err(Unread::Unreachable) } else { self.ids(node) },
-            events: if silent { Err(Unread::Unreachable) } else { self.events(node) },
-        }
+        // Side by side: one lost connection hides nothing else, and a dead guardian costs the time of one read.
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| self.ids(node));
+            let events = scope.spawn(|| (self.events(node), self.clock.now()));
+            let asked = self.clock.wall();
+            let health = self.health(node);
+            let (events, heard) = events.join().expect("a read ends");
+            Row {
+                asked,
+                health,
+                pending: pending.join().expect("a read ends"),
+                events,
+                heard,
+            }
+        })
     }
 
     fn again(&self, node: usize, row: &mut Row, last: Instant) {
@@ -226,19 +233,30 @@ impl<'a> Poller<'a> {
 
     fn health(&self, node: usize) -> Result<Health, Unread> {
         let peers = (0..self.nodes()).filter(|peer| *peer != node && !self.live.checked.loopback);
-        read_health(&self.get(node, "GET /healthz")?, &peers.collect::<Vec<_>>()).ok_or(Unread::Unreadable)
+        read_health(&self.get(node, "GET /healthz", LIMIT)?, &peers.collect::<Vec<_>>()).ok_or(Unread::Unreadable)
     }
 
+    /// A guardian answers one read of this list at a time and turns away another with 429 (`API-22`). It is asked
+    /// again, one second after the last time, for as long as one read can take.
     fn ids(&self, node: usize) -> Result<BTreeSet<String>, Unread> {
-        read_ids(&self.get(node, "GET /pending")?).ok_or(Unread::Unreadable)
+        let last = self.clock.now() + LIMIT;
+        loop {
+            let started = self.clock.now();
+            let answer = self.get(node, "GET /pending", last.saturating_duration_since(started));
+            let next = started + Duration::from_secs(1);
+            if !matches!(answer, Err(Unread::Status(429))) || next.max(self.clock.now()) >= last {
+                return read_ids(&answer?).ok_or(Unread::Unreadable);
+            }
+            self.clock.sleep(next.saturating_duration_since(self.clock.now()));
+        }
     }
 
     fn events(&self, node: usize) -> Result<Queue, Unread> {
-        read_queue(&self.get(node, "GET /events?since=0")?, self.nodes()).ok_or(Unread::Unreadable)
+        read_queue(&self.get(node, "GET /events?since=0", LIMIT)?, self.nodes()).ok_or(Unread::Unreadable)
     }
 
-    /// One surface from the first endpoint that gives a whole answer.
-    fn get(&self, node: usize, line: &str) -> Result<Value, Unread> {
+    /// One surface from the first endpoint that gives a whole answer, with this time for each.
+    fn get(&self, node: usize, line: &str, time: Duration) -> Result<Value, Unread> {
         let call = Call {
             line,
             body: &[],
@@ -247,7 +265,7 @@ impl<'a> Poller<'a> {
         let mut found = Unread::Unreachable;
         for endpoint in 0..self.guardians.endpoints()[node] {
             // The sockets go by the machine's own clock.
-            let deadline = Instant::now() + LIMIT;
+            let deadline = Instant::now() + time;
             let Exchange::Sent(reply) = self.guardians.exchange(node, endpoint, &call, deadline) else {
                 continue;
             };
@@ -301,7 +319,9 @@ pub(crate) fn read_health(answer: &Value, peers: &[usize]) -> Option<Health> {
         let rows = answer.get("peers")?.as_array().filter(|rows| rows.len() == peers.len())?;
         for (row, peer) in rows.iter().zip(peers) {
             row.get("member")?.as_u64().filter(|member| *member == *peer as u64)?;
-            links.insert(*peer, !row.get("failing_since")?.is_null());
+            let failing = !row.get("failing_since")?.is_null();
+            row.get("ok")?.as_bool().filter(|ok| *ok != failing)?;
+            links.insert(*peer, failing);
         }
     }
     Some(Health {

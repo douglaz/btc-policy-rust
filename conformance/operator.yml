@@ -306,7 +306,7 @@ requirements:
   - id: OPR-52
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified
-    limits: without --journal every pending id counts as unknown; the text fixes neither the time limit of a read, which is 10 seconds for each endpoint, nor the form of the --bearers file
+    limits: without --journal every pending id counts as unknown; a pending list that stays refused with 429 is asked for again within the time of one read and is unread after it; the text fixes neither the time limit of a read, which is 10 seconds for each endpoint, nor the form of the --bearers file
     implementation: crates/policy-operator/src/poll.rs
     tests:
       - crates/policy-operator/src/status/tests.rs
@@ -392,6 +392,8 @@ requirements:
       - unread-alerts-are-no-alarm
       - two-watches-on-one-record
       - rejects-before-the-run-are-a-burst
+      - unread-alerts-end-a-burst
+      - burst-by-the-end-of-the-poll
       - hook-outlives-its-time
       - hook-inherits-an-open-file
   - id: OPS-2

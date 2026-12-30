@@ -161,7 +161,7 @@ fn command(args: &[OsString], io: &mut Io<'_>) -> Result<u8, Stop> {
                 Err(_) => {}
             }
         }
-        let news = memory.assess(&rows, &held, &rules, io.clock.now());
+        let news = memory.assess(&rows, &held, &rules);
         raised |= !news.raised.is_empty();
         let heard = watch.tell(&news, io);
         polls += 1;

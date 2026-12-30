@@ -81,7 +81,7 @@ fn one_bad_answer_calls_for_attention_and_costs_one_line() {
     without.as_object_mut().unwrap().remove("vault_chain_sync");
     for ((path, answer), says, live) in [
         // Nothing comes back, or what comes is no answer of a guardian.
-        (("/healthz", None), "node 1: UNREACHABLE", 2),
+        (("/healthz", None), "node 1: UNREACHABLE, pending 0, no alerts", 2),
         (("/healthz", Some((200, "x".repeat(1 << 20)))), "UNREACHABLE (not a guardian's answer)", 2),
         (("/healthz", Some((599, "CHOSEN".into()))), "UNREACHABLE (an HTTP status that no guardian gives)", 2),
         (("/healthz", Some((401, "CHOSEN".into()))), "UNREACHABLE (HTTP status 401)", 2),
@@ -208,6 +208,20 @@ fn pending_shows_who_holds_what_and_writes_no_strange_id() {
     assert!(out.contains("node 1: PENDING NOT READ (no answer)\n"), "{out}");
     assert!(out.ends_with(&format!("{known}: NOT AGREED: at node 0, 2, not read at node 1\n")), "{out}");
     assert!(run([None, Some(vec![]), Some(vec![])]).ends_with("No list that was read has a pending request.\n"));
+    // A guardian turns away a second reader. It is asked again once a second, within the time of one read.
+    for (refusals, asks, says) in [(3, 4, "pending 1\n"), (99, 10, "PENDING NOT READ (HTTP status 429)\n")] {
+        let asked = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&asked);
+        desk.reads(move |node, _| {
+            let mut count = count.lock().unwrap();
+            *count += usize::from(node == 1);
+            let busy = node == 1 && *count <= refusals;
+            Some(if busy { (429, "CHOSEN".into()) } else { (200, json!({"pending": [id(5)]}).to_string()) })
+        });
+        let (_, out, _) = desk.run(&["pending", "--journal", &journal], "", ("", ""));
+        assert!(out.contains(&format!("node 1: {says}")), "{out}");
+        assert_eq!(*asked.lock().unwrap(), asks);
+    }
     // A list of more than 512 gives no name and takes none from a shorter one.
     let out = run([Some((100..613).chain([5]).collect()), Some(vec![612]), Some(vec![5])]);
     assert!(out.starts_with(&format!(
