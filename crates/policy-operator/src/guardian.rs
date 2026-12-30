@@ -1,0 +1,273 @@
+//! One bounded exchange with one endpoint of a guardian (`OPR-48` to `OPR-50`). It knows whether a
+//! request byte can have left this machine, and judges nothing that comes back.
+
+use policy_btc::ended_reply;
+use policy_crypto::rev5::Key;
+use policy_fed::rev5::{socket, tls, CheckedManifest, Manifest};
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use socket2::{Domain, Socket, Type};
+use std::io::{ErrorKind, Read, Write};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+use zeroize::Zeroizing;
+
+/// The guardians of one vault as this command reaches them.
+pub(crate) struct Guardians {
+    /// The pinned endpoints in the order of the manifest.
+    endpoints: Vec<Vec<String>>,
+    /// What dials each guardian on a network. A loopback vault has none.
+    dial: Option<Vec<Arc<ClientConfig>>>,
+}
+
+pub(crate) struct Call<'a> {
+    /// The method and the path.
+    pub(crate) line: &'a str,
+    pub(crate) body: &'a [u8],
+    /// The most bytes of a reply, its headers included.
+    pub(crate) cap: usize,
+}
+
+/// What came of one exchange.
+pub(crate) enum Exchange {
+    /// No byte of the request was written.
+    NotSent,
+    /// The request, or a part of it, may have arrived.
+    Sent(Reply),
+}
+
+/// The raw bytes of a reply, wiped when it goes.
+pub(crate) struct Reply {
+    raw: Zeroizing<Vec<u8>>,
+    /// The stream ended, within the cap.
+    ended: bool,
+}
+
+impl Reply {
+    /// The status, if there is one, and the body, if the reply is whole.
+    pub(crate) fn read(&self) -> (Option<u16>, Option<&[u8]>) {
+        let (status, body) = ended_reply(&self.raw);
+        (status, body.filter(|_| self.ended))
+    }
+}
+
+#[cfg(test)]
+impl Reply {
+    pub(crate) fn of(status: u16, body: &str) -> Self {
+        let size = body.len();
+        let raw = format!("HTTP/1.1 {status} CHOSEN\r\nContent-Length: {size}\r\n\r\n{body}");
+        Self {
+            raw: Zeroizing::new(raw.into()),
+            ended: true,
+        }
+    }
+}
+
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+impl Guardians {
+    /// The credential, where the vault's guardians are on a network, signs the certificate of this
+    /// command alone and is not kept (`OPR-47`).
+    pub(crate) fn new(
+        manifest: &Manifest,
+        checked: &CheckedManifest,
+        credential: &Key,
+    ) -> Result<Self, String> {
+        let nodes = manifest.nodes.iter();
+        Ok(Self {
+            endpoints: nodes.map(|node| node.transport_endpoints.clone()).collect(),
+            dial: match checked.loopback {
+                true => None,
+                false => Some(tls::coordinator(checked.hash, credential, &checked.channel_keys)?),
+            },
+        })
+    }
+
+    /// The number of endpoints of each guardian.
+    pub(crate) fn endpoints(&self) -> Vec<usize> {
+        self.endpoints.iter().map(Vec::len).collect()
+    }
+
+    /// Ask one endpoint, with everything done by `deadline`.
+    pub(crate) fn exchange(
+        &self,
+        node: usize,
+        endpoint: usize,
+        call: &Call<'_>,
+        deadline: Instant,
+    ) -> Exchange {
+        let name = &self.endpoints[node][endpoint];
+        let found = socket::resolve(name, deadline, || false).unwrap_or_default();
+        let opened = found.into_iter().find_map(|address| self.open(node, address, deadline));
+        let Some(mut stream) = opened else {
+            return Exchange::NotSent;
+        };
+        let size = call.body.len();
+        let head = format!(
+            "{} HTTP/1.1\r\nHost: {name}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n",
+            call.line
+        );
+        let mut reply = Reply {
+            raw: Zeroizing::new(Vec::with_capacity(call.cap + 1)),
+            ended: false,
+        };
+        let written = stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(call.body))
+            .and_then(|()| stream.flush());
+        if written.is_ok() {
+            reply.ended = collect(&mut *stream, &mut reply.raw, call.cap);
+        }
+        Exchange::Sent(reply)
+    }
+
+    /// A connection that is ready for the first byte of the request. A guardian on a network has proved
+    /// its sealed key by then, and a failure up to here has sent nothing of the request.
+    fn open(&self, node: usize, address: SocketAddr, deadline: Instant) -> Option<Box<dyn Stream>> {
+        socket::remaining(deadline).ok()?;
+        let socket = Socket::new(Domain::for_address(address), Type::STREAM, None).ok()?;
+        socket::start_connect(&socket, address).ok()?;
+        let mut stream = socket::finish_connect(socket, deadline, || false).ok()?;
+        let Some(dial) = &self.dial else {
+            return Some(Box::new(stream));
+        };
+        let mut session = ClientConnection::new(dial[node].clone(), address.ip().into()).ok()?;
+        session.complete_io(&mut stream).ok()?;
+        if session.is_handshaking() {
+            return None;
+        }
+        Some(Box::new(StreamOwned::new(session, stream)))
+    }
+}
+
+/// Read to the end of the stream into the space that `raw` has. False if the end did not come.
+fn collect(stream: &mut dyn Stream, raw: &mut Vec<u8>, cap: usize) -> bool {
+    raw.resize(cap + 1, 0);
+    let mut end = 0;
+    let ended = loop {
+        if end > cap {
+            break false;
+        }
+        match stream.read(&mut raw[end..]) {
+            Ok(0) => break true,
+            Ok(count) => end += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            // A TLS peer that closes without its farewell. The content-length still judges the body.
+            Err(error) => break error.kind() == ErrorKind::UnexpectedEof,
+        }
+    };
+    raw.truncate(end);
+    ended
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use policy_fed::rev5::tls::{classify, Caller, Transport};
+    use rustls::{ServerConfig, ServerConnection};
+    use std::net::TcpListener;
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    /// One guardian on a network. Returns who asked and what arrived, and nothing for no handshake.
+    fn serve(
+        server: Arc<ServerConfig>,
+        caller: impl Fn(&[u8]) -> Caller + Send + 'static,
+    ) -> (String, JoinHandle<Option<(Caller, Vec<u8>)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let name = format!("localhost:{}", listener.local_addr().unwrap().port());
+        let served = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let mut session = ServerConnection::new(server).unwrap();
+            while session.is_handshaking() {
+                session.complete_io(&mut stream).ok()?;
+            }
+            let caller = caller(session.peer_certificates()?.first()?);
+            let mut stream = StreamOwned::new(session, stream);
+            let mut request = Vec::new();
+            while !request.ends_with(b"BODY") {
+                let mut part = [0; 256];
+                let count = stream.read(&mut part).ok()?;
+                request.extend(&part[..count]);
+            }
+            // No farewell of TLS comes after it.
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            stream.flush().unwrap();
+            Some((caller, request))
+        });
+        (name, served)
+    }
+
+    #[test]
+    fn a_guardian_on_a_network_proves_itself_before_it_gets_a_byte() {
+        let manifest = [5; 32];
+        let (credential, channel) = (Key::generate().unwrap(), Key::generate().unwrap());
+        let (member, coordinator) = (channel.public_key(), credential.public_key());
+        let server = Transport::new(manifest, &channel, &[], None).unwrap().server;
+        let stranger = Key::generate().unwrap();
+        let stranger = Transport::new(manifest, &stranger, &[], None).unwrap().server;
+        let who = move |der: &[u8]| classify(der, &manifest, &[member], &coordinator);
+        let (good, asked) = serve(server, who);
+        let (bad, refused) = serve(stranger, who);
+        let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+
+        let dial = tls::coordinator(manifest, &credential, &[member]).unwrap();
+        drop(credential);
+        let guardians = Guardians {
+            endpoints: vec![vec![gone, bad, good.clone()]],
+            dial: Some(dial),
+        };
+        let mut call = Call {
+            line: "POST /sign",
+            body: b"BODY",
+            cap: 100,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for endpoint in [0, 1] {
+            let exchange = guardians.exchange(0, endpoint, &call, deadline);
+            assert!(matches!(exchange, Exchange::NotSent), "endpoint {endpoint}");
+        }
+        assert!(refused.join().unwrap().is_none());
+        let Exchange::Sent(reply) = guardians.exchange(0, 2, &call, deadline) else {
+            panic!("the guardian was there");
+        };
+        assert_eq!(reply.read(), (Some(200), Some(&b"ok"[..])));
+        let (caller, request) = asked.join().unwrap().unwrap();
+        assert_eq!(caller, Caller::Coordinator);
+        let head = format!(
+            "POST /sign HTTP/1.1\r\nHost: {good}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nBODY"
+        );
+        assert_eq!(String::from_utf8(request).unwrap(), head);
+
+        // No time and no connection are the same: nothing was sent.
+        assert!(matches!(guardians.exchange(0, 2, &call, Instant::now()), Exchange::NotSent));
+
+        // A reply that is over the cap keeps its status alone.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain = Guardians {
+            endpoints: vec![vec![listener.local_addr().unwrap().to_string()]],
+            dial: None,
+        };
+        for (cap, whole) in [(40, true), (39, false)] {
+            call.cap = cap;
+            let peer = listener.try_clone().unwrap();
+            let peer = std::thread::spawn(move || {
+                let mut stream = peer.accept().unwrap().0;
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+                let _ = stream.read_to_end(&mut Vec::new());
+            });
+            let exchange = guardians_reply(&plain, &call, deadline);
+            assert_eq!(exchange, (Some(200), whole), "{cap}");
+            peer.join().unwrap();
+        }
+    }
+
+    fn guardians_reply(from: &Guardians, call: &Call<'_>, deadline: Instant) -> (Option<u16>, bool) {
+        match from.exchange(0, 0, call, deadline) {
+            Exchange::Sent(reply) => (reply.read().0, reply.read().1.is_some()),
+            Exchange::NotSent => panic!("the peer was there"),
+        }
+    }
+}

@@ -111,6 +111,22 @@ requirements:
   - id: OPR-59
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: not_implemented
+  - id: OPR-19
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: partial
+    limits: spend submit opens the credential and never the user key; there is no signing command here
+    implementation: crates/policy-operator/src/submit.rs
+    tests:
+      - crates/policy-operator/src/submit/tests.rs
+    controls:
+      - credential-kept-during-the-offer
+  - id: OPR-20
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-btc/src/signer.rs
+    tests:
+      - crates/policy-btc/src/scripted/spend.rs
+      - crates/policy-operator/src/submit/tests.rs
   - id: OPR-24
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: verified
@@ -125,15 +141,33 @@ requirements:
     implementation: crates/policy-btc/src/signer.rs
     tests:
       - crates/policy-btc/src/scripted/spend.rs
+  - id: OPR-29
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-btc/src/signer.rs
+    tests:
+      - crates/policy-btc/src/scripted/spend.rs
+      - crates/policy-operator/src/submit/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - sent-pair-is-not-the-one-that-was-shown
   - id: OPR-34
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: verified
     implementation: crates/policy-btc/src/view.rs
     tests:
       - crates/policy-btc/src/scripted/spend.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
     controls:
       - plan-over-the-change-of-an-unproved-parent
       - plan-over-a-coin-that-is-gone
+  - id: OPR-37
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-operator/src/spend.rs
+    tests:
+      - crates/policy-btc/src/scripted/spend.rs
+      - crates/policy-operator/src/submit/tests.rs
   - id: OPR-83
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: verified
@@ -146,3 +180,85 @@ requirements:
     implementation: crates/policy-btc/src/view.rs
     tests:
       - crates/policy-btc/src/scripted/spend.rs
+  - id: OPR-85
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-operator/src/notice.rs
+    tests:
+      - crates/policy-operator/src/notice.rs
+      - crates/policy-operator/src/submit/tests.rs
+  - id: OPR-42
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-operator/src/spend.rs
+    tests:
+      - crates/policy-operator/src/submit/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+  - id: OPR-43
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-operator/src/submit.rs
+    tests:
+      - crates/policy-operator/src/submit/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - sent-pair-is-not-the-one-that-was-shown
+      - lost-warning-before-the-offer-ignored
+  - id: OPR-44
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-operator/src/terminal.rs
+    tests:
+      - crates/policy-operator/src/terminal.rs
+      - crates/policy-operator/src/submit/tests.rs
+  - id: OPR-46
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-operator/src/submit.rs
+    tests:
+      - crates/policy-operator/src/submit/tests.rs
+  - id: OPR-47
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    limits: the request body and the buffers of the TLS library are wiped, not locked
+    implementation: crates/policy-operator/src/submit.rs
+    tests:
+      - crates/policy-operator/src/submit/tests.rs
+      - crates/policy-operator/src/terminal.rs
+    controls:
+      - credential-kept-during-the-offer
+  - id: OPR-48
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-operator/src/delivery.rs
+    tests:
+      - crates/policy-operator/src/delivery/tests.rs
+      - crates/policy-operator/src/guardian.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+  - id: OPR-49
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-operator/src/delivery.rs
+    tests:
+      - crates/policy-operator/src/delivery/tests.rs
+      - crates/policy-operator/src/submit/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - first-replay-taken-as-delivery
+      - acceptance-of-another-commitment
+  - id: OPR-51
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    implementation: crates/policy-operator/src/delivery.rs
+    tests:
+      - crates/policy-operator/src/delivery/tests.rs
+      - crates/policy-operator/src/submit/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+  - id: OPR-54
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: partial
+    limits: there is no command yet that compares the record with the guardians
+    implementation: crates/policy-operator/src/record.rs
+    tests:
+      - crates/policy-operator/src/record.rs
+      - crates/policy-operator/src/submit/tests.rs

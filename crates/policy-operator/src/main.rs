@@ -3,8 +3,11 @@
 use policy_btc::psbt::PsbtV0;
 use policy_btc::BitcoinRpcClient;
 use policy_fed::PeerEndpoint;
+use policy_operator::delivery::Monotonic;
 use policy_operator::funding;
 use policy_operator::recover::{self, At};
+use policy_operator::spend;
+use policy_operator::submit::Io;
 use policy_operator::watch::snapshot_vault;
 use policy_operator::workflow::{plan_escape_with_optional_cpfp, SpendInputRef};
 use policy_operator::{escape_warning, federation_status, verify_descriptor_backup_file};
@@ -27,8 +30,9 @@ fn parse_peers(spec: &str) -> Vec<PeerEndpoint> {
         .collect()
 }
 
-/// An interrupted `watch`, `balance` or `recover` exits 1 and says what it leaves behind (`OPR-50`).
-fn exit_on_interrupt(at: Arc<Mutex<At>>) -> std::io::Result<()> {
+/// An interrupted command that reads the chain exits 1 and says what it leaves behind (`OPR-50`).
+/// `written` is what can be there once the chain is read.
+fn exit_on_interrupt(at: Arc<Mutex<At>>, written: &'static str) -> std::io::Result<()> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     std::thread::spawn(move || {
         if signals.forever().next().is_some() {
@@ -36,8 +40,7 @@ fn exit_on_interrupt(at: Arc<Mutex<At>>) -> std::io::Result<()> {
             eprintln!(
                 "interrupted: {}",
                 match at {
-                    At::Writing =>
-                        "the file of --out may exist, and a broadcast that was asked for may have been sent",
+                    At::Writing => written,
                     _ => "the command did not finish, nothing was written or sent",
                 }
             );
@@ -53,8 +56,8 @@ fn exit_on_interrupt(at: Arc<Mutex<At>>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn print_usage() {
-    println!(
+fn usage() -> String {
+    String::from(
         "Usage: btc-policy-operator-rs <command> [args...]\n\
          Commands:\n  \
            key new --out FILE\n  \
@@ -66,20 +69,36 @@ fn print_usage() {
            receive --sealed DIR (see receive --help)\n  \
            balance (--sealed DIR | --backup FILE) --core IP:PORT --core-auth FILE (see balance --help)\n  \
            recover plan | recover finalize (see recover --help)\n  \
+           spend plan | spend submit (see spend --help)\n  \
            psbt-inspect <psbt_hex_file>\n  \
            watch <threshold> <peers> <descriptor-backup.json> [rpc_host rpc_cookie]\n  \
-           status <peers>"
-    );
+           status <peers>\n",
+    )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     let name = raw.first().and_then(|name| name.to_str()).unwrap_or_default();
-    if ["receive", "balance", "recover"].contains(&name) {
+    if ["receive", "balance", "recover", "spend"].contains(&name) {
         // The dust check needs it, and nobody should have to know that in an emergency.
         std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
         let at = Arc::new(Mutex::new(At::Reading));
-        exit_on_interrupt(Arc::clone(&at))?;
+        // Nobody may take the end of a command that submits for a statement about the request, so it has
+        // no handler (`OPR-51`).
+        let submits = name == "spend" && raw.get(1).is_some_and(|arg| arg == "submit");
+        if submits {
+            // The PIN and the credential stay out of a dump, and out of reach of a debugger.
+            use rustix::process::{set_dumpable_behavior, DumpableBehavior};
+            set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+        } else {
+            let written = match name {
+                "recover" => {
+                    "the file of --out may exist, and a broadcast that was asked for may have been sent"
+                }
+                _ => "the folder of --out may exist and may be unfinished, and nothing was sent",
+            };
+            exit_on_interrupt(Arc::clone(&at), written)?;
+        }
         let (args, now) = (&raw[1..], |now: At| *at.lock().expect("the command's place") = now);
         // `Stdout` and `Stderr` call a write to a descriptor that takes none a success. A plain file does not.
         let mut out = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
@@ -88,13 +107,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let status = match name {
             "receive" => funding::receive(args, out, err),
             "balance" => funding::balance(args, out, err, &now),
-            _ => recover::run(args, out, err, &now),
+            "recover" => recover::run(args, out, err, &now),
+            _ => {
+                let stdin = std::io::stdin();
+                let mut io = Io {
+                    input: stdin.as_fd(),
+                    out,
+                    err,
+                    at: &now,
+                    clock: &Monotonic,
+                };
+                spend::spend(args, &mut io)
+            }
         };
         std::process::exit(status.into());
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
-        print_usage();
+    if args.is_empty() {
+        eprint!("{}", usage());
+        std::process::exit(2);
+    }
+    if args[0] == "--help" || args[0] == "-h" {
+        print!("{}", usage());
         return Ok(());
     }
     use std::path::Path;
@@ -169,7 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => None,
             };
             let at = Arc::new(Mutex::new(At::Reading));
-            exit_on_interrupt(Arc::clone(&at))?;
+            exit_on_interrupt(Arc::clone(&at), "nothing was sent")?;
             let snap = snapshot_vault(
                 threshold,
                 &peers,
@@ -201,6 +235,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        other => Err(format!("unknown command or wrong arguments: {other}").into()),
+        _ => {
+            // The name is not repeated: it may hold anything.
+            eprint!("unknown command or wrong arguments\n{}", usage());
+            std::process::exit(2);
+        }
     }
 }

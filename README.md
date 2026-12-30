@@ -22,6 +22,10 @@ Before the first deposit, `btc-policy-operator-rs receive` prints the vault's on
 Bitcoin Core's, as the [operator guide](docs/operator-guide.md#3-the-deposit-address-and-the-coins) shows.
 `balance` lists the coins that the vault holds.
 
+`btc-policy-operator-rs spend plan` and `spend submit` make a payment, with your signer between them. The
+[operator guide](docs/operator-guide.md#5-paying-from-the-vault) says what each output means, and when a payment
+must not be authorized again.
+
 If the guardians are gone, `btc-policy-operator-rs recover` moves the vault's coins with
 two of its three recovery keys. The [operator guide](docs/operator-guide.md#4-recovery-without-guardians)
 has the steps.

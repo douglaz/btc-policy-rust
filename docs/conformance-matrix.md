@@ -31,7 +31,7 @@ Core signs for the holders. The clause numbers of these rows refer to specificat
 | `OPR-74`, `OPR-12`, `OPR-78`, `OPS-23` Recovery from the backup file alone, or from a sealed set of revision 4 or 5 | `policy-operator::recover`, `policy-btc::rev5::Vault::parse_cold` | `recover::tests`, live drill from both sources | A set that lacks a later rule is read. No vault of revision 4 was available for a live test |
 | `OPR-37`, `WTC-3` address and backend on the sealed network | `policy-btc::address`, `policy-btc::inventory` | `address` tests over the published vectors of BIP-173 and BIP-350, `recover::tests`; controls `recovery-pays-an-address-of-another-network`, `recovery-on-another-network` | Test networks share legacy address versions, so a legacy address does not tell signet from regtest |
 | `OPR-82` evidence of each coin | `policy-btc::inventory` | `scripted`; control `recovery-ignores-the-scanned-output` | `recover` and `balance`. A coin costs up to five calls |
-| `OPR-4`, `OPR-5`, `OPR-8`, `OPR-16`, `OPR-17` exit statuses, arguments, no backend text, private cookie read for each call | `policy-operator::recover`, `policy-btc::BitcoinRpcClient` | `recover::tests`, `policy-btc` `tests` | `watch` still reads its cookie once, and the other commands exit 1 for a wrong command line |
+| `OPR-4`, `OPR-5`, `OPR-8`, `OPR-16`, `OPR-17` exit statuses, arguments, no backend text, private cookie read for each call | `policy-operator::recover`, `policy-btc::BitcoinRpcClient` | `recover::tests`, `policy-btc` `tests` | `watch` still reads its cookie once, and `key`, `ceremony`, `backup-verify`, `backup-verify-v2`, `status`, `watch`, `escape-cpfp` and `psbt-inspect` exit 1 for a value that cannot be read |
 | `OPR-76`, `OPR-77` coercion order in the help, and the exit of an older vault | `policy-operator::recover` | `recover::tests` | |
 
 ## Revision-five wire and ceremony rules
@@ -110,13 +110,18 @@ These rows refer to specification commit `253942be7e699dc5265d4d6b7cd06a93d1e46e
 
 ### Paying from the vault
 
-These rows also refer to `253942b`.
+These rows also refer to `253942b`. "Drills" are `drills::operator`, in which the program meets five live
+guardians and Bitcoin Core.
 
 | Requirement | Implementation | Test and control | Limits |
 | --- | --- | --- | --- |
-| `OPR-20` to `OPR-25`, `OPR-29`, `CHN-22`, `CHN-23` one authorization of two closed forms, checked as a whole against the sealed vault, and one display of every output | `policy-btc::signer`, `policy-btc::rev5` | `scripted::spend::a_signed_group_is_taken_only_as_the_sealed_vault_allows`; control `recovery-trusts-the-stated-amount` | No key is read here. A signer outside this program has to make its own check |
-| `OPR-32` to `OPR-34`, `OPR-39`, `OPR-82`, `OPR-84` the coins of a plan: each confirmed one proved in its block, and at most one unconfirmed parent proved by the user's and the guardians' signatures, all at one tip and within fixed budgets | `policy-btc::view`, `policy-btc::inventory` | `scripted::spend`: each refusal and its order, the tip that moves, and the budgets; controls `plan-over-the-change-of-an-unproved-parent`, `plan-over-a-coin-that-is-gone` | |
+| `OPR-20` to `OPR-25`, `OPR-29`, `CHN-22`, `CHN-23` one authorization of two closed forms, checked as a whole against the sealed vault, and one display of every output | `policy-btc::signer`, `policy-btc::rev5` | `scripted::spend::a_signed_group_is_taken_only_as_the_sealed_vault_allows`; `submit::tests`; controls `sent-pair-is-not-the-one-that-was-shown`, `recovery-trusts-the-stated-amount` | No key is read here. A signer outside this program has to make its own check |
+| `OPR-32` to `OPR-34`, `OPR-39`, `OPR-82`, `OPR-84` the coins of a plan: each confirmed one proved in its block, and at most one unconfirmed parent proved by the user's and the guardians' signatures, all at one tip and within fixed budgets | `policy-btc::view`, `policy-btc::inventory` | `scripted::spend`: each refusal and its order, the tip that moves, and the budgets; drills with a spend of unconfirmed change; controls `plan-over-the-change-of-an-unproved-parent`, `plan-over-a-coin-that-is-gone` | |
 | `OPR-35` to `OPR-38`, `OPR-83` the choice of coins, the fees, the floor and the Escape over the same coins | `policy-btc::compose` | `scripted::spend`: the best passing set, the reason when there is none, and a CPFP Escape only where no standalone one passes | The search is bounded, as the clause has it |
+| `OPR-85` what the display cannot show | `policy-operator::notice`, [operator guide](operator-guide.md#what-the-display-cannot-show) | `notice::tests` compares the help text with the guide | |
+| `OPR-42` to `OPR-47` `spend plan` and `spend submit`: the order of the steps, the typed word, the PIN and the coordinator's key | `policy-operator::{spend,submit,terminal}` | `submit::tests` with a scan of the whole process for the PIN and the key during the offer; `terminal::tests` on a terminal; drills; controls `credential-kept-during-the-offer`, `lost-warning-before-the-offer-ignored` | The request body and the TLS library's buffers are wiped, not locked. A dump is refused by the program, not by the library |
+| `OPR-48`, `OPR-49`, `OPR-51` the offer to one guardian after the other, a delivery state that never goes back, and the watch | `policy-operator::{delivery,guardian}`, `policy-fed::rev5::{tls,wire,socket}` | `delivery::tests` on a clock that the test holds; `guardian::tests` over real TLS; drills with a guardian that is down and an answer that is lost; controls `first-replay-taken-as-delivery`, `acceptance-of-another-commitment` | A TLS handshake that fails counts as not sent, since no byte of the request can have left |
+| `OPR-54` the record of what was authorized | `policy-operator::record` | `record::tests`, `submit::tests` | Nothing protects it from somebody who controls the machine |
 
 ## Signing, the Hot window and the Escape window
 

@@ -5,9 +5,19 @@
 //!
 //! The dust thresholds are Lean's, through `policy-ffi`.
 
+#[cfg(test)]
+#[path = "../../policy-crypto/src/copies.rs"]
+mod copies;
+pub mod delivery;
 pub mod funding;
+mod guardian;
 mod independence;
+mod notice;
+mod record;
 pub mod recover;
+pub mod spend;
+pub mod submit;
+mod terminal;
 pub mod watch;
 pub mod workflow;
 

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// The largest PSBT file: 64 MiB of previous transactions in base64, with room for the rest.
-const PSBT_LIMIT: usize = 96 << 20;
+pub(crate) const PSBT_LIMIT: usize = 96 << 20;
 /// The confirmations that a coinbase output needs before a block can spend it.
 const COINBASE_MATURITY: u64 = 100;
 
@@ -76,6 +76,8 @@ guardian and with nothing else. Do not send anything through a relay that may be
 pub enum Stop {
     Usage(String),
     Refused(String),
+    /// The command has said why, or could not.
+    Told,
 }
 
 impl From<String> for Stop {
@@ -125,6 +127,7 @@ pub(crate) fn status(result: Result<(), Stop>, usage: &str, err: &mut dyn Write)
         Ok(()) => return 0,
         Err(Stop::Usage(reason)) => (2, write!(err, "{reason}\n{usage}")),
         Err(Stop::Refused(reason)) => (1, writeln!(err, "refused: {reason}")),
+        Err(Stop::Told) => return 1,
     };
     // There is nowhere left to report that standard error is closed.
     let _ = written.1.and_then(|()| err.flush());
@@ -154,7 +157,7 @@ fn command(
     } else {
         &["--out", "--psbt", "--broadcast"]
     };
-    let args = Args::read(rest, &[&CHAIN[..], own].concat())?;
+    let args = Args::read(rest, &[&CHAIN[..], own].concat(), "--coin")?;
     let shared = Shared {
         source: args.source()?,
         core: args.core()?,
@@ -187,7 +190,7 @@ fn command(
 }
 
 /// Decimal digits and nothing else.
-fn number(text: &OsString) -> Option<u64> {
+pub(crate) fn number(text: &OsString) -> Option<u64> {
     let text = text.to_str()?;
     let digits = text.bytes().all(|byte| byte.is_ascii_digit());
     text.parse().ok().filter(|_| digits)
@@ -206,7 +209,12 @@ pub(crate) const CHAIN: [&str; 4] = ["--sealed", "--backup", "--core", "--core-a
 pub(crate) struct Args<'a>(Vec<(&'static str, &'a OsString)>);
 
 impl<'a> Args<'a> {
-    pub(crate) fn read(args: &'a [OsString], known: &[&'static str]) -> Result<Self, Stop> {
+    /// Each argument once, except the one that `repeats`.
+    pub(crate) fn read(
+        args: &'a [OsString],
+        known: &[&'static str],
+        repeats: &str,
+    ) -> Result<Self, Stop> {
         let mut read: Vec<(&str, &OsString)> = Vec::new();
         for pair in args.chunks(2) {
             let name = known.iter().find(|name| pair[0] == **name);
@@ -215,7 +223,7 @@ impl<'a> Args<'a> {
             let [_, value] = pair else {
                 return Err(Stop::Usage(format!("{name} needs a value")));
             };
-            if name != "--coin" && read.iter().any(|(seen, _)| *seen == name) {
+            if name != repeats && read.iter().any(|(seen, _)| *seen == name) {
                 return Err(Stop::Usage(format!("{name} is given twice")));
             }
             read.push((name, value));
@@ -223,7 +231,7 @@ impl<'a> Args<'a> {
         Ok(Self(read))
     }
 
-    fn all(&self, name: &'a str) -> impl Iterator<Item = &'a OsString> + '_ {
+    pub(crate) fn all(&self, name: &'a str) -> impl Iterator<Item = &'a OsString> + '_ {
         let rows = self.0.iter();
         rows.filter(move |(given, _)| *given == name)
             .map(|(_, value)| *value)
@@ -234,8 +242,13 @@ impl<'a> Args<'a> {
         self.all(name).next().ok_or_else(missing)
     }
 
-    fn path(&self, name: &'static str) -> Option<PathBuf> {
+    pub(crate) fn path(&self, name: &'static str) -> Option<PathBuf> {
         self.all(name).next().map(PathBuf::from)
+    }
+
+    pub(crate) fn number(&self, name: &'static str) -> Result<Option<u64>, Stop> {
+        let whole = |text| number(text).ok_or_else(|| Stop::Usage(format!("{name} is a whole number")));
+        self.all(name).next().map(whole).transpose()
     }
 
     pub(crate) fn source(&self) -> Result<Source, Stop> {
@@ -675,6 +688,14 @@ pub(crate) struct Core {
 }
 
 impl Core {
+    /// A command that authorizes takes its view from this machine alone (`OPR-42`).
+    pub(crate) fn local(&self) -> Result<(), Stop> {
+        if self.address.ip().is_loopback() {
+            return Ok(());
+        }
+        Err("--core is not an address of this machine, which this command needs".into())
+    }
+
     pub(crate) fn client(&self) -> BitcoinRpcClient {
         BitcoinRpcClient::with_cookie_file(self.address, &self.cookie)
     }
@@ -686,19 +707,19 @@ struct Shared {
     file: PathBuf,
 }
 
-impl Shared {
-    /// Refuse a used path before a scan that can take hours. The file is still created exclusively.
-    fn refuse_used_path(&self) -> Result<(), Stop> {
-        let parent = self.file.parent().filter(|path| !path.as_os_str().is_empty());
-        if !parent.unwrap_or(Path::new(".")).is_dir() {
-            return Err("the folder of --out does not exist".into());
-        }
-        if self.file.symlink_metadata().is_ok() {
-            return Err("--out exists already, and this program replaces no file".into());
-        }
-        Ok(())
+/// Refuse a used path before a scan that can take hours. It is still created exclusively.
+pub(crate) fn refuse_used_path(name: &str, path: &Path) -> Result<(), Stop> {
+    let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
+    if !parent.unwrap_or(Path::new(".")).is_dir() {
+        return Err(format!("the folder of {name} does not exist").into());
     }
+    if path.symlink_metadata().is_ok() {
+        return Err(format!("{name} exists already, and this program replaces no file").into());
+    }
+    Ok(())
+}
 
+impl Shared {
     fn write(&self, text: &str) -> Result<(), Stop> {
         create_file(&self.file, text)
             .map_err(|err| Stop::Refused(format!("--out cannot be written: {err}")))
@@ -716,7 +737,7 @@ impl Shared {
         let cold = self.source.read()?;
         say(err, &cold.warning)?;
         let script = script_of(to, &cold.network)?;
-        self.refuse_used_path()?;
+        refuse_used_path("--out", &self.file)?;
         let (chain, fees) = read_chain(&self.core.client(), &cold, err, at, |reader| {
             let keep = |point: &str| chosen.is_empty() || chosen.contains(point);
             let found = reader.prove(&keep)?;
@@ -814,7 +835,7 @@ impl Shared {
     ) -> Result<(), Stop> {
         let cold = self.source.read()?;
         say(err, &cold.warning)?;
-        self.refuse_used_path()?;
+        refuse_used_path("--out", &self.file)?;
         // The artifact alone is judged first, so that a bad one costs no scan.
         let bytes = read_public_bytes(psbt, PSBT_LIMIT).map_err(|err| format!("--psbt: {err}"))?;
         let signed = cold
@@ -880,6 +901,28 @@ fn already(blocks: u64) -> String {
     }
 }
 
+/// Read the chain for the vault with this script. The reader's reports go to `err`.
+pub(crate) fn with_reader<T>(
+    client: &BitcoinRpcClient,
+    script: &[u8],
+    network: &str,
+    err: &mut dyn Write,
+    at: &dyn Fn(At),
+    read: impl FnOnce(&mut Reader<'_, BitcoinRpcClient>) -> T,
+) -> Result<T, Stop> {
+    let mut lost = None;
+    let result = read(&mut Reader {
+        backend: client,
+        script,
+        network,
+        limits: Limits::FIXED,
+        say: &mut |line| lost = say(err, &format!("{line}\n")).err().or(lost.take()),
+        stage: &|stage| at(stage.into()),
+        meter: None,
+    });
+    lost.map_or(Ok(result), Err)
+}
+
 /// Read the vault's coins with their evidence, and what else belongs to the same run.
 pub(crate) fn read_chain<T>(
     client: &BitcoinRpcClient,
@@ -890,20 +933,9 @@ pub(crate) fn read_chain<T>(
         &mut Reader<'_, BitcoinRpcClient>,
     ) -> Result<((Inventory, Evidence), T), BtcError>,
 ) -> Result<(Chain, T), Stop> {
-    let mut lost = None;
-    let result = read(&mut Reader {
-        backend: client,
-        script: &cold.vault.script.script_pubkey,
-        network: &cold.network,
-        limits: Limits::FIXED,
-        say: &mut |line| lost = say(err, &format!("{line}\n")).err().or(lost.take()),
-        stage: &|stage| at(stage.into()),
-        meter: None,
-    });
+    let script = &cold.vault.script.script_pubkey;
+    let result = with_reader(client, script, &cold.network, err, at, read)?;
     let ((inventory, evidence), more) = result.map_err(|error| error.to_string())?;
-    if let Some(stop) = lost {
-        return Err(stop);
-    }
     let chain = Chain {
         inventory,
         evidence,
@@ -987,4 +1019,4 @@ impl Sender {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

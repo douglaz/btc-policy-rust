@@ -77,7 +77,7 @@ fn show_address(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> 
     if args.iter().any(|arg| arg == "--help") {
         return say(out, &format!("{RECEIVE}{RECEIVE_HELP}"));
     }
-    let args = Args::read(args, &["--sealed"])?;
+    let args = Args::read(args, &["--sealed"], "")?;
     let manifest = read_ceremony(Path::new(args.need("--sealed")?))?;
     let address = deposit_address(&manifest)?;
     // Standard output holds the address alone, so that it can be compared byte for byte.
@@ -99,7 +99,7 @@ fn show_coins(
     if args.iter().any(|arg| arg == "--help") {
         return say(out, &format!("{BALANCE}{BALANCE_HELP}"));
     }
-    let args = Args::read(args, &CHAIN)?;
+    let args = Args::read(args, &CHAIN, "")?;
     let (source, core) = (args.source()?, args.core()?);
     let cold = match source {
         // Only Recovery may leave out a check of a live vault (`OPR-12`, `OPR-13`).

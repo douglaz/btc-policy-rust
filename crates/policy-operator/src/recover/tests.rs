@@ -13,13 +13,13 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-const TIP: u64 = 300;
-const TO: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+pub(crate) const TIP: u64 = 300;
+pub(crate) const TO: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
-struct Deposit {
-    parent: BitcoinTx,
-    vout: u32,
-    height: u64,
+pub(crate) struct Deposit {
+    pub(crate) parent: BitcoinTx,
+    pub(crate) vout: u32,
+    pub(crate) height: u64,
 }
 
 impl Deposit {
@@ -44,7 +44,7 @@ struct Desk {
 }
 
 /// Another reply to a call, or none. An empty one closes the connection.
-type Fault = Box<dyn FnMut(&str) -> Option<Value> + Send>;
+pub(crate) type Fault = Box<dyn FnMut(&str) -> Option<Value> + Send>;
 
 impl Drop for Desk {
     fn drop(&mut self) {
@@ -190,18 +190,18 @@ fn funding(salt: u8, vault: &Vault) -> BitcoinTx {
     BitcoinTx::new_v2(vec![input], outputs, 0)
 }
 
-fn decode(path: &str) -> PsbtV0 {
+pub(crate) fn decode(path: &str) -> PsbtV0 {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let text = std::fs::read_to_string(path).unwrap();
     PsbtV0::deserialize(&STANDARD.decode(text.trim()).unwrap()).unwrap()
 }
 
 /// The transaction of a one-payment artifact, read field by field.
-fn unsigned(psbt: &PsbtV0) -> BitcoinTx {
+pub(crate) fn unsigned(psbt: &PsbtV0) -> BitcoinTx {
     BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).unwrap()
 }
 
-fn serve(
+pub(crate) fn serve(
     deposits: Arc<Vec<Deposit>>,
     script: String,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
@@ -267,7 +267,13 @@ fn answer(deposits: &[Deposit], script: &str, method: &str, params: &Value) -> V
         "estimatesmartfee" => json!({"feerate": 0.00002001, "blocks": 6}),
         "getmempoolinfo" => json!({"incrementalrelayfee": 0.000001, "mempoolminfee": 0.00001}),
         "testmempoolaccept" => json!([{"txid": txid(&params[0][0]), "allowed": true}]),
-        "gettxout" => Value::Null,
+        "gettxout" => {
+            let own = |coin: &&Deposit| params[0] == coin.parent.txid_display_hex() && params[1] == coin.vout;
+            deposits.iter().find(own).map_or(Value::Null, |coin| {
+                json!({"bestblock": block(TIP), "confirmations": TIP + 1 - coin.height,
+                    "value": coin.amount() as f64 / 1e8, "scriptPubKey": {"hex": script}, "coinbase": false})
+            })
+        }
         "sendrawtransaction" => json!(txid(&params[0])),
         other => panic!("unexpected call {other}"),
     }

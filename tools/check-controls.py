@@ -1121,6 +1121,46 @@ RUST_CONTROLS = [
         "                None => {}\n",
         "scripted::spend::a_view_that_is_not_proved_is_refused_with_the_first_reason_that_applies",
     ),
+    (
+        "sent-pair-is-not-the-one-that-was-shown",
+        "policy-operator",
+        "policy-operator/src/submit.rs",
+        "    let primary = approved.wire[0].clone();\n",
+        "    let primary = approved.wire[approved.wire.len() - 1].clone();\n",
+        "submit::tests::a_pair_is_sent_as_it_was_shown_and_only_the_chain_ends_the_watch",
+    ),
+    (
+        "credential-kept-during-the-offer",
+        "policy-operator",
+        "policy-operator/src/submit.rs",
+        "    drop(credential);\n",
+        "",
+        "submit::tests::a_pair_is_sent_as_it_was_shown_and_only_the_chain_ends_the_watch",
+    ),
+    (
+        "lost-warning-before-the-offer-ignored",
+        "policy-operator",
+        "policy-operator/src/submit.rs",
+        '    say(io.err, &format!("{WARNING}\\n"))?;\n',
+        '    let _ = say(io.err, &format!("{WARNING}\\n"));\n',
+        "submit::tests::what_ends_a_command_before_the_offer_sends_nothing",
+    ),
+    (
+        "first-replay-taken-as-delivery",
+        "policy-operator",
+        "policy-operator/src/delivery.rs",
+        'Attempt::Refused("NONCE_REPLAYED") if before =>',
+        'Attempt::Refused("NONCE_REPLAYED") =>',
+        "delivery::tests::an_offer_goes_on_until_a_guardian_has_this_request",
+    ),
+    (
+        "acceptance-of-another-commitment",
+        "policy-operator",
+        "policy-operator/src/delivery.rs",
+        "Some(Answer::Accepted(given)) if given == id => Attempt::Accepted,",
+        "Some(Answer::Accepted(given)) if given == id || !given.is_empty() => Attempt::Accepted,",
+        "delivery::tests::an_offer_goes_on_until_a_guardian_has_this_request",
+    ),
 ]
 
 

@@ -1,0 +1,239 @@
+//! The two things that a person types (`OPR-6`, `OPR-7`, `OPR-44`): the word that authorizes and the
+//! PIN. Both come straight from the descriptor, one byte at a time, into locked memory.
+
+use crate::recover::{say, Stop};
+use policy_ffi::locked::Locked;
+use rustix::io::Errno;
+use rustix::termios::{isatty, tcgetattr, tcsetattr, LocalModes, OptionalActions, Termios};
+use std::io::Write;
+use std::os::fd::BorrowedFd;
+use zeroize::Zeroize;
+
+/// The longest PIN in bytes (`WIR-16`).
+const LONGEST: usize = 64;
+const WORD: &[u8] = b"SPEND";
+
+/// One line. It has room for the byte after the longest one, which must be the end.
+struct Line {
+    bytes: [u8; LONGEST + 1],
+    size: usize,
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        Self {
+            bytes: [0; LONGEST + 1],
+            size: 0,
+        }
+    }
+}
+
+impl Zeroize for Line {
+    fn zeroize(&mut self) {
+        self.bytes.zeroize();
+        self.size.zeroize();
+    }
+}
+
+/// A PIN in locked memory, wiped when it goes.
+pub(crate) struct Pin(Locked<Line>);
+
+impl Pin {
+    pub(crate) fn text(&self) -> &str {
+        std::str::from_utf8(&self.0.bytes[..self.0.size]).expect("a PIN that was read as text")
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum End {
+    Newline,
+    Input,
+}
+
+/// Read one line of at most `cap` bytes and nothing after it.
+fn line(input: BorrowedFd<'_>, cap: usize) -> Result<(Locked<Line>, End), String> {
+    let mut line = Locked::<Line>::new()?;
+    loop {
+        let size = line.size;
+        let count = match rustix::io::read(input, &mut line.bytes[size..=size]) {
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(format!("standard input cannot be read: {error}")),
+            Ok(count) => count,
+        };
+        if count == 0 {
+            return Ok((line, End::Input));
+        }
+        if line.bytes[size] == b'\n' {
+            return Ok((line, End::Newline));
+        }
+        if size == cap {
+            return Err("the line is too long".into());
+        }
+        line.size += 1;
+    }
+}
+
+/// Ask for the one word that authorizes. Nothing else does, and neither does the end of the input.
+pub(crate) fn confirm(input: BorrowedFd<'_>, err: &mut dyn Write) -> Result<(), Stop> {
+    say(err, "Type SPEND to authorize:")?;
+    match line(input, WORD.len()) {
+        Ok((line, End::Newline)) if &line.bytes[..line.size] == WORD => Ok(()),
+        _ => Err("not confirmed. Nothing was sent".into()),
+    }
+}
+
+/// A terminal whose echo is off until this goes.
+struct Quiet<'a> {
+    input: BorrowedFd<'a>,
+    before: Option<Termios>,
+}
+
+impl<'a> Quiet<'a> {
+    fn new(input: BorrowedFd<'a>) -> Result<Self, String> {
+        if !isatty(input) {
+            return Ok(Self {
+                input,
+                before: None,
+            });
+        }
+        let refused = |error| format!("the terminal's echo cannot be turned off: {error}");
+        let before = tcgetattr(input).map_err(refused)?;
+        let mut quiet = before.clone();
+        quiet.local_modes &=
+            !(LocalModes::ECHO | LocalModes::ECHOE | LocalModes::ECHOK | LocalModes::ECHONL);
+        // What was typed before the prompt was shown on the screen, so it is not taken as the PIN.
+        tcsetattr(input, OptionalActions::Flush, &quiet).map_err(refused)?;
+        Ok(Self {
+            input,
+            before: Some(before),
+        })
+    }
+
+    /// What is left of a line that was too long goes too, or the next program would read it.
+    fn restore(&mut self) -> Result<bool, String> {
+        let Some(before) = self.before.take() else {
+            return Ok(false);
+        };
+        tcsetattr(self.input, OptionalActions::Flush, &before)
+            .map_err(|error| format!("the terminal's echo cannot be turned on again: {error}. Type reset"))?;
+        Ok(true)
+    }
+}
+
+impl Drop for Quiet<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+/// Ask for the PIN with the echo off. It is the last thing that the command reads, so it can end with
+/// the input.
+pub(crate) fn pin(input: BorrowedFd<'_>, err: &mut dyn Write) -> Result<Pin, Stop> {
+    let mut quiet = Quiet::new(input)?;
+    say(err, "PIN: ")?;
+    let read = line(input, LONGEST);
+    if quiet.restore()? {
+        say(err, "\n")?;
+    }
+    let (line, _) = read?;
+    if line.size == 0 {
+        return Err("the PIN is empty. Nothing was sent".into());
+    }
+    if std::str::from_utf8(&line.bytes[..line.size]).is_err() {
+        return Err("the PIN is not text. Nothing was sent".into());
+    }
+    Ok(Pin(line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::AsFd;
+
+    /// What the reader leaves behind for the next one shows that it reads nothing early.
+    #[test]
+    fn a_line_ends_exactly_where_it_must() {
+        let longest = "é".repeat(LONGEST / 2);
+        let over = format!("{longest}1");
+        let secret = |text: &[u8]| {
+            let (mut read, mut write) = std::io::pipe().unwrap();
+            write.write_all(text).unwrap();
+            drop(write);
+            let mut said = Vec::new();
+            let pin = pin(read.as_fd(), &mut said);
+            assert_eq!(said, b"PIN: ");
+            let mut rest = String::new();
+            read.read_to_string(&mut rest).unwrap();
+            (pin.ok().map(|pin| pin.text().to_owned()), rest)
+        };
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(secret(b"1234\nrest"), (some("1234"), "rest".into()));
+        assert_eq!(secret(b"12 "), (some("12 "), String::new()));
+        assert_eq!(secret(longest.as_bytes()), (some(&longest), String::new()));
+        assert_eq!(secret(format!("{longest}\nx").as_bytes()), (some(&longest), "x".into()));
+        for refused in [over.as_bytes(), format!("{over}\n").as_bytes(), b"", b"\n", b"\xff\n"] {
+            assert_eq!(secret(refused).0, None);
+        }
+
+        let word = |text: &[u8]| {
+            let (read, mut write) = std::io::pipe().unwrap();
+            write.write_all(text).unwrap();
+            drop(write);
+            let mut said = Vec::new();
+            let accepted = confirm(read.as_fd(), &mut said).is_ok();
+            assert_eq!(said, b"Type SPEND to authorize:");
+            accepted
+        };
+        assert!(word(b"SPEND\n1234"));
+        for refused in [&b"SPEND"[..], b"SPEND \n", b"spend\n", b"SPENDS\n", b"SPEN\n", b" SPEND\n", b"\n", b""] {
+            assert!(!word(refused), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_shows_no_pin_and_gets_its_echo_back() {
+        let desk = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&desk).unwrap();
+        unlockpt(&desk).unwrap();
+        let name = ptsname(&desk, Vec::new()).unwrap();
+        let screen = File::options().read(true).write(true).open(name.to_str().unwrap()).unwrap();
+        let mut desk = File::from(desk);
+        let echoes = || tcgetattr(&screen).unwrap().local_modes.contains(LocalModes::ECHO);
+        assert!(echoes());
+
+        /// Types the PIN when the prompt is there, as a person does.
+        struct Typist<'a>(&'a mut File, &'a File, Vec<u8>);
+        impl Write for Typist<'_> {
+            fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+                let echoes = tcgetattr(&*self.1).unwrap().local_modes.contains(LocalModes::ECHO);
+                if text == b"PIN: " {
+                    assert!(!echoes, "the prompt came before the echo was off");
+                    self.0.write_all(b"1234\n")?;
+                }
+                self.2.extend(text);
+                Ok(text.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut typist = Typist(&mut desk, &screen, Vec::new());
+        let read = pin(screen.as_fd(), &mut typist).unwrap();
+        assert_eq!((read.text(), typist.2.as_slice()), ("1234", &b"PIN: \n"[..]));
+        assert!(echoes());
+        // The terminal gives back only what this test writes now.
+        (&screen).write_all(b"end").unwrap();
+        let mut shown = [0; 3];
+        desk.read_exact(&mut shown).unwrap();
+        assert_eq!(&shown, b"end");
+
+        // A prompt that is lost ends the command with the echo on.
+        let mut broken = &mut [0u8; 2][..];
+        assert!(pin(screen.as_fd(), &mut broken).is_err());
+        assert!(echoes());
+    }
+}

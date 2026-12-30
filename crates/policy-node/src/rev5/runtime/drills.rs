@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
+mod operator;
 mod wallet;
 
 const LIMITS: Limits = Limits {

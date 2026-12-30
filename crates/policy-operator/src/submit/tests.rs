@@ -1,0 +1,529 @@
+//! `spend plan` and `spend submit` with a scripted Bitcoin Core and guardians that listen on
+//! this machine. The commands run in this process, so that a test can look for what they leave in it.
+
+use super::*;
+use base64::Engine;
+use crate::copies::copies;
+use crate::delivery::tests::Held;
+use crate::recover::tests::{decode, serve, unsigned, Deposit, Fault, TIP, TO};
+use crate::rev5::{assemble, seal};
+use crate::spend::spend;
+use policy_btc::psbt::PsbtV0;
+use policy_btc::tx::{BitcoinTx, TxInput};
+use policy_crypto::rev5::{random, verify};
+use policy_fed::rev5::canonical_der;
+use std::ffi::OsString;
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsFd;
+use std::sync::{Arc, Mutex};
+
+/// Only one test types it, because that test counts its copies.
+const PIN: &str = "pin-5f1c-a77e";
+
+/// What one request was when a guardian had read it.
+struct Seen {
+    node: usize,
+    body: Zeroizing<Vec<u8>>,
+    /// The record and the saved pair at that time.
+    journal: String,
+    saved: String,
+}
+
+/// The reply of one guardian to one request. Nothing closes the connection.
+type Answer = Box<dyn Fn(usize, &Request) -> Option<String> + Send>;
+
+pub(crate) struct Desk {
+    pub(crate) folder: PathBuf,
+    user: Key,
+    coordinator: Arc<Key>,
+    pub(crate) live: Live,
+    core: String,
+    fault: Arc<Mutex<Fault>>,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    answer: Arc<Mutex<Answer>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    clock: Held,
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// A stream that takes nothing once a text has come.
+struct Closing<'a>(&'a mut Vec<u8>, &'a str);
+
+impl Write for Closing<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(bytes);
+        if !self.1.is_empty() && text.contains(self.1) {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.0.extend(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn accept(id: &str) -> Option<String> {
+    let body = json!({"accepted": {"commitment_id": id, "first_seen": true}}).to_string();
+    Some(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+}
+
+/// One request, read without another copy of its PIN.
+fn read_request(stream: &mut TcpStream) -> Option<Zeroizing<Vec<u8>>> {
+    let mut raw = Zeroizing::new(vec![0; 1 << 16]);
+    let mut end = 0;
+    loop {
+        let head = raw[..end].windows(4).position(|part| part == b"\r\n\r\n");
+        let body = head.and_then(|head| {
+            let text = std::str::from_utf8(&raw[..head]).unwrap();
+            let size = text.lines().find_map(|line| line.strip_prefix("Content-Length: "));
+            let size: usize = size.unwrap().parse().unwrap();
+            (end == head + 4 + size).then_some(head + 4..end)
+        });
+        if let Some(body) = body {
+            return Some(Zeroizing::new(raw[body].to_vec()));
+        }
+        match stream.read(&mut raw[end..]) {
+            Ok(0) | Err(_) => return None,
+            Ok(count) => end += count,
+        }
+    }
+}
+
+impl Desk {
+    /// A vault of three guardians with a confirmed coin of each of these amounts.
+    pub(crate) fn new(amounts: &[u64]) -> Self {
+        let folder = std::env::temp_dir().join(format!("sub-{}", hex::encode(random::<8>().unwrap())));
+        std::fs::create_dir(&folder).unwrap();
+        let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
+        let mut members: Vec<_> = (0..3).map(|_| Key::generate().unwrap()).collect();
+        members.sort_by_key(Key::public_key);
+        let point = |key: &Key| hex::encode(key.public_key());
+        let listeners: Vec<_> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        let guardians = members.iter().zip(&listeners).map(|(key, listener)| {
+            json!({"signing_pubkey": point(key), "channel_pubkey": point(&key.channel_key().unwrap()),
+                "endpoints": [listener.local_addr().unwrap().to_string()], "chain_backend": "127.0.0.1:18443"})
+        });
+        let guardians: Vec<_> = guardians.collect();
+        let mut spec: Value = serde_json::from_str(include_str!("../../tests/data/ceremony.json")).unwrap();
+        spec["network"] = json!("regtest");
+        spec["user_pubkey"] = json!(point(&user));
+        spec["coordinator_auth_pubkey"] = json!(point(&coordinator));
+        spec["guardians"] = json!(guardians);
+        spec["read_auth"] = json!(false);
+        spec["policy"]["max_derivation_index"] = json!(1);
+        spec["policy"]["escape_feerate_floor"] = json!(1);
+        spec.as_object_mut().unwrap().remove("escape_operator");
+        let (input, out) = (folder.join("input.json"), folder.join("vault"));
+        std::fs::write(&input, spec.to_string()).unwrap();
+        assemble(&input, &out).unwrap();
+        let manifest = std::fs::read_to_string(out.join("manifest.json")).unwrap();
+        let manifest: Manifest = serde_json::from_str(&manifest).unwrap();
+        for (node, key) in manifest.nodes.iter().zip(&members) {
+            let digest = manifest.endorsement_digest(node).unwrap();
+            let signature = hex::encode(key.sign(&digest).unwrap());
+            std::fs::write(out.join(format!("endorsement-{}.txt", node.node_id)), signature).unwrap();
+        }
+        seal(&out).unwrap();
+        let live = Live::read(&out.join("sealed")).unwrap();
+        let secret = |name: &str, text: &str| crate::rev5::create_file(&folder.join(name), text).unwrap();
+        secret("cookie", "user:pass");
+        let digits = Zeroizing::new(hex::encode(coordinator.secret_bytes()));
+        secret("key", &digits);
+
+        let script = live.checked.vault.script.script_pubkey.clone();
+        let deposits = amounts.iter().zip(1u8..).map(|(amount, salt)| {
+            let mut input = TxInput::from_display_txid_hex(&hex::encode([salt; 32]), 0, 0).unwrap();
+            input.witness = vec![vec![salt; 40]];
+            let output = TxOut {
+                amount: *amount,
+                script_pubkey: script.clone(),
+            };
+            Deposit {
+                parent: BitcoinTx::new_v2(vec![input], vec![output], 0),
+                vout: 0,
+                height: TIP - 20,
+            }
+        });
+        let none: Fault = Box::new(|_| None);
+        let (deposits, fault) = (Arc::new(deposits.collect()), Arc::new(Mutex::new(none)));
+        let calls = Arc::default();
+        let core = serve(deposits, hex::encode(&script), Arc::clone(&calls), Arc::clone(&fault));
+        let nobody: Answer = Box::new(|_, _| None);
+        let (answer, seen) = (Arc::new(Mutex::new(nobody)), Arc::new(Mutex::new(Vec::new())));
+        let desk = Self {
+            folder,
+            user,
+            coordinator: Arc::new(coordinator),
+            live,
+            core,
+            fault,
+            calls,
+            answer,
+            seen,
+            clock: Held::new(),
+        };
+        for (node, listener) in listeners.into_iter().enumerate() {
+            desk.guard(node, listener);
+        }
+        desk
+    }
+
+    fn guard(&self, node: usize, listener: TcpListener) {
+        let (answer, seen) = (Arc::clone(&self.answer), Arc::clone(&self.seen));
+        let (journal, saved) = (self.folder.join("journal"), self.folder.join("saved"));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Some(body) = read_request(&mut stream) else {
+                    continue;
+                };
+                let request = Request::parse(&body).unwrap();
+                let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+                let given = (*answer.lock().unwrap())(node, &request);
+                seen.lock().unwrap().push(Seen {
+                    node,
+                    body,
+                    journal: read(&journal),
+                    saved: read(&saved),
+                });
+                let _ = stream.write_all(given.unwrap_or_default().as_bytes());
+            }
+        });
+    }
+
+    pub(crate) fn path(&self, name: &str) -> String {
+        self.folder.join(name).to_str().unwrap().into()
+    }
+
+    /// Every guardian answers in this way from now on.
+    pub(crate) fn guardians(&self, answer: impl Fn(usize, &Request) -> Option<String> + Send + 'static) {
+        *self.answer.lock().unwrap() = Box::new(answer);
+        self.seen.lock().unwrap().clear();
+    }
+
+    /// The commitment that a guardian computes for a request.
+    fn id(live: &Live, request: &Request) -> String {
+        let vault = &live.checked.vault.script;
+        let mut primary = Spend::decode(request.primary(), vault).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD.decode(request.primary()).unwrap();
+        let psbt = PsbtV0::deserialize(&raw).unwrap();
+        let coins: u64 = psbt.inputs.iter().map(|input| input.witness_utxo.as_ref().unwrap().amount).sum();
+        primary.fee = coins - primary.tx.outputs.iter().map(|output| output.amount).sum::<u64>();
+        hex::encode(primary.commitment(&live.checked.wallet, request.expiry(), request.policy_version()))
+    }
+
+    /// Bitcoin Core answers `gettxout` with these in turn from now on, and then with the last.
+    pub(crate) fn coins(&self, answers: Vec<Value>) {
+        let mut answers = answers.into_iter().peekable();
+        *self.fault.lock().unwrap() = Box::new(move |method| {
+            if method != "gettxout" {
+                return None;
+            }
+            let next = answers.next()?;
+            if answers.peek().is_none() {
+                answers = vec![next.clone()].into_iter().peekable();
+            }
+            Some(json!({"result": next}))
+        });
+    }
+
+    fn asked(&self, method: &str) -> usize {
+        self.calls.lock().unwrap().iter().filter(|(name, _)| name == method).count()
+    }
+
+    fn run(&self, args: &[&str], typed: &str, closes: (&str, &str)) -> (u8, String, String) {
+        self.calls.lock().unwrap().clear();
+        let (cookie, sealed) = (self.path("cookie"), self.live.folder.to_str().unwrap().to_owned());
+        let shared = ["--sealed", &sealed, "--core", &self.core, "--core-auth", &cookie];
+        let own = args[2..].iter().chain(&shared);
+        let given: Vec<OsString> = args[1..2].iter().chain(own).map(OsString::from).collect();
+        let (input, mut keys) = std::io::pipe().unwrap();
+        keys.write_all(typed.as_bytes()).unwrap();
+        drop(keys);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut io = Io {
+            input: input.as_fd(),
+            out: &mut Closing(&mut out, closes.0),
+            err: &mut Closing(&mut err, closes.1),
+            at: &|_| (),
+            clock: &self.clock,
+        };
+        let status = spend(&given, &mut io);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (status, text(out), text(err))
+    }
+
+    fn plan(&self, amount: &str, out: &str) -> (u8, String, String) {
+        let out = self.path(out);
+        let args = ["spend", "plan", "--destination", &self.hot(), "--amount", amount, "--out", &out];
+        self.run(&args, "", ("", ""))
+    }
+
+    fn hot(&self) -> String {
+        let script = self.live.checked.hot.first().unwrap();
+        policy_btc::address::address_of(script, "regtest").unwrap()
+    }
+
+    /// The user's signer. It leaves the previous transactions where they are.
+    pub(crate) fn sign(&self, file: &str) -> BitcoinTx {
+        let mut psbt = decode(&self.path(file));
+        let tx = unsigned(&psbt);
+        let script = &self.live.checked.vault.script.witness_script;
+        for (index, input) in psbt.inputs.iter_mut().enumerate() {
+            let amount = input.witness_utxo.as_ref().unwrap().amount;
+            let digest = tx.bip143_sighash(index as u32, script, amount, 1).unwrap();
+            let mut signature = self.user.sign(&digest).unwrap();
+            signature.push(1);
+            input.partial_sigs.insert(self.user.public_key(), signature);
+        }
+        std::fs::write(self.path(file), psbt.to_base64()).unwrap();
+        tx
+    }
+
+    fn signed_plan(&self) -> (BitcoinTx, BitcoinTx, String) {
+        let (status, shown, errors) = self.plan("300000", "plan");
+        assert_eq!(status, 0, "{errors}");
+        (self.sign("plan/hot.psbt"), self.sign("plan/escape.psbt"), shown)
+    }
+
+    /// Submit the planned pair with these arguments for a request that lives and is watched for so long.
+    fn submit(&self, times: [&str; 2], more: &[&str], typed: &str, closes: (&str, &str)) -> (u8, String, String) {
+        let [key, hot, escape, journal] =
+            ["key", "plan/hot.psbt", "plan/escape.psbt", "journal"].map(|name| self.path(name));
+        let mut args = vec!["spend", "submit", "--hot", &hot, "--escape", &escape, "--valid-secs", times[0]];
+        args.extend(["--watch-grace-secs", times[1]]);
+        for (name, value) in [("--key", &key), ("--journal", &journal)] {
+            if !more.contains(&name) {
+                args.extend([name, value]);
+            }
+        }
+        args.extend(more);
+        self.run(&args, typed, closes)
+    }
+}
+
+pub(crate) fn coin(output: &TxOut) -> Value {
+    json!({"value": output.amount as f64 / 1e8, "scriptPubKey": {"hex": hex::encode(&output.script_pubkey)}})
+}
+
+fn typed(pin: &str) -> String {
+    // In one allocation, because a test counts the copies of a PIN.
+    ["SPEND\n", pin, "\n"].concat()
+}
+
+#[test]
+fn a_pair_is_sent_as_it_was_shown_and_only_the_chain_ends_the_watch() {
+    let desk = Desk::new(&[400_000, 700_000]);
+    let (hot, escape, shown) = desk.signed_plan();
+    let display = shown.split("what this display").next().unwrap().to_owned();
+    assert!(display.contains(&format!("output 0: 300000 sat to {}", desk.hot())), "{display}");
+    assert!(shown.contains("- The payment carries one Escape at one signed fee"));
+    let request: Value =
+        serde_json::from_str(&std::fs::read_to_string(desk.path("plan/request.json")).unwrap()).unwrap();
+    assert_eq!(request["spend"]["wallet_id"], desk.live.manifest.wallet_id);
+
+    // Another amount, another script, no answer and no output are not the payment.
+    let change = &hot.outputs[1];
+    let mut wrong = change.clone();
+    wrong.amount += 1;
+    let pins = Arc::new(Mutex::new(Vec::new()));
+    desk.coins(vec![Value::Null, coin(&wrong), coin(&hot.outputs[0]), json!("CHOSEN"), coin(change)]);
+    let live = Live::read(&desk.live.folder).unwrap();
+    let (credential, held) = (Arc::clone(&desk.coordinator), Arc::new(Mutex::new(Vec::new())));
+    let counts = Arc::clone(&held);
+    desk.guardians(move |node, request| {
+        match node {
+            1 => {
+                // Before the first answer to the first byte.
+                counts.lock().unwrap().push(copies(credential.secret_bytes()).len());
+                Some("HTTP/1.1 400 CHOSEN\r\nContent-Length: 6\r\n\r\nCHOSEN".into())
+            }
+            2 => None,
+            _ => accept(&Desk::id(&live, request)),
+        }
+    });
+    {
+        let (pins, mut fault) = (Arc::clone(&pins), desk.fault.lock().unwrap());
+        let mut before = std::mem::replace(&mut *fault, Box::new(|_| None));
+        *fault = Box::new(move |method| {
+            if pins.lock().unwrap().is_empty() {
+                pins.lock().unwrap().push(copies(PIN.as_bytes()).len());
+            }
+            before(method)
+        });
+    }
+    let before = desk.clock.wall();
+    let saved = desk.path("saved");
+    let own = ["--node", "1", "--save", &saved];
+    let (status, out, err) = desk.submit(["600", "4000"], &own, &typed(PIN), ("", ""));
+    assert_eq!(status, 0, "{err}");
+    let end = "It was broadcast, which is no confirmation\n";
+    assert!(out.starts_with(&display) && out.ends_with(end), "{out}");
+    assert!(err.starts_with("Type SPEND to authorize:PIN: delivery may already have happened;"), "{err}");
+    assert_eq!(err.matches(WARNING).count(), 2, "{err}");
+    assert_eq!(desk.asked("gettxout"), 5);
+    // The test has the credential once.
+    assert_eq!(*held.lock().unwrap(), [1], "the credential outlived the request's signature");
+    // What was typed and the three requests that arrived are the test's own.
+    assert_eq!(*pins.lock().unwrap(), [4], "the PIN outlived its request");
+
+    let journal = std::fs::read_to_string(desk.path("journal")).unwrap();
+    let kept = std::fs::read_to_string(&saved).unwrap();
+    {
+        let seen = desk.seen.lock().unwrap();
+        assert_eq!(seen.iter().map(|seen| seen.node).collect::<Vec<_>>(), [1, 2, 0]);
+        for one in seen.iter() {
+            assert_eq!(*one.body, *seen[0].body, "each endpoint gets the same bytes");
+            // Both files were whole when the first byte left.
+            assert_eq!((&one.journal, &one.saved), (&journal, &kept));
+        }
+        let sent = Request::parse(&seen[0].body).unwrap();
+        assert_eq!(sent.expiry(), before + 600);
+        let digest = sent.digest(&desk.live.checked.wallet);
+        let signature = canonical_der(sent.signature()).unwrap();
+        assert!(verify(&desk.coordinator.public_key(), &digest, &signature));
+        let policy = desk.live.policy();
+        let (one, other) = (sent.primary(), sent.escape().unwrap());
+        let group = Group::spend(one.as_bytes(), other.as_bytes(), &policy, policy_btc::signer::Stage::Signed);
+        let group = group.unwrap();
+        let vault = &desk.live.checked.vault.script;
+        assert_eq!(group.display(&desk.live.checked.wallet, vault, "regtest"), display);
+        let parents = group.0.iter().flat_map(|member| &member.psbt.inputs);
+        assert!(parents.into_iter().all(|input| input.non_witness_utxo.is_none()));
+
+        let line: Value = serde_json::from_str(&journal).unwrap();
+        assert_eq!(line["commitment_id"], Desk::id(&desk.live, &sent));
+        assert_eq!(line["txids"], json!([hot.txid_display_hex(), escape.txid_display_hex()]));
+        assert_eq!(line["display"], display);
+        let points = line["outpoints_v1"].as_array().unwrap();
+        assert_eq!(points.len(), hot.inputs.len());
+        assert!(points[0].as_str().unwrap().starts_with(&hex::encode(hot.inputs[0].prev_txid_le)));
+        let saved: Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!((&saved["expiry"], &saved["spend"]["spend"]), (&json!(sent.expiry()), &json!(one)));
+    }
+    for text in [&out, &err, &journal, &kept, &shown] {
+        assert!(!text.contains(PIN) && !text.contains("CHOSEN"), "{text}");
+    }
+}
+
+#[test]
+fn what_ends_a_command_before_the_offer_sends_nothing() {
+    let desk = Desk::new(&[1_000_000]);
+    desk.signed_plan();
+    let (saved, stranger) = (desk.path("saved"), desk.path("stranger"));
+    let other = Zeroizing::new(hex::encode(Key::generate().unwrap().secret_bytes()));
+    crate::rev5::create_file(&desk.folder.join("stranger"), &other).unwrap();
+    let words = typed("1234");
+    let save = ["--save", &saved[..]];
+    let times = ["600", "4000"];
+    let mut line = String::new();
+    for (more, typed, closes, says) in [
+        (&[][..], "SPEND", ("", ""), "not confirmed"),
+        (&[], "yes\n", ("", ""), "not confirmed"),
+        (&[], "SPEND\n\n", ("", ""), "the PIN is empty"),
+        (&["--key", &stranger], &words[..], ("", ""), "not the coordinator key of this vault"),
+        (&["--key", &saved], &words, ("", ""), "refused:"),
+        (&["--journal", "/dev/null"], &words, ("", ""), "Nothing was sent"),
+        (&["--node", "3"], &words, ("", ""), "no index"),
+        (&[], &words, ("authorization (caller hint", ""), "refused:"),
+        (&[], &words, ("", "Type SPEND"), "refused:"),
+        (&[], &words, ("", "PIN: "), "refused:"),
+        (&[], &words, ("", "delivery may already have happened"), "refused:"),
+    ] {
+        let (status, _, err) = desk.submit(times, &[more, &save[..]].concat(), typed, closes);
+        assert_eq!(status, 1, "{says}: {err}");
+        assert!(err.contains(says), "{says}: {err}");
+        assert!(!Path::new(&saved).exists(), "{says}: the unfinished file is left");
+        line = err;
+    }
+    assert!(!line.contains("DEFINITE NO DELIVERY"));
+    for times in [["0", "4000"], ["600", "0"], ["18446744073709551615", "1"], ["9223372036854775807", "1"]] {
+        assert_eq!(desk.submit(times, &[], &words, ("", "")).0, 1, "{times:?}");
+    }
+    assert_eq!(desk.submit(["-1", "4000"], &[], &words, ("", "")).0, 2);
+    let (_, _, err) = desk.submit(["600", "3659"], &[], "\n", ("", ""));
+    assert!(err.starts_with("WARNING: --watch-grace-secs 3659 is below 3660"), "{err}");
+
+    // A pair whose members are not what the user signed together goes no further than its check.
+    desk.plan("200000", "second");
+    desk.sign("second/hot.psbt");
+    let second = desk.path("second/hot.psbt");
+    let first = std::fs::read(desk.path("plan/escape.psbt")).unwrap();
+    for (name, bytes) in [("plan/escape.psbt", std::fs::read(&second).unwrap()), ("plan/hot.psbt", first)] {
+        let kept = std::fs::read(desk.path(name)).unwrap();
+        std::fs::write(desk.path(name), bytes).unwrap();
+        let (status, out, err) = desk.submit(times, &save, &words, ("", ""));
+        assert_eq!((status, out.as_str()), (1, ""), "{err}");
+        std::fs::write(desk.path(name), kept).unwrap();
+    }
+    assert!(desk.seen.lock().unwrap().is_empty());
+    assert_eq!(desk.asked("gettxout"), 0);
+}
+
+#[test]
+fn only_a_request_that_never_left_may_be_sent_again() {
+    let desk = Desk::new(&[1_000_000]);
+    let (hot, ..) = desk.signed_plan();
+    let (saved, words) = (desk.path("saved"), typed("1234"));
+    // Every answer is lost, and the payment never appears.
+    desk.coins(vec![Value::Null]);
+    let (status, out, err) = desk.submit(["60", "60"], &["--save", &saved], &words, ("", ""));
+    assert_eq!(status, 1);
+    assert_eq!(desk.seen.lock().unwrap().len(), 3);
+    assert!(err.contains("inconclusive: ") && err.matches(WARNING).count() == 3, "{err}");
+    assert!(!out.contains("observed") && !err.contains(NO_DELIVERY));
+    assert!(Path::new(&saved).exists());
+    std::fs::remove_file(&saved).unwrap();
+
+    // A report that is lost after the offer ends no watch, and the exit status shows it.
+    desk.coins(vec![Value::Null, coin(&hot.outputs[1])]);
+    let (status, out, _) = desk.submit(["60", "60"], &[], &words, ("", "node 0, 1, 2: "));
+    assert!(status == 1 && out.contains("observed: "), "{out}");
+    assert_eq!(desk.asked("gettxout"), 2);
+}
+
+#[test]
+fn a_plan_is_refused_before_the_chain_or_leaves_no_file() {
+    let desk = Desk::new(&[1_000_000]);
+    let (hot, out) = (desk.hot(), desk.path("out"));
+    let plan = |to: &str, amount: &str, more: &[&str], closes: &str| {
+        let args = ["spend", "plan", "--destination", to, "--amount", amount, "--out", &out];
+        let (status, _, err) = desk.run(&[&args[..], more].concat(), "", (closes, ""));
+        assert!(!Path::new(&out).exists(), "{err}");
+        (status, desk.calls.lock().unwrap().len(), err)
+    };
+    for (to, amount, more, status) in [
+        (TO, "1000", &[][..], 1),
+        (&hot, "0", &[], 1),
+        (&hot, "50000001", &[], 1),
+        (&hot, "1e3", &[], 2),
+        (&hot, "1000", &["--amount", "1000"], 2),
+        (&hot, "1000", &["--fee", "1"], 2),
+        (&hot, "1000", &["--fee"], 2),
+    ] {
+        let (given, calls, err) = plan(to, amount, more, "");
+        assert_eq!((given, calls), (status, 0), "{to} {amount} {more:?}: {err}");
+    }
+    let (status, calls, _) = plan(&hot, "300000", &[], "what this display");
+    assert!(status == 1 && calls > 0, "a lost preview writes nothing");
+    let (status, _, err) = plan(&hot, "2000000", &[], "");
+    assert!(status == 1 && err.contains("cannot be funded"), "{err}");
+    let args: Vec<OsString> = ["submit", "--help"].map(OsString::from).into();
+    let (stdin, mut help, mut err) = (std::io::stdin(), Vec::new(), Vec::new());
+    let mut io = Io {
+        input: stdin.as_fd(),
+        out: &mut help,
+        err: &mut err,
+        at: &|_| (),
+        clock: &desk.clock,
+    };
+    assert_eq!(spend(&args, &mut io), 0);
+    assert!(String::from_utf8(help).unwrap().contains(" 19. While a payment over pending change"));
+}

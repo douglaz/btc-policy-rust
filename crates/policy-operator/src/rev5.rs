@@ -309,7 +309,7 @@ fn public_namespace(directory: &Path) -> Result<(), String> {
 
 /// Create a folder with these files, owner-only whatever the umask (`MAN-32`). Nothing is created
 /// when a file is over its size limit (`MAN-33`).
-fn publish(directory: &Path, files: Vec<(String, String)>) -> Result<fs::File, String> {
+pub(crate) fn publish(directory: &Path, files: Vec<(String, String)>) -> Result<fs::File, String> {
     for (name, text) in &files {
         if size_limit(name).is_some_and(|limit| text.len() > limit) {
             return Err(format!("{name} would exceed its size limit"));

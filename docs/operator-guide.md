@@ -1,12 +1,12 @@
 # Operator Guide (`btc-policy-rust`)
 
-How to check a backup, watch the guardians of a vault, fund it, and what to know about its wallet
-and its Recovery. The [ceremony files](revision-five-ceremony.md) describe how to create a vault,
+How to check a backup, watch the guardians of a vault, fund it, pay from it, and what to know about
+its wallet and its Recovery. The [ceremony files](revision-five-ceremony.md) describe how to create a vault,
 and the [transport guide](revision-five-transport.md) how to run its guardians.
 
 `backup-verify` and `watch` refuse a backup for mainnet. `recover` takes one: it is the way out of a
-vault and it runs no guardian. So do `receive` and `balance`, which only read. All three are tested on
-a live chain on regtest only.
+vault and it runs no guardian. So do `receive` and `balance`, which only read, and the commands that
+send a request to the guardians. All of them are tested on a live chain on regtest only.
 
 ## 1. Backup verification (`backup-verify`, `WIR-43`)
 
@@ -269,3 +269,147 @@ The reference Operator can finalize a Recovery that this program plans, and this
 finalize one that the reference plans. An old build of the reference leaves out the previous
 transactions of the inputs. `finalize` refuses such a file and says so. Then plan again with this
 program or with a newer build of the reference, and have two holders sign the new file.
+
+## 5. Paying from the vault
+
+A Spend pays one of the vault's sealed hot addresses, and the change goes back to the vault. It takes two
+commands, with your signer between them. No command opens both the user key and the coordinator's key.
+
+Each payment comes with an **Escape**: a second transaction that moves the same coins to the sealed
+escape wallet. Your signer signs both, and the guardians keep the Escape for the case that the vault is
+attacked. The PIN that you type decides which of the two can go out.
+
+You need the whole sealed folder, your own synchronized Bitcoin Core on this machine, the coordinator's
+key file, and a signer that holds the user key.
+
+### Step 1: plan
+
+```bash
+btc-policy-operator-rs spend plan --sealed sealed --core 127.0.0.1:18443 --core-auth ~/.bitcoin/regtest/.cookie \
+  --destination bcrt1qrdl6ja69zg7m8mvk4yfy6h60j262jar7z9ahj9 --amount 2000000 --out payment
+```
+
+```text
+vault 2f54637d5485d9beeac41a237f3edc72f0e6b00713065ebd121f0fc39c239184 authorization (caller hint; the sealed state is authority)
+primary hot-destination transaction: 281 sat fee, 2000000 sat leaving the vault, 1 input(s)
+  output 0: 2000000 sat to bcrt1qrdl6ja69zg7m8mvk4yfy6h60j262jar7z9ahj9
+  output 1: 7999719 sat to bcrt1q7kxugcyq25e035tw3k90sem8zsl2rjewjd3q33ayxtujvnlswems75vma7 (vault change)
+escape-destination transaction: 250 sat fee, 9999750 sat leaving the vault, 1 input(s)
+  output 0: 9999750 sat to bcrt1q4w4d4nx276vdhh084t447rn2c6hqsp6ncdt478dy8643kvzksars5sh6lv
+what this display does not show:
+- A bounded search can miss a covering set that exists. ...
+...
+wrote hot.psbt, escape.psbt and request.json. Your signer signs the two PSBTs, then run spend submit.
+Compare what the signer shows with the display above.
+```
+
+The scan for the coins can take hours on a public chain, as for `recover plan`. `plan` takes no key and no
+PIN, asks no guardian, and writes only the new folder. It can spend the unconfirmed change of one earlier
+payment of this vault. The lines after "what this display does not show" are those of the
+[list below](#what-the-display-cannot-show) that apply to this payment.
+
+Sign `hot.psbt` and `escape.psbt` with your signer. **Compare every amount and address that it shows with
+this output**, and sign neither if one differs.
+
+### Step 2: submit
+
+```bash
+btc-policy-operator-rs spend submit --sealed sealed --key coordinator.key \
+  --hot payment/hot.psbt --escape payment/escape.psbt \
+  --core 127.0.0.1:18443 --core-auth ~/.bitcoin/regtest/.cookie \
+  --journal ~/vault-journal --valid-secs 7200 --watch-grace-secs 600
+```
+
+The command shows the same lines for the two signed files. Then it asks. The display goes to standard
+output, and all of this but the last line to standard error:
+
+```text
+Type SPEND to authorize:SPEND
+PIN: 
+delivery may already have happened; terminating ingress/watch is NOT proof the transaction did not/will not broadcast; the change may already be spent; NEVER reissue without an independent chain check.
+node 0: accepted
+node 0 accepted the request
+commitment id e95fd929ef33950b2ea85d0b4e9254962e529b22b8c84c20dd484c6297688956
+delivery may already have happened; terminating ingress/watch is NOT proof the transaction did not/will not broadcast; the change may already be spent; NEVER reissue without an independent chain check.
+watching this machine's Bitcoin Core for the transaction, once a minute
+watch: Bitcoin Core does not show the transaction. Looking again
+observed: Bitcoin Core has the transaction, and its output 1 pays 7999719 sat back to the vault. It was broadcast, which is no confirmation
+```
+
+- **`observed` is the only success**, with exit status 0. An acceptance by a guardian is none: the
+  guardians hold the payment for the sealed waiting time first.
+- `--valid-secs` is how long the request lives. It must be longer than that waiting time.
+  `--watch-grace-secs` is how long the watch goes on after it. It must be at least the longest
+  `combine_slack_secs` of your guardians and 60 seconds more.
+- The guardians are asked in turn until one accepts. One acceptance is enough, because they pass the
+  request on. `--node` starts at another one, by its index in the manifest. The offer lasts `--valid-secs`
+  at most, and 60 seconds at one endpoint, so a slow endpoint can use up the time of those after it.
+- Keep the command running until the watch ends. You can end it with Ctrl-C, but that takes nothing back.
+- If the terminal shows nothing that you type after the program was killed at the PIN, type `reset`.
+
+**If the command ends with exit status 1, read its last lines before you do anything else:**
+
+| It says | Meaning | What to do |
+| --- | --- | --- |
+| `delivery may already have happened`, or `inconclusive` | A guardian may have the request, also when you saw only errors | **Never authorize the payment again before you have checked the chain in another way.** The guardians can still send it |
+| `DEFINITE NO DELIVERY` | No byte of the request left this machine, whatever the lines before it say | You can run the command again |
+| any refusal before the PIN | Nothing was sent | Correct what it names |
+
+### The journal
+
+`--journal` is your own record of what you authorized. Each command adds one line before it sends anything,
+and sends nothing if it cannot. The line has the commitment id, the transaction ids, what was displayed,
+the time and the coins that the payment spends. It has no PIN and no key. Keep it private, because it
+names your coins.
+
+A request that a guardian shows and that is not in the journal was made by somebody else, with your user
+key and a PIN. The journal helps against nobody who controls this machine: nothing protects it from them.
+
+### What the display cannot show
+
+1. Each coin is read individually at the same tip; the reads do not prove the coins were live
+   together.
+2. One pending parent only; a second pending parent and change of unconfirmed change are refused.
+3. While a parent is pending, its change is required in the payment and the paired Escape, even when
+   the confirmed coins alone would suffice. If the parent confirms, the signed pair stays valid. If
+   it is replaced, evicted or conflicted, neither can confirm unless that exact change output
+   becomes available again.
+4. A bounded search can miss a covering set that exists. "This search found no covering set", "no
+   covering set exists", an exhausted budget and "the payment cannot be funded" are different
+   outcomes.
+5. Mature confirmed coins left out and verified immature coinbases still count in the floor. The
+   change counts once for the roots its parent spent. Coins left out can later be spent by a Spend,
+   moved by an eligible refresh, or spent through Recovery after their timelock.
+6. While the parent is unconfirmed, a node can assemble the payment only if it accepted the parent
+   itself.
+7. A deposit that confirms after signing can raise a node's floor and leave the Escape unreleasable.
+8. If the change stays unavailable through the sweep window, the Escape misses it. Armed nodes still
+   enter Lockdown, the payment can keep its slot and Hot booking, released shares stay usable if the
+   exact input returns, and the wallet cannot broadcast the parent.
+9. The watch reads only the payment's change. A null is inconclusive (parent gone, payment never
+   appeared, another input spent, or the change already spent) and never permits reissue.
+10. The payment carries one Escape at one signed fee, standalone or CPFP, and nothing raises that
+    fee later. A CPFP Escape needs the escape wallet to build and submit its child before it can
+    confirm.
+11. A node can release an ordinary Hot share and still be unable to assemble. A full quorum can
+    complete the exact signed transaction, and an exposed Hot booking is not refunded at collection.
+12. A node's retained accounting can already set a higher floor than the wallet's at signing, with
+    no later deposit, so a passing preview does not guarantee an emergency exit.
+13. Unconfirmed deposits are outside the wallet's inventory and are never spent or counted until
+    they confirm.
+14. Refusals name no coin. Reconcile independently; an input record from an earlier Spend can help,
+    and a refused attempt writes none.
+15. A Spend is refused with the budget reason whenever more than 1 024 confirmed coins are at the
+    vault address, whatever the amount. Anyone who knows the vault address can cause this, for
+    example with 1 025 deposits of 546 sat (559 650 sat).
+16. The pending parent is proved vault-authorized by user and quorum signatures, not proved to be
+    one this coordinator requested.
+17. After the parent confirms, a node may still count the parent's own Escape and withhold its share
+    for a new Escape that leaves the former change out. A node stops counting that Escape only after
+    the parent has at least ten confirmations at the node's own tip, and never if the node released
+    a share of it; the wallet cannot see either condition, so no wait makes a new Escape certain to
+    be released.
+18. Nothing this program sends can replace a resident Hot payment or raise its fee.
+19. While a payment over pending change is resident, the next Spend is refused; this lasts until the
+    first parent confirms, or the first parent or that payment leaves the mempool, with no protocol
+    time bound. During the Hold the payment is not resident and this does not apply.
