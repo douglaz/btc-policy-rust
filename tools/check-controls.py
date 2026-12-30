@@ -499,6 +499,14 @@ RUST_CONTROLS = [
         "scripted::spend::refresh_batches_hold_the_oldest_coins_and_leave_what_no_guardian_releases",
     ),
     (
+        "reply-of-a-guardian-is-decoded",
+        "policy-operator",
+        "policy-fed/src/rev5/wire.rs",
+        "serde_json::from_slice::<serde::de::IgnoredAny>(body).ok()?;",
+        "serde_json::from_slice::<std::collections::BTreeMap<String, serde::de::IgnoredAny>>(body).ok()?;",
+        "delivery::tests::an_echo_in_a_reply_is_copied_nowhere",
+    ),
+    (
         "decoded-data-charged-after-decoding",
         "policy-btc",
         "policy-btc/src/inventory.rs",

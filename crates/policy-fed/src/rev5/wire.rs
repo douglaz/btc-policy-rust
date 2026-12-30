@@ -355,60 +355,61 @@ pub enum Answer<'a> {
     Refused(&'static str),
 }
 
-/// The members of a JSON object that a reply can have. An array in the place of an object, a member that
-/// is there twice and a text with an escape are no answer of a guardian.
-struct Members<'a, const N: usize>([Option<&'a str>; N]);
-
-/// Reads the members of one object: `names`, and in place of a name's value the text at `inner` in it.
-struct Pick<const N: usize>([(&'static str, Option<&'static str>); N]);
-
-impl<'de, const N: usize> serde::de::DeserializeSeed<'de> for Pick<N> {
-    type Value = Members<'de, N>;
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, source: D) -> Result<Self::Value, D::Error> {
-        source.deserialize_map(self)
-    }
-}
-
-impl<'de, const N: usize> serde::de::Visitor<'de> for Pick<N> {
-    type Value = Members<'de, N>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an object")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut found = [None; N];
-        while let Some(name) = map.next_key::<&'de str>()? {
-            let Some(index) = self.0.iter().position(|(known, _)| *known == name) else {
-                map.next_value::<serde::de::IgnoredAny>()?;
-                continue;
-            };
-            let value = match self.0[index].1 {
-                None => map.next_value::<&'de str>()?,
-                Some(inner) => map
-                    .next_value_seed(Pick([(inner, None)]))?
-                    .0[0]
-                    .ok_or_else(|| serde::de::Error::custom("a member is missing"))?,
-            };
-            if found[index].replace(value).is_some() {
-                return Err(serde::de::Error::custom("a member is there twice"));
+/// The names and values of one JSON object, as their raw text. The caller has checked that `text` is JSON.
+/// Nothing if it is no object, or if a name has an escape.
+fn members(text: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    let inner = text.trim_ascii().strip_prefix(b"{")?.strip_suffix(b"}")?;
+    let (mut found, mut from, mut colon) = (Vec::new(), 0, None);
+    let (mut depth, mut quoted, mut escaped) = (0, false, false);
+    for (at, byte) in inner.iter().chain(b",").enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b':' if depth == 0 => colon = Some(at),
+            b',' if depth == 0 => {
+                let Some(colon) = colon.take() else {
+                    break;
+                };
+                let name = inner[from..colon].trim_ascii();
+                if name.contains(&b'\\') {
+                    return None;
+                }
+                found.push((name, inner[colon + 1..at].trim_ascii()));
+                from = at + 1;
             }
+            _ => {}
         }
-        Ok(Members(found))
     }
+    Some(found)
 }
 
-/// Reads the body of a `200` reply to `/sign`.
+/// The value of a name with its quotes. Nothing if it is there twice.
+fn member<'a>(members: &[(&[u8], &'a [u8])], name: &str) -> Option<Option<&'a [u8]>> {
+    let mut found = members.iter().filter(|(known, _)| *known == name.as_bytes());
+    let value = found.next().map(|(_, value)| *value);
+    found.next().is_none().then_some(value)
+}
+
+/// The text at this name in an object. A text with an escape is no answer of a guardian.
+fn text_at<'a>(object: &'a [u8], name: &str) -> Option<&'a str> {
+    let text = member(&members(object)?, name)??;
+    let text = text.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    std::str::from_utf8(text).ok().filter(|text| !text.contains('\\'))
+}
+
+/// Reads the body of a `200` reply to `/sign`. The parser only checks it: it would decode a text with an
+/// escape, and quote one in the wrong place, in memory that nobody wipes (`OPR-8`).
 pub fn answer(body: &[u8]) -> Option<Answer<'_>> {
-    use serde::de::DeserializeSeed;
-    let mut source = serde_json::Deserializer::from_slice(body);
-    let pick = Pick([("accepted", Some("commitment_id")), ("refusal", Some("code"))]);
-    let members = pick.deserialize(&mut source).ok()?;
-    source.end().ok()?;
-    match members.0 {
-        [Some(id), None] => Some(Answer::Accepted(id)),
-        [None, Some(code)] => {
+    serde_json::from_slice::<serde::de::IgnoredAny>(body).ok()?;
+    let reply = members(body)?;
+    match (member(&reply, r#""accepted""#)?, member(&reply, r#""refusal""#)?) {
+        (Some(accepted), None) => text_at(accepted, r#""commitment_id""#).map(Answer::Accepted),
+        (None, Some(refusal)) => {
+            let code = text_at(refusal, r#""code""#)?;
             let known = REFUSALS.iter().find(|known| **known == code)?;
             Some(Answer::Refused(known))
         }
@@ -682,6 +683,8 @@ mod tests {
         assert_eq!(answer(accepted.as_bytes()), Some(Answer::Accepted(&id)));
         let refused = br#" {"refusal":{"code":"BAD_PIN","check":"1234","detail":"\u0031"}} "#;
         assert_eq!(answer(refused), Some(Answer::Refused("BAD_PIN")));
+        let nested = br#"{ "x" : [{"code":"}\"]"},","] , "refusal" : { "y" : {"code":1}, "code" : "BAD_PIN" } }"#;
+        assert_eq!(answer(nested), Some(Answer::Refused("BAD_PIN")));
         for other in [
             r#"{"refusal":{"code":"1234"}}"#,
             r#"{"refusal":["BAD_PIN"]}"#,
@@ -690,6 +693,15 @@ mod tests {
             r#"{"accepted":{}}"#,
             r#"{"accepted":{"commitment_id":"\u0031"}}"#,
             r#"{"accepted":{"commitment_id":"x"}}{}"#,
+            r#"{"accepted":{"commitment_id":"x"},"accepted":{"commitment_id":"x"}}"#,
+            r#"{"accepted":{"commitment_id":"x"},"\u0061ccepted":{}}"#,
+            r#"{"accepted":{"commitment_id":"x","\u0063":1}}"#,
+            r#"{"accepted":{"commitment_id":["x"]}}"#,
+            r#"{"accepted":{"commitment_id":7}}"#,
+            r#"{"x":{"accepted":{"commitment_id":"x"}}}"#,
+            r#"{"x":"\",\"accepted\":{}"}"#,
+            r#"{"accepted":{"commitment_id":"x"},}"#,
+            r#""accepted""#,
             "{}",
             "",
         ] {

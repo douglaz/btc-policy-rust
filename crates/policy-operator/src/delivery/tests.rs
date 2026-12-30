@@ -1,5 +1,7 @@
 use super::*;
+use crate::copies::copies;
 use std::cell::{Cell, RefCell};
+use zeroize::Zeroizing;
 
 const ID: &str = "abab";
 
@@ -132,4 +134,33 @@ fn a_watch_looks_each_minute_and_once_at_the_end() {
     assert_eq!(see(&[Absent, Absent, Failed, Failed], 0), (false, looks, 2));
     // A slow look is not made up for, and one that began before the end is not the last.
     assert_eq!(see(&[Absent, Absent, Absent], 70), (false, vec![0, 70, 140], 1));
+}
+
+/// A guardian that holds the PIN can write it into any place of its reply (`OPR-8`).
+#[test]
+fn an_echo_in_a_reply_is_copied_nowhere() {
+    let echo = hex::encode(policy_crypto::rev5::random::<32>().unwrap());
+    // Long enough that what frees a copy leaves its end.
+    let text = Zeroizing::new(format!("{}{echo}", "x".repeat(4_000)));
+    let forms = [
+        r#"{"refusal":{"code":"ECHO"}}"#,
+        r#"{"refusal":{"code":"\u0031ECHO"}}"#,
+        r#"{"accepted":{"commitment_id":"\u0031ECHO"}}"#,
+        r#"{"accepted":{"\u0031ECHO":"x"}}"#,
+        r#"{"\u0031ECHO":{}}"#,
+        r#"{"refusal":"ECHO"}"#,
+        r#"{"refusal":{"code":["ECHO"]}}"#,
+        r#"{"accepted":{"commitment_id":"x","commitment_id":"ECHO"}}"#,
+        r#""ECHO""#,
+        r#"{"refusal":{"code":"\u0031ECHO"#,
+    ];
+    let replies = forms.map(|form| Zeroizing::new(form.replace("ECHO", &text).into_bytes()));
+    let own = copies(echo.as_bytes());
+    // A thread frees into a heap of its own, which the scan does not write over.
+    std::thread::scope(|scope| {
+        for reply in &replies {
+            scope.spawn(|| assert_eq!(answer(reply), None));
+        }
+    });
+    assert!(copies(echo.as_bytes()).iter().all(|copy| own.contains(copy)));
 }
