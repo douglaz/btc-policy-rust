@@ -405,6 +405,30 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
     }
 }
 
+/// `MAN-43`: the ceremony folder is a real directory with mode 0700 exactly. Another user's folder
+/// needs a second user to test.
+#[test]
+fn a_folder_that_is_not_this_users_alone_starts_nothing() {
+    let name = format!("guardian-folder-{}", hex::encode(random::<8>().unwrap()));
+    let root = Root(std::env::temp_dir().join(name));
+    fs::create_dir(&root.0).unwrap();
+    let (real, link) = (root.0.join("real"), root.0.join("link"));
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    for (folder, mode) in [(&link, 0o700), (&real, 0o750), (&real, 0o500), (&real, 0o1700)] {
+        fs::set_permissions(&real, Permissions::from_mode(mode)).unwrap();
+        let output = Command::new(BIN)
+            .args(["--v2", "--ceremony"])
+            .arg(folder)
+            .args(["--allow-weak-kdf", "--allow-durable-config"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(139), "{folder:?} {mode:o}");
+    }
+    fs::set_permissions(&real, Permissions::from_mode(0o700)).unwrap();
+}
+
 /// Only `--v2` starts a guardian. Anything else starts nothing and names it.
 #[test]
 fn without_v2_nothing_starts() {

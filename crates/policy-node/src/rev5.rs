@@ -8,7 +8,7 @@ use policy_fed::rev5::{read_public_file, GuardianConfig, CONFIG_LIMIT, MAX_BODY}
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -219,14 +219,17 @@ fn publish(folder: &Path, bundle: &str) -> io::Result<()> {
 fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
         .map_err(|_| fail(103, "process hardening failed"))?;
-    let permissions = folder
-        .metadata()
-        .map_err(|err| fail(139, err))?
-        .permissions();
-    if permissions.mode() & 0o077 != 0 {
+    // `MAN-43`: not a symbolic link, and this user's own.
+    let found = folder
+        .symlink_metadata()
+        .map_err(|err| fail(139, err))?;
+    if !found.is_dir()
+        || found.mode() & 0o7777 != 0o700
+        || found.uid() != rustix::process::geteuid().as_raw()
+    {
         return Err(fail(
             139,
-            "ceremony folder must be an owner-only (0700) directory",
+            "ceremony folder must be this user's own directory with mode 0700",
         ));
     }
     if !allow_durable {
