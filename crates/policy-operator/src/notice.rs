@@ -168,6 +168,7 @@ mod tests {
         // The operator guide has the same list, with its own line breaks.
         let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(help().lines().count(), 19);
-        assert!(words(include_str!("../../../docs/operator-guide.md")).contains(&words(&help())));
+        let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/operator-guide.md");
+        assert!(words(&std::fs::read_to_string(guide).unwrap()).contains(&words(&help())));
     }
 }

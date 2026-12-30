@@ -233,7 +233,9 @@ pub(crate) fn serve(
             reply["id"] = ask["id"].clone();
             let reply = reply.to_string();
             let size = reply.len();
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{reply}");
+            // In one write: the end of a reply in parts would wait for the reader's acknowledgement.
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{reply}");
+            let _ = stream.write_all(reply.as_bytes());
         }
     });
     address

@@ -675,7 +675,8 @@ fn read_operator_reply(
     cap: usize,
     received: &AtomicU64,
 ) -> Result<Value, BtcError> {
-    let mut raw = Zeroizing::new(vec![0u8; cap + 1]);
+    // Every buffer is wiped whole, and most replies are far below the cap.
+    let mut raw = Zeroizing::new(vec![0u8; (cap + 1).min(16 << 10)]);
     let (mut end, mut head, mut total) = (0, None, None);
     while end < raw.len() {
         let read = stream
@@ -701,6 +702,11 @@ fn read_operator_reply(
             // What follows is not part of the reply, whether it came in this read or not.
             end = total;
             break;
+        }
+        if end == raw.len() && end <= cap {
+            let mut wider = Zeroizing::new(vec![0; (4 * end).min(cap + 1)]);
+            wider[..end].copy_from_slice(&raw);
+            raw = wider;
         }
     }
     let _ = stream.stream.shutdown(Shutdown::Both);
