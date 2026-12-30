@@ -1,6 +1,7 @@
 //! The one reader of secret files (`OPR-16`): the backend cookie, the coordinator credential and the
 //! key of the test signer. All of them are refused for the same reasons.
 
+use std::fs::Metadata;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -21,6 +22,13 @@ impl std::fmt::Display for Unread {
     }
 }
 
+/// Whether this is a regular file of this user that nobody else can read.
+pub fn private(metadata: &Metadata) -> bool {
+    metadata.is_file()
+        && metadata.mode() & 0o077 == 0
+        && metadata.uid() == rustix::process::geteuid().as_raw()
+}
+
 /// Read a regular file of at most `cap` bytes that only this user can read. `what` names its use.
 /// The buffer is allocated once, so that no unwiped part of it is left behind.
 pub fn read_secret(what: &str, path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>, Unread> {
@@ -39,10 +47,7 @@ pub fn read_secret(what: &str, path: &Path, cap: usize) -> Result<Zeroizing<Vec<
     let metadata = file
         .metadata()
         .map_err(|err| refused(&format!("cannot be read: {err}")))?;
-    if !metadata.is_file()
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != rustix::process::geteuid().as_raw()
-    {
+    if !private(&metadata) {
         return Err(refused("must be a regular file that only its owner can read"));
     }
     let mut text = Zeroizing::new(vec![0; cap + 1]);

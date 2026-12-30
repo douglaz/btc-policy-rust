@@ -360,7 +360,8 @@ observed: Bitcoin Core has the transaction, and its output 1 pays 7999719 sat ba
 `--journal` is your own record of what you authorized. Each command adds one line before it sends anything,
 and sends nothing if it cannot. The line has the commitment id, the transaction ids, what was displayed,
 the time and the coins that the payment spends. It has no PIN and no key. Keep it private, because it
-names your coins.
+names your coins: a file that others can read, or that another user owns, is refused before the PIN. So is
+one file for both `--journal` and `--save`, or for both `--journal` and `--request`.
 
 A request that a guardian shows and that is not in the journal was made by somebody else, with your user
 key and a PIN. The journal helps against nobody who controls this machine: nothing protects it from them.

@@ -1,6 +1,7 @@
 //! `spend plan` and `spend submit` (`OPR-42`, `OPR-43`), and `freeze` (`OPR-90`).
 
 use crate::notice::{help, notice};
+use crate::record::same_file;
 use crate::recover::{refuse_used_path, say, status, with_reader, Args, At, Core, Stop};
 use crate::rev5::publish;
 use crate::submit::{
@@ -60,6 +61,7 @@ the offer at another guardian, by its index in the manifest.
 
 --journal is your own record of what you authorized. Each command adds its request to it before it
 sends anything. It helps you find a request that somebody else made with a stolen user key and PIN.
+Only you may be able to read it, and it is no file that another argument names.
 Nothing protects it from somebody who controls this machine.
 
 --core must be an address of this machine. --core-auth is a file with one user:password line, such as
@@ -239,6 +241,9 @@ fn submit(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     let save = args.path("--save");
     if let Some(path) = &save {
         refuse_used_path("--save", path)?;
+        if same_file(path, &route.journal) {
+            return Err("--save and --journal name the same file. Nothing was sent".into());
+        }
     }
     let live = route.open(Some(lasts), io)?;
     let (hot, escape) = (read_psbt("--hot", hot)?, read_psbt("--escape", escape)?);
@@ -300,6 +305,9 @@ fn resend(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     let args = Args::read(args, &[&ROUTE[..], &["--request"]].concat(), "")?;
     let route = Route::parse(&args)?;
     let request = Path::new(args.need("--request")?);
+    if same_file(request, &route.journal) {
+        return Err("--request and --journal name the same file. Nothing was sent".into());
+    }
     let live = route.open(None, io)?;
     let text = read_public_file(request, SAVED).map_err(|error| format!("--request: {error}"))?;
     let saved: SavedPair = artifact_json(&text)

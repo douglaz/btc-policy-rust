@@ -1130,6 +1130,22 @@ RUST_CONTROLS = [
         "submit::tests::a_pair_is_sent_as_it_was_shown_and_only_the_chain_ends_the_watch",
     ),
     (
+        "saved-pair-is-also-the-record",
+        "policy-operator",
+        "policy-operator/src/spend.rs",
+        "        if same_file(path, &route.journal) {\n",
+        "        if false && same_file(path, &route.journal) {\n",
+        "submit::tests::what_ends_a_command_before_the_offer_sends_nothing",
+    ),
+    (
+        "record-that-others-can-read",
+        "policy-operator",
+        "policy-operator/src/submit.rs",
+        "        record::check(&self.journal)?;\n",
+        "",
+        "submit::tests::what_ends_a_command_before_the_offer_sends_nothing",
+    ),
+    (
         "credential-kept-during-the-offer",
         "policy-operator",
         "policy-operator/src/submit.rs",

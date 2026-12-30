@@ -124,7 +124,7 @@ pub(crate) struct Route {
     pub(crate) sealed: PathBuf,
     key: PathBuf,
     core: Core,
-    journal: PathBuf,
+    pub(crate) journal: PathBuf,
     first: usize,
     grace: u64,
 }
@@ -158,6 +158,7 @@ impl Route {
             return Err("--valid-secs and --watch-grace-secs are too long".into());
         }
         self.core.local()?;
+        record::check(&self.journal)?;
         let live = Live::read(&self.sealed)?;
         if self.first >= live.manifest.nodes.len() {
             return Err("--node is no index of this vault's guardians".into());
@@ -288,8 +289,7 @@ pub(crate) fn deliver(
             time: now,
             outpoints_v1: (approved.wire.len() == 2).then_some(&points),
         },
-    )
-    .map_err(|reason| format!("{reason}. Nothing was sent"))?;
+    )?;
     say(io.err, &format!("{WARNING}\n"))?;
 
     let call = Call {

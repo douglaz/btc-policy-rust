@@ -1,11 +1,12 @@
 //! The authorization record (`OPR-54`): one line for each request, on the disk before its first byte
 //! leaves. Nothing protects it from a coordinator that is hostile already.
 
+use policy_btc::secret::private;
 use rustix::fs::OFlags;
 use serde::Serialize;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 #[derive(Serialize)]
@@ -26,8 +27,39 @@ pub(crate) struct Entry<'a> {
 
 /// Add one whole line to the record. A new file is owner-only from birth.
 pub(crate) fn add(path: &Path, entry: &Entry<'_>) -> Result<(), String> {
-    let refused = |reason: String| format!("the record {} cannot be written: {reason}", path.display());
-    append(path, entry).map_err(|error| refused(error.to_string()))
+    append(path, entry).map_err(|error| refused(path, &error))
+}
+
+/// Refuse before the PIN what `add` would refuse after it. A record that is not there yet is made then.
+pub(crate) fn check(path: &Path) -> Result<(), String> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        found => found.and_then(|found| judge(&found)).map_err(|error| refused(path, &error)),
+    }
+}
+
+fn refused(path: &Path, error: &std::io::Error) -> String {
+    format!("the record {} cannot be written: {error}. Nothing was sent", path.display())
+}
+
+/// A record holds the coins of each Spend, so nobody else may read it.
+fn judge(found: &Metadata) -> std::io::Result<()> {
+    let reason = "it must be a regular file that only its owner can read";
+    private(found).then_some(()).ok_or_else(|| std::io::Error::other(reason))
+}
+
+/// Whether two names lead to one file, or would once it is made.
+pub(crate) fn same_file(first: &Path, second: &Path) -> bool {
+    let known = |path: &Path| path.metadata().ok().map(|found| (found.dev(), found.ino()));
+    let named = |path: &Path| {
+        let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
+        let folder = folder.unwrap_or(Path::new(".")).canonicalize().ok()?;
+        Some(folder.join(path.file_name()?))
+    };
+    match (known(first), known(second)) {
+        (None, None) => named(first).is_some() && named(first) == named(second),
+        (first, second) => first == second,
+    }
 }
 
 fn append(path: &Path, entry: &Entry<'_>) -> std::io::Result<()> {
@@ -39,9 +71,7 @@ fn append(path: &Path, entry: &Entry<'_>) -> std::io::Result<()> {
         .mode(0o600)
         .custom_flags(flags.bits().cast_signed())
         .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("it is not a regular file"));
-    }
+    judge(&file.metadata()?)?;
     rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
     let mut text = serde_json::to_string(entry)? + "\n";
     // A line that a crash cut short stays by itself.
@@ -60,7 +90,7 @@ fn append(path: &Path, entry: &Entry<'_>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_record_only_grows_and_is_its_owners_alone() {
@@ -90,6 +120,10 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let rest = text.strip_prefix(first).unwrap();
         assert!(rest.starts_with("cut\n{\"v\":1,") && rest.ends_with("\"time\":7}\n"), "{rest}");
+        // The coins in it are private.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(check(&path).is_err() && add(&path, &entry).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         std::fs::remove_file(&path).unwrap();
         // What keeps no line is no record.
         assert!(add(Path::new("/dev/null"), &entry).is_err());

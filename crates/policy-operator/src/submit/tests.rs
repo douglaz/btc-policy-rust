@@ -18,6 +18,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsFd;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
 /// Only one test types it, because that test counts its copies.
@@ -459,6 +460,9 @@ fn what_ends_a_command_before_the_offer_sends_nothing() {
     let desk = Desk::new(&[1_000_000]);
     desk.signed_plan();
     let (saved, stranger) = (desk.path("saved"), desk.path("stranger"));
+    let (shared, open) = (desk.path("plan/../saved"), desk.path("open"));
+    std::fs::write(&open, "").unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
     let other = Zeroizing::new(hex::encode(Key::generate().unwrap().secret_bytes()));
     crate::rev5::create_file(&desk.folder.join("stranger"), &other).unwrap();
     let words = typed("1234");
@@ -471,7 +475,11 @@ fn what_ends_a_command_before_the_offer_sends_nothing() {
         (&[], "SPEND\n\n", ("", ""), "the PIN is empty"),
         (&["--key", &stranger], &words[..], ("", ""), "not the coordinator key of this vault"),
         (&["--key", &saved], &words, ("", ""), "refused:"),
-        (&["--journal", "/dev/null"], &words, ("", ""), "Nothing was sent"),
+        // These come before anything is asked for.
+        (&["--journal", "/dev/null"], "", ("", ""), "Nothing was sent"),
+        (&["--journal", &open], "", ("", ""), "only its owner can read. Nothing was sent"),
+        (&["--journal", &saved], "", ("", ""), "--save and --journal name the same file"),
+        (&["--journal", &shared], "", ("", ""), "--save and --journal name the same file"),
         (&["--node", "3"], &words, ("", ""), "no index"),
         (&[], &words, ("authorization (caller hint", ""), "refused:"),
         (&[], &words, ("", "Type SPEND"), "refused:"),
@@ -521,6 +529,12 @@ fn only_a_request_that_never_left_may_be_sent_again() {
     assert!(err.contains("inconclusive: ") && err.matches(WARNING).count() == 3, "{err}");
     assert!(!out.contains("observed") && !err.contains(NO_DELIVERY));
     assert!(Path::new(&saved).exists());
+    // The next `freeze` could not read a pair that has a line of the record after it.
+    std::fs::rename(desk.path("journal"), desk.path("kept")).unwrap();
+    std::fs::hard_link(&saved, desk.path("journal")).unwrap();
+    let (status, _, err) = desk.freeze("");
+    assert!(status == 1 && err.contains("--request and --journal name the same file"), "{err}");
+    std::fs::rename(desk.path("kept"), desk.path("journal")).unwrap();
     // The request has expired since, and a saved pair without its end is unfinished.
     let (status, _, err) = desk.freeze(&words);
     assert!(status == 1 && err.contains("has expired"), "{err}");
