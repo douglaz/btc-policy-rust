@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn each_refusal_keeps_its_code_and_relays_only_where_its_gate_says() {
-        let cases: [(Edit, &str, bool); 12] = [
+        let cases: [(Edit, &str, bool); 14] = [
             (
                 |c| c.early = Some(Violation::Destination),
                 "destination",
@@ -314,6 +314,16 @@ mod tests {
             (
                 |c| c.escape_violation = Some(Violation::Fee),
                 "escape:fee",
+                false,
+            ),
+            (
+                |c| c.escape_coins = vec!["another".into()],
+                "escape:consistency",
+                false,
+            ),
+            (
+                |c| c.escape_coins.push("another".into()),
+                "escape:consistency",
                 false,
             ),
             (|c| c.malformed = true, "undecodable", false),
@@ -407,6 +417,7 @@ mod tests {
 
         let refused = Command {
             escape: open.escape.clone(),
+            coins: open.coins,
             escape_coins: open.escape_coins,
             pin: 2,
             ..spend("alternate")

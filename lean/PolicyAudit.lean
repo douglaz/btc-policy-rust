@@ -29,6 +29,7 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_release_leaves_no_trace
   , ``PolicyProofs.revision5_branches_exclusive
   , ``PolicyProofs.revision5_accepted_spend_fits
+  , ``PolicyProofs.revision5_accepted_pair_spends_the_same_coins
   , ``PolicyProofs.revision5_hot_window
   , ``PolicyProofs.revision5_hot_window_bound
   , ``PolicyProofs.revision5_refund_is_unexposed
@@ -74,6 +75,7 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_acceptance_retained
   , ``PolicyProofs.revision5_export_window
   , ``PolicyProofs.exhibit_repeated_decisions_keep_no_old_row
+  , ``PolicyProofs.exhibit_an_escape_spends_the_coins_of_its_spend
   ]
 
 private def underLambdas : Expr → Expr

@@ -626,6 +626,9 @@ def State.taken (s : State) (input : Command) : Bool :=
 def State.full (s : State) : Bool :=
   1024 ≤ s.candidates.countP (fun c => c.admitted && s.wall ≤ c.expiry)
 
+/-- The last check of `SPN-27`: the Escape spends exactly the coins of the spend, in any order. -/
+def Command.sameCoins (input : Command) : Bool := input.coins.isPerm input.escapeCoins
+
 def State.ruleSpend (s : State) (input : Command) : Gate :=
   if input.malformed then .malformed
   else if s.retained input then .repeated
@@ -641,6 +644,7 @@ def State.ruleSpend (s : State) (input : Command) : Gate :=
         | some reason => .escapeViolation reason
         | none =>
           if input.escapeAmount * 100 < input.vaultAmount * s.config.coverage then .coverage
+          else if !input.sameCoins then .escapeViolation .consistency
           else if s.resident input then .repeated
           else if input.expiry < s.wall + s.config.hold + s.config.slack then .schedule
           else if s.taken input then .identity

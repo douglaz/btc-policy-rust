@@ -117,6 +117,20 @@ requirements:
     controls:
       - missing-value-verified-as-zero
       - empty-outputs-answered-before-the-signature
+  - id: SPN-27
+    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    status: verified
+    limits: the comparison of the coins is the last check of the clause in the text that follows this commit
+    implementation: lean/PolicyCore/Revision5.lean
+    theorems:
+      - PolicyProofs.revision5_accepted_pair_spends_the_same_coins
+      - PolicyProofs.exhibit_an_escape_spends_the_coins_of_its_spend
+    tests:
+      - crates/policy-ffi/src/rev5.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - escape-of-as-many-other-coins
+      - escape-of-the-same-coins-and-more
   - id: POL-12
     spec_commit: 68e97d806b66107d5bd81ad0313a81645ca94fbc
     status: verified

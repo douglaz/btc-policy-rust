@@ -35,4 +35,26 @@ theorem exhibit_repeated_decisions_keep_no_old_row :
       [("e", true), ("d", true)] := by
   decide
 
+/-- The answer to a Hot spend of the coins `a` and `b` with an Escape of these coins, and how many rows
+the guardian then has. -/
+private def exhibitPair (escapeCoins : List String) : String × Nat :=
+  let admit : Revision5.Command :=
+    { kind := "admit", now := 1000, elapsed := 0, id := "hot", escape := "escape", nonce := "n"
+      carrier := "", signature := "", claim := "", outerStale := false, seen := 1000, peer := none
+      timestamp := 0, pin := 1, expiry := 1300, coins := ["a", "b"], escapeCoins, fee := 0
+      hotCharge := 60, age := 0, size := 0, present := true, escapeAmount := 95, vaultAmount := 100
+      refresh := false, key := "key", oversize := false, malformed := false, subordinated := false
+      early := none, late := none, escapeViolation := none }
+  let armed := (Revision5.step exhibitGuardian { admit with kind := "arm" }).1
+  let ruled := Revision5.step armed admit
+  (ruled.2.code, ruled.1.candidates.length)
+
+/-- Exhibit: an Escape with another coin, one coin more or one coin fewer than its Hot spend is
+refused and leaves no row. The same coins in another order pass. -/
+theorem exhibit_an_escape_spends_the_coins_of_its_spend :
+    [["a", "c"], ["a", "b", "c"], ["a"], ["b", "a"]].map exhibitPair =
+      [("escape:consistency", 0), ("escape:consistency", 0), ("escape:consistency", 0),
+        ("accepted", 1)] := by
+  decide
+
 end PolicyProofs

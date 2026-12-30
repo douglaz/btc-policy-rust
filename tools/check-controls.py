@@ -1306,6 +1306,22 @@ def main() -> int:
             Theorem("revision5_policy_refusal_private"),
         ),
         (
+            "escape-of-as-many-other-coins",
+            "PolicyCore/Revision5.lean",
+            "input.coins.isPerm input.escapeCoins",
+            "input.coins.length == input.escapeCoins.length",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_accepted_pair_spends_the_same_coins"),
+        ),
+        (
+            "escape-of-the-same-coins-and-more",
+            "PolicyCore/Revision5.lean",
+            "input.coins.isPerm input.escapeCoins",
+            "input.coins.all input.escapeCoins.contains",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_accepted_pair_spends_the_same_coins"),
+        ),
+        (
             "similar-request-names-the-pair",
             "PolicyCore/Revision5.lean",
             '    | none => ("", "")\n\n/-- Gates 11 to 14',

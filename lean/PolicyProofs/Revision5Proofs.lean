@@ -703,10 +703,25 @@ theorem revision5_accepted_spend_fits (s : State) (input : Command)
   repeat' split at accepted
   all_goals first
     | contradiction
-    | (rename_i fits _ _ _ _ _ _ _ _ _
+    | (rename_i fits _ _ _ _ _ _ _ _ _ _
        simp_all
        done)
     | (simp_all; omega)
+
+/-- `SPN-27`: a Spend that is accepted, or repeated without the exact bytes of an earlier acceptance,
+has an Escape over exactly its own coins. -/
+theorem revision5_accepted_pair_spends_the_same_coins (s : State) (input : Command)
+    (fresh : s.retained input = false)
+    (ruled : s.ruleSpend input = .accepted ∨ s.ruleSpend input = .repeated) :
+    input.coins.Perm input.escapeCoins := by
+  apply List.isPerm_iff.mp
+  change input.sameCoins = true
+  cases same : input.sameCoins
+  · simp only [State.ruleSpend, fresh, same, Bool.not_false, Bool.false_eq_true, ite_true, ite_false]
+      at ruled
+    repeat' split at ruled
+    all_goals rcases ruled with wrong | wrong <;> cases wrong
+  · rfl
 
 /-- An admission books a charge only for an accepted Hot spend, which then stays within the limit. -/
 theorem revision5_admission_charges (s : State) (input : Command) :

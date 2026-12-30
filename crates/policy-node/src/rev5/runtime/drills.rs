@@ -1426,6 +1426,7 @@ fn select_escape(
         key: "pair".into(),
         id: "hot".into(),
         escape: "escape".into(),
+        coins: outpoints(&spend),
         escape_coins: outpoints(&spend),
         ..runtime.command("admit")
     };
@@ -2664,6 +2665,40 @@ fn live_bitcoind_a_stuck_refresh_and_a_stuck_spend_give_way() {
     let reply = federation.spend(coins[1], NORMAL_PIN, HOT_FEE, 100).0;
     assert!(reply["accepted"].is_object(), "{reply}");
     confirm(&federation.psbt(coins[1], &federation.hot, HOT_FEE).1);
+}
+
+/// The last check of `SPN-27`: a guardian that is asked directly takes no Hot spend with the Escape of
+/// another pair, though the user has signed both.
+#[test]
+fn live_bitcoind_a_hot_spend_with_the_escape_of_another_pair_is_refused() {
+    let Some(core) = live_core() else { return };
+    core.mine(101);
+    let federation = Federation::prepared(core.address.parse().unwrap(), 2, 20);
+    federation.serve();
+    let coins = [(); 2].map(|()| core.fund(&federation.vault.script_pubkey, 0.1));
+    let [one, two] = coins
+        .each_ref()
+        .map(|(txid, vout)| (txid.as_str(), *vout, 10_000_000));
+    core.mine(1);
+    federation.until_ready(20);
+    let ask = |spent, swept| {
+        let (spend, _) = federation.psbt(spent, &federation.hot, HOT_FEE);
+        let (escape, _) = federation.psbt(swept, &federation.escape, ESCAPE_FEE);
+        let fields = json!({"spend": spend, "escape": escape, "pin": NORMAL_PIN});
+        federation.sign("spend", fields, 100)
+    };
+    let pending = |member: usize| {
+        let reply = http(federation.ports[member], "GET", "/pending", b"", 1).unwrap();
+        reply["pending"].as_array().unwrap().len()
+    };
+    let refusal = json!({"code": "PSBT_INCONSISTENT", "check": "escape:psbt_consistency",
+        "detail": "validation failed"});
+    assert_eq!(ask(one, two), json!({"refusal": refusal}));
+    assert_eq!([0, 1].map(pending), [0, 0]);
+    // The same Hot spend passes with its own Escape.
+    let reply = ask(one, one);
+    assert!(reply["accepted"].is_object(), "{reply}");
+    assert_eq!(pending(0), 1);
 }
 
 /// `DUR-37` where Core and the signed fee disagree, since Core judges a fee with the delta that its
