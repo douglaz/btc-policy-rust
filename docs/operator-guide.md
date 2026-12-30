@@ -456,8 +456,10 @@ delivery may already have happened; terminating ingress/watch is NOT proof the t
 - The freeze cannot be undone. The guardians that take it lock down, and the coins go to the escape wallet.
 - It takes back no signature that a guardian has given already, and it needs enough guardians before the
   payment is due. So do it at once. `observed` means that the payment went out.
-- Do it before the saved expiry, or the program refuses the file. Then make a new pair with `spend plan`,
-  sign it, and give `spend submit` the same PIN.
+- Do it before the saved expiry, or the program refuses the file. The payment can have gone out by then, so
+  **check the chain in another way before you make any new request.** If there is still something to freeze,
+  make a fresh pair with `spend plan`, sign it with the current user key, and give `spend submit` the PIN
+  that you chose for duress. The fresh pair may spend the same coins as the payment that you want to stop.
 
 ## 7. Refreshing the vault
 

@@ -538,6 +538,9 @@ fn only_a_request_that_never_left_may_be_sent_again() {
     // The request has expired since, and a saved pair without its end is unfinished.
     let (status, _, err) = desk.freeze(&words);
     assert!(status == 1 && err.contains("has expired"), "{err}");
+    // It is no reason to pay again (`OPR-51`).
+    let check = err.find("checked the chain in another way").expect("the check comes first");
+    assert!(err.find("a fresh pair").is_some_and(|fresh| check < fresh), "{err}");
     let whole = std::fs::read_to_string(&saved).unwrap();
     std::fs::write(&saved, whole.split("  \"expiry\"").next().unwrap()).unwrap();
     let (status, _, err) = desk.freeze(&words);

@@ -87,8 +87,10 @@ Sends a pair that `spend submit --save` kept once more, with its own expiry, und
 now. It shows the pair again and asks you to type SPEND first. The PIN decides what the guardians do.
 This program behaves in the same way for each PIN and cannot tell which one you typed.
 
-Do it before the saved expiry. A file whose expiry is over or missing is refused. Send the pair as a new
-request with `spend submit` then.
+Do it before the saved expiry. A file whose expiry is over or missing is refused. The payment can have gone
+out by then, so make no new request before you have checked the chain in another way. A freeze then needs a
+fresh pair: make it with `spend plan`, sign it with the current user key, and give it to `spend submit` under
+the PIN that you would type here.
 
 An acceptance ends the offer, and a guardian that took the pair before can take it again. If some of the
 guardians are locked down afterwards and others are not, start the next freeze at one that is not, with
@@ -99,6 +101,11 @@ payment of the pair and not for its Escape, so a freeze that works usually ends 
 status 1. Ask each guardian's /healthz for the Lockdown. The offer goes on until the saved expiry at
 most, and a slow endpoint early in the order can use up the time of those after it.
 ";
+
+/// `freeze` after the saved expiry (`OPR-51`, and the second form of `OPS-74`).
+const EXPIRED: &str = "the saved pair has expired, and nothing was sent now. Its payment can have gone out \
+    already: make no new request before you have checked the chain in another way. A freeze then needs a \
+    fresh pair, from spend plan, signed with the current user key, and spend submit under the PIN of the freeze";
 
 /// The arguments after `spend`. Returns the exit status.
 pub fn spend(args: &[OsString], io: &mut Io<'_>) -> u8 {
@@ -316,7 +323,7 @@ fn resend(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         return Err("--request is a pair of another vault. Nothing was sent".into());
     }
     if saved.expiry <= io.clock.wall() {
-        return Err("the saved pair has expired. Send it as a new request with spend submit".into());
+        return Err(EXPIRED.into());
     }
     let pair = (saved.spend.spend.as_bytes(), saved.spend.escape.as_bytes());
     let group = Group::spend(pair.0, pair.1, &live.policy(), Stage::Signed)?;
