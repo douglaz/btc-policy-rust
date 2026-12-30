@@ -697,6 +697,96 @@ fn a_running_guardian_holds_its_keys_in_locked_memory_alone() {
     }
 }
 
+/// `API-26`, `CNF-162`: a guardian with TLS whose callers have several loopback addresses. Member 1 has a
+/// pinned address, and member 2 the one that its host name gives.
+#[test]
+fn a_share_of_the_connections_is_kept_for_the_other_members() {
+    const PAUSE: Duration = Duration::from_secs(3);
+    let script = Script::default();
+    let rpc = backend(Arc::new(move |method, params| {
+        script.answer(method, params)
+    }));
+    let mut federation = Federation::prepared(rpc, 3, SLACK);
+    let port = federation.ports[0];
+    let checked = &federation.members[0].0.checked;
+    let transport = |channel: &Key| {
+        tls::Transport::new(checked.hash, channel, &checked.channel_keys, None).unwrap()
+    };
+    let own = transport(&federation.members[0].0.held.channel);
+    let members = [1, 2].map(|id: usize| transport(&federation.members[id].0.held.channel));
+    let [first, second] = members.map(|member| Arc::clone(&member.peers[0]));
+    let unbound = Arc::clone(&transport(&Key::generate().unwrap()).peers[0]);
+    let runtime = Arc::get_mut(&mut federation.members[0].0).unwrap();
+    runtime.network = Network::Routable {
+        tls: own,
+        arrivals: BTreeSet::from([(Ipv4Addr::LOCALHOST, port).into()]),
+        bearer: None,
+    };
+    let named = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    runtime.manifest.nodes[1].transport_endpoints = named(&["guardian.invalid:9", "127.0.0.2:9"]);
+    runtime.manifest.nodes[2].transport_endpoints = named(&["localhost:9"]);
+    runtime.places = routable_places(&runtime.manifest, 0);
+    federation.serve();
+
+    let arrive = |host: u8| {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        let from = SocketAddr::from(([127, 0, 0, host], 0));
+        socket.bind(&from.into()).unwrap();
+        socket.connect(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into()).unwrap();
+        TcpStream::from(socket)
+    };
+    let secure = |host: u8, client: &Arc<ClientConfig>| {
+        let address = Ipv4Addr::LOCALHOST.into();
+        let mut stream = arrive(host);
+        let mut session = ClientConnection::new(Arc::clone(client), address).unwrap();
+        session.complete_io(&mut stream).ok()?;
+        Some(StreamOwned::new(session, stream))
+    };
+    let relayed = |host: u8, client: &Arc<ClientConfig>| {
+        let reply = http::post(&mut secure(host, client)?, "x", "/channel", false, b"{}", || {});
+        reply.map(|(status, _)| status)
+    };
+    // How long the guardian keeps a caller that says nothing.
+    let silent = |host: u8| {
+        let (start, mut stream) = (Instant::now(), arrive(host));
+        assert!(!stream.read(&mut [0; 1]).is_ok_and(|size| size > 0));
+        start.elapsed()
+    };
+
+    // The five seconds run from the arrival, for a caller that starts no handshake and for one whose
+    // handshake takes a part of them.
+    thread::scope(|scope| {
+        scope.spawn(|| assert!((NET_TIMEOUT - PAUSE..NET_TIMEOUT + PAUSE).contains(&silent(9))));
+        let start = Instant::now();
+        let mut stream = arrive(9);
+        thread::sleep(PAUSE);
+        let address = Ipv4Addr::LOCALHOST.into();
+        let mut session = ClientConnection::new(Arc::clone(&unbound), address).unwrap();
+        session.complete_io(&mut stream).unwrap();
+        let mut stream = StreamOwned::new(session, stream);
+        stream.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        let mut reply = [0; 12];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 408");
+        assert!(start.elapsed() < NET_TIMEOUT + PAUSE);
+    });
+
+    let places = &federation.members[0].0.places;
+    let hold = |host: u8| places.assign([127, 0, 0, host].into());
+    let _crowd: Vec<_> = (0..96).map(|_| hold(9).unwrap()).collect();
+    assert!(silent(9) < PAUSE, "an arrival without a place is closed at once");
+    assert_eq!(relayed(9, &first), None);
+    until(10, "the address of a member's host name", || hold(1).map(drop));
+    assert_eq!((relayed(2, &first), relayed(1, &second)), (Some(400), Some(400)));
+    // 32 places for two members are 16 for each.
+    let whole: Vec<_> = std::iter::from_fn(|| hold(2)).collect();
+    assert_eq!(whole.len(), 16);
+    assert!(silent(2) < PAUSE);
+    assert_eq!(relayed(1, &second), Some(400));
+    // The address is a place and no authority.
+    assert_eq!(relayed(1, &unbound), None);
+}
+
 thread_local! {
     static BEFORE_LATCH_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }

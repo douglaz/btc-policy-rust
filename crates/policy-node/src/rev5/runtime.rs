@@ -1,5 +1,5 @@
 use super::http::{self, Reply, Route};
-use super::transport::{self, DeadlineSocket, Permit, Permits, Trouble, NET_TIMEOUT};
+use super::transport::{self, DeadlineSocket, Permit, Permits, Places, Trouble, NET_TIMEOUT};
 use super::{fail, log, Held, Result as StartResult};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use policy_btc::chain::{Anchor, Cache, ChainSync, VaultSpend};
@@ -685,6 +685,7 @@ struct Runtime {
     manifest: Manifest,
     checked: CheckedManifest,
     network: Network,
+    places: Places,
     operator: Option<Operator>,
     poisoned: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
@@ -1699,6 +1700,19 @@ impl Runtime {
             });
     }
 
+    /// `API-26`: each host name of a peer is tried once at the start, on a thread of its own, so that a
+    /// name that gives nothing delays nothing.
+    fn look_up(&self, peer: u16) {
+        if let Network::Routable { .. } = self.network {
+            for endpoint in &self.manifest.nodes[usize::from(peer)].transport_endpoints {
+                let deadline = Instant::now() + NET_TIMEOUT;
+                if let Ok(found) = transport::resolve(endpoint, deadline, || self.poisoned()) {
+                    self.places.learn(peer, endpoint, &found);
+                }
+            }
+        }
+    }
+
     fn deliver(
         &self,
         peer: u16,
@@ -1723,6 +1737,7 @@ impl Runtime {
             let Ok(addresses) = transport::resolve(endpoint, deadline, || self.poisoned()) else {
                 continue;
             };
+            self.places.learn(peer, endpoint, &addresses);
             for addr in addresses {
                 let answer = (|| {
                     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None).ok()?;
@@ -2292,6 +2307,11 @@ fn converse<S: Read + Write>(
     Some(session.delivery(http::post(stream, endpoint, "/export", false, &body, || {})))
 }
 
+fn routable_places(manifest: &Manifest, local: u16) -> Places {
+    let others = manifest.nodes.iter().filter(|node| node.node_id != local);
+    Places::routable(others.map(|node| (node.node_id, &node.transport_endpoints[..])))
+}
+
 fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
     let Ready {
         listener,
@@ -2310,6 +2330,10 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         workers,
     } = ready;
     let links = manifest.nodes.iter().map(|_| Link::default()).collect();
+    let places = match &network {
+        Network::Loopback(_) => Places::loopback(),
+        Network::Routable { .. } => routable_places(&manifest, local),
+    };
     let runtime = Arc::new(Runtime {
         sign_permits: Permits::new(2),
         sign_timeout,
@@ -2321,6 +2345,7 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         manifest,
         checked,
         network,
+        places,
         operator,
         poisoned: Arc::clone(&state.poisoned),
         locked: Arc::clone(&state.locked),
@@ -2391,6 +2416,7 @@ impl Workers {
             .map(|member| member.node_id)
             .filter(|id| *id != local)
         {
+            workers.add("names", end, move |runtime| runtime.look_up(peer))?;
             workers.add("peer", end, move |runtime| loop {
                 if runtime.send_pass(peer) {
                     runtime.await_work(peer);
@@ -2445,26 +2471,26 @@ fn run(runtime: Arc<Runtime>, listener: &TcpListener) -> Result<String> {
         hex::encode(runtime.held.channel.public_key()),
         runtime.manifest.manifest_hash
     ));
-    let connections = Permits::new(128);
     let mut trouble = Trouble::default();
     loop {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
+        let (stream, source) = match listener.accept() {
+            Ok(arrival) => arrival,
             Err(err) => {
                 trouble.wait("accepting a connection", &err);
                 continue;
             }
         };
-        let Some(permit) = connections.try_take() else {
+        let arrived = Instant::now();
+        let Some(place) = runtime.places.assign(source.ip()) else {
             continue;
         };
         let runtime = Arc::clone(&runtime);
         let served = thread::Builder::new().spawn(move || {
             // A handler that panics on a broken policy state gives its place back too.
-            let _permit = permit;
+            let _place = place;
             match &runtime.network {
                 Network::Loopback(_) => {
-                    let _ = http::serve_plain(stream, &runtime);
+                    let _ = http::serve_plain(stream, arrived, &runtime);
                 }
                 Network::Routable {
                     tls,
@@ -2478,6 +2504,7 @@ fn run(runtime: Arc<Runtime>, listener: &TcpListener) -> Result<String> {
                         if let Ok(connection) = ServerConnection::new(tls.server.clone()) {
                             let _ = http::serve_tls(
                                 stream,
+                                arrived,
                                 connection,
                                 |conn| http::Admission {
                                     caller: conn

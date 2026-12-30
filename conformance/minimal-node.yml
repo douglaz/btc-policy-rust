@@ -357,3 +357,14 @@ requirements:
     controls:
       - parent-outlives-the-bundle
       - running-keys-in-pages-that-can-be-swapped
+  - id: API-26
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    implementation: crates/policy-node/src/rev5/transport.rs
+    tests:
+      - crates/policy-node/src/rev5/transport.rs
+      - crates/policy-node/src/rev5/http.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - share-assigned-after-the-handshake
+      - headers-have-their-own-five-seconds

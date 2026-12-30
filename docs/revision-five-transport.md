@@ -51,13 +51,26 @@ reply.
 
 | Limit | Reply past the limit |
 | --- | --- |
-| 5 seconds for the TLS handshake and the headers together | 408, or a closed connection before the handshake ends |
+| 128 connections at once on all routes, 96 of them for everybody on a routable listener | closed at once |
+| 5 seconds from the arrival for the TLS handshake and the headers together | 408, or a closed connection before the handshake ends |
 | 5 seconds for the body | 408 on `/sign`, 429 with a one-second retry on `/channel` |
 | 1048576 body bytes on `/sign` | 413 |
 | `max_msg_bytes` on `/channel` | 400 `OVERSIZED_BODY` |
 | 2 concurrent `/sign` requests, refreshes included | 429 |
 | 64 concurrent `/channel` requests | 429 with a one-second retry |
 | 1 concurrent `/pending` request | 429 |
+
+A routable guardian keeps 32 of its 128 places for the other members, in equal parts. It chooses the place when
+a connection arrives, by its source address alone. So strangers who hold every common place cannot keep the
+members from relaying. A member's address is the IP address of an endpoint that the manifest pins for it, or what
+the endpoint's host name gave the last time this guardian resolved it, at its start or to dial. Two things follow:
+
+- A member that dials from another address, behind address translation or from a second interface, has only the
+  common places. So has the coordinator. Pin the address that a member really dials from.
+- The address gives a place and no authority. The certificate still decides what a caller may do.
+
+The share does not help when the traffic fills the host's own accept queue or its link. A loopback guardian has no
+share, because every caller there has one address.
 
 A shortage of file descriptors or threads costs connections, not the guardian: it
 waits a moment, warns at most once a minute and goes on. Lockdown still comes on

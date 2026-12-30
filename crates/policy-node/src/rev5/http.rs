@@ -292,8 +292,12 @@ fn exchange<R: Read>(
     })
 }
 
-pub fn serve_plain(stream: TcpStream, service: &impl Service) -> io::Result<()> {
-    let mut stream = DeadlineSocket::new(stream, Instant::now() + NET_TIMEOUT)?;
+pub fn serve_plain(
+    stream: TcpStream,
+    arrived: Instant,
+    service: &impl Service,
+) -> io::Result<()> {
+    let mut stream = DeadlineSocket::new(stream, arrived + NET_TIMEOUT)?;
     let mut reader = Wiped(&mut stream, io::Cursor::default());
     if let Some(reply) = exchange(&mut reader, None, service, |stream| stream.renew()) {
         stream.renew();
@@ -305,12 +309,13 @@ pub fn serve_plain(stream: TcpStream, service: &impl Service) -> io::Result<()> 
 
 pub fn serve_tls<'a>(
     stream: TcpStream,
+    arrived: Instant,
     mut tls: ServerConnection,
     authenticate: impl FnOnce(&ServerConnection) -> Admission<'a>,
     service: &impl Service,
 ) -> io::Result<()> {
-    // One deadline covers the handshake and the headers.
-    let mut socket = DeadlineSocket::new(stream, Instant::now() + NET_TIMEOUT)?;
+    // One deadline, from the arrival, covers the handshake and the headers (`API-26`).
+    let mut socket = DeadlineSocket::new(stream, arrived + NET_TIMEOUT)?;
     tls.complete_io(&mut socket)?;
     if tls.is_handshaking() {
         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -552,7 +557,7 @@ mod tests {
                 .write_all((head.to_owned() + body).as_bytes())
                 .unwrap();
             let started = Instant::now();
-            serve_plain(listener.accept().unwrap().0, &Stub).unwrap();
+            serve_plain(listener.accept().unwrap().0, started, &Stub).unwrap();
             let mut reply = String::new();
             client.read_to_string(&mut reply).unwrap();
             assert!(started.elapsed() < NET_TIMEOUT);

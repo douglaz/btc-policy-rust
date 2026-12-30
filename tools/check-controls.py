@@ -122,6 +122,22 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::a_running_guardian_holds_its_keys_in_locked_memory_alone",
     ),
     (
+        "share-assigned-after-the-handshake",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "        let Some(place) = runtime.places.assign(source.ip()) else {\n            continue;\n        };\n",
+        "        let place = runtime.places.assign(source.ip());\n",
+        "rev5::runtime::drills::a_share_of_the_connections_is_kept_for_the_other_members",
+    ),
+    (
+        "headers-have-their-own-five-seconds",
+        "policy-node",
+        "policy-node/src/rev5/http.rs",
+        "    tls.complete_io(&mut socket)?;\n",
+        "    tls.complete_io(&mut socket)?;\n    socket.renew();\n",
+        "rev5::runtime::drills::a_share_of_the_connections_is_kept_for_the_other_members",
+    ),
+    (
         "lockdown-drops-a-peers-copy",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
