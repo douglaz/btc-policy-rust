@@ -147,19 +147,19 @@ fn indexed(directory: &Path) -> Result<bool, String> {
     Ok(index.files.contains_key(WALLET_POLICY))
 }
 
-/// The file of a sealed set, checked against the set's descriptor. Nothing if the set has none. A set whose index
-/// names a file that is not there has lost it (`CNF-187`). `cold` is Recovery's reader, which an index that cannot
-/// be read does not stop.
+/// The file of a sealed set, checked against the set's descriptor. Nothing if the set has none. The index must
+/// name the file exactly when it is there (`CNF-187`). `cold` is Recovery's reader: only a file that the index
+/// names and the set has lost stops it.
 pub fn read_policy(directory: &Path, vault: &Vault, mainnet: bool, cold: bool) -> Result<Option<Vec<Account>>, String> {
-    match directory.join(WALLET_POLICY).symlink_metadata() {
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let lost = indexed(directory).or_else(|reason| if cold { Ok(false) } else { Err(reason) })?;
-            return if lost {
-                Err(format!("{WALLET_POLICY}: missing from the sealed set. Restore it from another copy of the set"))
-            } else {
-                Ok(None)
-            };
+    let there = directory.join(WALLET_POLICY).symlink_metadata();
+    let there = !there.is_err_and(|error| error.kind() == ErrorKind::NotFound);
+    match indexed(directory) {
+        Ok(true) if !there => {
+            return Err(format!("{WALLET_POLICY}: missing from the sealed set. Restore it from another copy of the set"));
         }
+        Ok(false) if there && !cold => return Err(format!("{WALLET_POLICY}: backup-index.json does not name it")),
+        Err(reason) if !cold => return Err(reason),
+        _ if !there => return Ok(None),
         _ => (),
     }
     let accounts = check_policy(&read_artifact(directory, WALLET_POLICY)?, vault, mainnet);

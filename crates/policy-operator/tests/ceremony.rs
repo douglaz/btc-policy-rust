@@ -342,7 +342,7 @@ fn the_published_vaults_seal_the_published_wallet_policies() {
         ceremony.refuses_change(|spec| spec["recovery_xpubs"] = json!([]), "wallet_policy false refuses recovery_xpubs");
         ceremony.refuses_change(
             |spec| spec["guardians"][1]["parent_pubkey"] = vector["guardians"][1]["parent_pubkey"].clone(),
-            "wallet_policy false refuses parent_pubkey",
+            "wallet_policy false refuses guardians 1: parent_pubkey",
         );
     }
 }
@@ -376,7 +376,20 @@ fn a_half_given_option_and_a_key_out_of_place_are_refused() {
     let remove = |spec: &mut Value, name: &str| drop(spec.as_object_mut().unwrap().remove(name).unwrap());
     ceremony.refuses_change(|spec| remove(spec, "user_xpub"), "wallet_policy true requires user_xpub");
     ceremony.refuses_change(|spec| remove(spec, "recovery_xpubs"), "wallet_policy true requires recovery_xpubs");
-    ceremony.refuses_change(|spec| remove(&mut spec["guardians"][1], "parent_pubkey"), "true requires parent_pubkey");
+    ceremony.refuses_change(|spec| remove(&mut spec["guardians"][1], "parent_pubkey"), "true requires guardians 1: parent_pubkey");
+    // The place is the input's, whatever the order of the keys.
+    for turned in [false, true] {
+        ceremony.refuses_change(
+            |spec| {
+                let guardians = spec["guardians"].as_array_mut().unwrap();
+                if turned {
+                    guardians.reverse();
+                }
+                guardians[0]["parent_pubkey"] = guardians[1]["parent_pubkey"].clone();
+            },
+            "guardians 0: parent_pubkey: its /0/0 child",
+        );
+    }
     ceremony.refuses_change(|spec| drop(spec["recovery_xpubs"].as_array_mut().unwrap().pop()), "three keys");
     ceremony.refuses_change(|spec| spec["user_pubkey"] = vector["user"]["pubkey"].clone(), "true refuses user_pubkey");
     ceremony.refuses_change(|spec| spec["recovery_pubkeys"] = json!([]), "true refuses recovery_pubkeys");
@@ -530,6 +543,16 @@ fn a_changed_wallet_policy_is_refused_and_binds_no_other_command() {
     fs::write(&path, format!("{whole:<16385}")).unwrap();
     assert!(lost(false).unwrap_err().contains("backup-index.json: artifact exceeds"));
     assert_eq!(lost(true), Ok(false));
+    // The file without its index entry, and beside an index that cannot be read.
+    fs::write(sealed.join(WALLET_POLICY), text).unwrap();
+    assert!(verify(&sealed).unwrap_err().contains("backup-index.json: artifact exceeds"));
+    assert_eq!(lost(true), Ok(true));
+    let mut index: Value = serde_json::from_str(&whole).unwrap();
+    index["files"].as_object_mut().unwrap().remove(WALLET_POLICY).unwrap();
+    fs::write(&path, index.to_string()).unwrap();
+    assert!(verify(&sealed).unwrap_err().contains("backup-index.json does not name it"));
+    assert_eq!(lost(true), Ok(true));
+    fs::remove_file(sealed.join(WALLET_POLICY)).unwrap();
     fs::write(&path, whole).unwrap();
     let mut index: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     index["files"].as_object_mut().unwrap().remove(WALLET_POLICY).unwrap();

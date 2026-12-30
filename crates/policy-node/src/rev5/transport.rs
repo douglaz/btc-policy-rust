@@ -160,7 +160,7 @@ impl Places {
 }
 
 /// An endpoint without its port.
-fn host(endpoint: &str) -> &str {
+pub fn host(endpoint: &str) -> &str {
     endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host)
 }
 

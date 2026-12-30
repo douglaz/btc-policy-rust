@@ -41,7 +41,7 @@ pub fn descriptor_checksum(desc: &str) -> Result<String, BtcError> {
     for ch in desc.chars() {
         let pos = INPUT_CHARSET
             .find(ch)
-            .ok_or_else(|| BtcError::Protocol(format!("invalid descriptor character: {ch:?}")))?
+            .ok_or_else(|| BtcError::Protocol("invalid descriptor character".into()))?
             as u64;
         c = desc_polymod(c, pos & 31);
         cls = cls * 3 + (pos >> 5);

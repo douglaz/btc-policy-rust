@@ -200,14 +200,16 @@ impl Spec {
     /// `MAN-47`: the option is taken whole or not at all. With it, the definite keys are derived here.
     fn option(&mut self) -> Result<(), String> {
         let (taken, mainnet) = (self.wallet_policy, self.network == "bitcoin");
-        let parents = self.guardians.iter().map(|member| member.parent_pubkey.is_some());
         let members = [
             ("user_xpub", self.user_xpub.is_some(), taken),
             ("recovery_xpubs", self.recovery_xpubs.is_some(), taken),
             ("user_pubkey", self.user_pubkey.is_some(), !taken),
             ("recovery_pubkeys", self.recovery_pubkeys.is_some(), !taken),
         ];
-        let parents = parents.map(|given| ("parent_pubkey", given, taken));
+        let members = members.map(|(name, given, wanted)| (name.to_owned(), given, wanted));
+        let parents = self.guardians.iter().map(|member| {
+            (format!("guardians {}: parent_pubkey", member.place), member.parent_pubkey.is_some(), taken)
+        });
         for (name, given, wanted) in members.into_iter().chain(parents) {
             if given != wanted {
                 let fault = if given { "refuses" } else { "requires" };

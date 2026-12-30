@@ -157,8 +157,8 @@ RUST_CONTROLS = [
         "lost-wallet-policy-read-as-none",
         "policy-operator",
         "policy-fed/src/rev5/wallet_policy.rs",
-        "            return if lost {",
-        "            return if lost && false {",
+        "        Ok(true) if !there => {",
+        "        Ok(true) if !there && false => {",
         "ceremony.rs::a_changed_wallet_policy_is_refused_and_binds_no_other_command",
     ),
     (

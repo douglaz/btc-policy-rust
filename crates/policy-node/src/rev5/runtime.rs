@@ -1704,7 +1704,11 @@ impl Runtime {
     /// name that gives nothing delays nothing.
     fn look_up(&self, peer: u16) {
         if let Network::Routable { .. } = self.network {
+            let mut names = BTreeSet::new();
             for endpoint in &self.manifest.nodes[usize::from(peer)].transport_endpoints {
+                if !names.insert(transport::host(endpoint)) {
+                    continue;
+                }
                 let deadline = Instant::now() + NET_TIMEOUT;
                 if let Ok(found) = transport::resolve(endpoint, deadline, || self.poisoned()) {
                     self.places.learn(peer, endpoint, &found);
