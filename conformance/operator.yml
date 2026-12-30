@@ -13,6 +13,7 @@ requirements:
       - crates/policy-operator/tests/watch.rs
     controls:
       - operator-uses-the-guardians-framing
+      - operator-takes-a-reply-without-a-length
       - operator-takes-bytes-past-the-declared-length
   - id: OPR-82
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f

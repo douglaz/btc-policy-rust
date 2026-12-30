@@ -690,7 +690,7 @@ impl Drop for Received {
 }
 
 /// Read one raw reply, its headers included, into a buffer of one byte more than the cap (`OPR-50`).
-/// It ends with the bytes that its one content-length declares, or else at the end of the stream. The
+/// It ends with the bytes that its one content-length declares, and without one it is no reply. The
 /// backend can hold a finished connection open, so this side closes it.
 fn read_operator_reply(
     mut stream: Timed,
@@ -749,7 +749,8 @@ fn read_operator_reply(
     let body = &raw[head + 4..];
     match content_length(&raw[..head]).map_err(framing)? {
         Some(length) if length > body.len() => Err(lost()),
-        _ => {
+        None => Err(framing("no RPC content length")),
+        Some(_) => {
             received.fetch_add(end as u64, Ordering::Relaxed);
             rpc_result(status, body, Some(REQUEST_ID))
         }
@@ -1069,7 +1070,7 @@ mod tests {
         }
         assert!(started.elapsed() < PATIENCE, "no reply waits for its deadline");
 
-        // Without one good content-length only the end of the stream completes a reply.
+        // Without one good content-length no reply is whole, and only the end of the stream says so.
         let short = head(format!("Content-Length: {}", size + 1)) + body;
         let twice = head(format!("Content-Length: {size}\r\ncontent-length: {size}")) + body;
         let signed = head(format!("Content-Length: +{size}")) + body;
@@ -1083,10 +1084,9 @@ mod tests {
             assert!(ask(&held).is_err_and(|error| error.unanswered()), "{reply}");
             let ended = ask(&backend(&[reply], false));
             let right = match ended {
-                Ok(_) => reply == &none,
                 Err(BtcError::Network(_)) => reply == &short,
                 Err(BtcError::Framing { status, .. }) => status == Some(if reply == &interim { 100 } else { 200 }),
-                Err(_) => false,
+                _ => false,
             };
             assert!(right, "{reply}");
         }

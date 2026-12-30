@@ -483,6 +483,14 @@ RUST_CONTROLS = [
         "tests::an_operator_reply_ends_at_its_one_content_length_or_with_the_stream",
     ),
     (
+        "operator-takes-a-reply-without-a-length",
+        "policy-btc",
+        "policy-btc/src/lib.rs",
+        'None => Err(framing("no RPC content length")),',
+        "None => rpc_result(status, body, Some(REQUEST_ID)),",
+        "tests::an_operator_reply_ends_at_its_one_content_length_or_with_the_stream",
+    ),
+    (
         "returned-tip-accepts-the-abandoned-fork",
         "policy-btc",
         "policy-btc/src/chain.rs",
