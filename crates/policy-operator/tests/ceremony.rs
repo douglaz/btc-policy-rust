@@ -8,9 +8,10 @@ use policy_operator::funding::deposit_address;
 use policy_operator::rev5::{assemble, check_backup, seal};
 use serde_json::{json, Value};
 use std::fs::{self, Permissions};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const EXACT: u64 = 9_007_199_254_740_991;
 const OPERATOR_KEY: &str = "86c329d533c54843354039bb4806ed65d9ba29b4378b2601758e34ea61c634f9";
@@ -118,10 +119,40 @@ impl Ceremony {
         self
     }
 
+    fn mainnet(mut self) -> Self {
+        for place in ["/escape_descriptor", "/hot_allowlist/0"] {
+            let descriptor = self.spec.pointer_mut(place).unwrap();
+            *descriptor = json!(on_mainnet(descriptor.as_str().unwrap()));
+        }
+        self.spec["network"] = json!("bitcoin");
+        self
+    }
+
+    /// Run the program's `ceremony assemble` under this umask and with this standard input.
+    fn run_assemble(&self, umask: &str, flags: &[&str], typed: &str, out: &Path) -> (Option<i32>, String, String) {
+        let input = self.root.join("run.json");
+        fs::write(&input, self.spec.to_string()).unwrap();
+        let mut run = Command::new("sh")
+            .args(["-c", "umask \"$1\"; shift; exec \"$@\"", "sh", umask])
+            .args([env!("CARGO_BIN_EXE_btc-policy-operator-rs"), "ceremony", "assemble", "--spec"])
+            .args([&input, Path::new("--out"), out])
+            .args(flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A program that ends before it asks leaves a closed pipe.
+        let _ = run.stdin.take().unwrap().write_all(typed.as_bytes());
+        let output = run.wait_with_output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (output.status.code(), text(output.stdout), text(output.stderr))
+    }
+
     fn assemble(&self, spec: &str, name: &str) -> Result<PathBuf, String> {
         let (input, out) = (self.root.join("input.json"), self.root.join(name));
         fs::write(&input, spec).unwrap();
-        assemble(&input, &out, false).map(|()| out)
+        assemble(&input, &out, false, |_| Ok(())).map(|()| out)
     }
 
     fn endorse(&self, assembly: &Path) {
@@ -260,13 +291,8 @@ fn on_mainnet(descriptor: &str) -> String {
 
 #[test]
 fn receive_and_balance_take_only_a_live_vault() {
-    let mut ceremony = Ceremony::new();
     // A mainnet set, because the older commands refuse one.
-    for place in ["/escape_descriptor", "/hot_allowlist/0"] {
-        let descriptor = ceremony.spec.pointer_mut(place).unwrap();
-        *descriptor = json!(on_mainnet(descriptor.as_str().unwrap()));
-    }
-    ceremony.spec["network"] = json!("bitcoin");
+    let ceremony = Ceremony::new().mainnet();
     let sealed = ceremony.sealed("vault");
     let folder = sealed.to_str().unwrap();
     // Nothing listens at the backend's address, and there is no cookie file.
@@ -700,7 +726,7 @@ fn ceremony_json_follows_the_strict_profile() {
     ceremony.refuses_change(|spec| spec["policy"]["note"] = json!(1), "unknown field");
     let input = ceremony.root.join("bytes.json");
     fs::write(&input, [b"{\"network\":\"", &[0xff][..], b"\"}"].concat()).unwrap();
-    let refused = assemble(&input, &ceremony.root.join("bytes"), false).unwrap_err();
+    let refused = assemble(&input, &ceremony.root.join("bytes"), false, |_| Ok(())).unwrap_err();
     assert_eq!(refused, "artifact is not UTF-8");
     // The flag is for a filesystem without modes. A folder that others can write to stays refused.
     fs::write(&input, &spec).unwrap();
@@ -708,15 +734,10 @@ fn ceremony_json_follows_the_strict_profile() {
     fs::create_dir(&shared).unwrap();
     for (mode, status) in [(0o770, 1), (0o700, 0)] {
         fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
-            .args(["ceremony", "assemble", "--allow-shared-parent", "--spec"])
-            .arg(&input)
-            .arg("--out")
-            .arg(shared.join("out"))
-            .output()
-            .unwrap();
-        assert_eq!((output.status.code(), shared.join("out").exists()), (Some(status), status == 0));
-        assert!(!String::from_utf8(output.stdout).unwrap().contains("override"));
+        let out = shared.join("out");
+        let (code, report, _) = ceremony.run_assemble("077", &["--allow-shared-parent"], "yes\n", &out);
+        assert_eq!((code, out.exists()), (Some(status), status == 0));
+        assert!(!report.contains("override"));
     }
 }
 
@@ -938,11 +959,40 @@ fn the_backup_index_is_closed() {
     assert!(found.contains("descriptor-backup.json: duplicate name"));
 }
 
+/// `OPR-78` and `OPR-79`: the lock is shown in its three forms and confirmed before anything is written.
+/// On mainnet a lock below the default takes its own value, and the folder keeps the record.
+#[test]
+fn the_operator_confirms_the_recovery_timelock() {
+    let (mut long, mut short) = (Ceremony::new().mainnet(), Ceremony::new().mainnet());
+    long.spec["recovery_timelock"] = json!(4_224_679);
+    short.spec["recovery_timelock"] = json!(0x0040_0000 | 15_188);
+    let record = "timelock-confirmation.txt";
+    for (ceremony, lock, answer) in [
+        (&Ceremony::new(), "0.02 days (2048 s, 4 units of 512 seconds, raw value 4194308)", "yes"),
+        (&long, "180.00 days (15552000 s, 30375 units of 512 seconds, raw value 4224679)", "yes"),
+        (&short, "90.00 days (7776256 s, 15188 units of 512 seconds, raw value 4209492)", "90.00 days"),
+    ] {
+        let out = ceremony.root.join("out");
+        for wrong in ["", answer, "y\n", if answer == "yes" { "90.00 days\n" } else { "yes\n" }] {
+            let (code, report, asked) = ceremony.run_assemble("077", &[], wrong, &out);
+            assert_eq!((code, report.as_str(), out.exists()), (Some(1), "", false), "{wrong:?}");
+            assert!(asked.contains(lock) && asked.contains("earliest maturity for coins confirmed now: 2"));
+            assert_eq!(asked.contains("below the default"), !lock.starts_with("180"));
+        }
+        let (code, report, _) = ceremony.run_assemble("077", &[], &format!("{answer}\n"), &out);
+        assert_eq!(code, Some(0));
+        for part in [lock, "turns duress into theft", "duress_delay_secs 0 is a ceiling", "earlier than 0 s after"] {
+            assert!(report.contains(part), "{part}: {report}");
+        }
+        assert_eq!(out.join(record).exists(), answer != "yes");
+    }
+    let kept = fs::read_to_string(short.root.join("out").join(record)).unwrap();
+    assert!(kept.contains("typed: 90.00 days\n") && kept.contains("raw value 4209492"), "{kept}");
+}
+
 #[test]
 fn ceremony_output_is_owner_only_under_any_umask() {
     let ceremony = Ceremony::new();
-    let input = ceremony.root.join("input.json");
-    fs::write(&input, ceremony.spec.to_string()).unwrap();
     let run = |umask: &str, args: &[&str]| {
         let status = Command::new("sh")
             .args(["-c", "umask \"$1\"; shift; exec \"$@\"", "sh", umask])
@@ -956,11 +1006,7 @@ fn ceremony_output_is_owner_only_under_any_umask() {
     for umask in ["000", "0777"] {
         let assembly = ceremony.root.join(format!("assembly-{umask}"));
         let folder = assembly.to_str().unwrap();
-        let input = input.to_str().unwrap();
-        run(
-            umask,
-            &["ceremony", "assemble", "--spec", input, "--out", folder],
-        );
+        assert_eq!(ceremony.run_assemble(umask, &[], "yes\n", &assembly).0, Some(0), "{umask}");
         let assembled = names(&assembly);
         ceremony.endorse(&assembly);
         run(umask, &["ceremony", "seal", "--assembly", folder]);

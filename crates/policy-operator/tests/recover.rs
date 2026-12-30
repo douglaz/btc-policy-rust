@@ -83,7 +83,7 @@ fn sealed(folder: &Path, guardians: &[TcpListener], recovery: &[Key]) -> PathBuf
     });
     let (input, out) = (folder.join("input.json"), folder.join("vault"));
     fs::write(&input, spec.to_string()).unwrap();
-    assemble(&input, &out, false).unwrap();
+    assemble(&input, &out, false, |_| Ok(())).unwrap();
     let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
     let manifest: Manifest = serde_json::from_str(&manifest).unwrap();
     for (node, key) in manifest.nodes.iter().zip(&members) {

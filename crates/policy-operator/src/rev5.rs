@@ -1,4 +1,5 @@
 use crate::independence;
+use crate::timelock::{advice, Timelock};
 use policy_btc::rev5::{canonical_destination, vault_descriptor};
 use policy_crypto::rev5::{random, Key};
 use policy_crypto::sha256;
@@ -377,7 +378,14 @@ pub(crate) fn publish(directory: &Path, files: Vec<(String, String)>) -> Result<
     Ok(header)
 }
 
-pub fn assemble(path: &Path, out: &Path, allow_shared: bool) -> Result<(), String> {
+/// Write the assembly folder of a ceremony input. `confirm` takes the Operator's confirmation of the
+/// recovery timelock, and nothing is written before it.
+pub fn assemble(
+    path: &Path,
+    out: &Path,
+    allow_shared: bool,
+    confirm: impl FnOnce(&Timelock) -> Result<(), String>,
+) -> Result<(), String> {
     let shared = public_namespace(
         out.parent()
             .filter(|value| !value.as_os_str().is_empty())
@@ -395,14 +403,22 @@ pub fn assemble(path: &Path, out: &Path, allow_shared: bool) -> Result<(), Strin
     files.push(("independence.txt".into(), independence));
     files.extend(spec.templates(&manifest, "unsigned.toml")?);
     files.push(("ceremony.json".into(), text));
+    let lock = Timelock::new(&manifest.network, manifest.recovery_timelock);
+    if out.symlink_metadata().is_ok() {
+        return Err(format!("{} exists already", out.display()));
+    }
+    confirm(&lock)?;
+    files.extend(lock.record());
     tell_shared(shared)?;
     publish(out, files)?;
     let report = format!(
-        "manifest_hash {}\nwallet_id {}\nassembled {} unsigned templates in {}\n",
+        "manifest_hash {}\nwallet_id {}\nassembled {} unsigned templates in {}\n{}{}",
         manifest.manifest_hash,
         manifest.wallet_id,
         manifest.n,
-        out.display()
+        out.display(),
+        advice(&spec.config(&manifest, 0)?),
+        lock.describe()
     );
     tell(std::io::stdout(), &report).map_err(|error| format!("{error}. The files were written"))
 }
@@ -663,7 +679,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(spec).unwrap()).unwrap();
         listed["guardians"][0] = values(&listed["guardians"][0].to_string());
         fs::write(spec, listed.to_string()).unwrap();
-        let refused = assemble(spec, &sealed.with_file_name("other"), false).unwrap_err();
+        let refused = assemble(spec, &sealed.with_file_name("other"), false, |_| Ok(())).unwrap_err();
         assert!(refused.contains("expected an object"));
     }
 
@@ -735,7 +751,7 @@ mod tests {
         });
         let path = root.0.join("spec.json");
         fs::write(&path, spec.to_string()).unwrap();
-        assemble(&path, &assembly, false).unwrap();
+        assemble(&path, &assembly, false, |_| Ok(())).unwrap();
         let manifest: Manifest =
             serde_json::from_str(&fs::read_to_string(assembly.join("manifest.json")).unwrap())
                 .unwrap();

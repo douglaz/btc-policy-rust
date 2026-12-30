@@ -1,4 +1,4 @@
-//! The two things that a person types (`OPR-6`, `OPR-7`, `OPR-44`): the word that authorizes and the
+//! The things that a person types (`OPR-6`, `OPR-7`, `OPR-44`): the line that confirms and the
 //! PIN. Both come straight from the descriptor, one byte at a time, into locked memory.
 
 use crate::recover::{say, Stop};
@@ -11,7 +11,6 @@ use zeroize::Zeroize;
 
 /// The longest PIN in bytes (`WIR-16`).
 const LONGEST: usize = 64;
-const WORD: &[u8] = b"SPEND";
 
 /// One line. It has room for the byte after the longest one, which must be the end.
 struct Line {
@@ -73,12 +72,21 @@ fn line(input: BorrowedFd<'_>, cap: usize) -> Result<(Locked<Line>, End), String
     }
 }
 
-/// Ask for the one word that authorizes. Nothing else does, and neither does the end of the input.
+/// Whether the next line is exactly this text. The end of the input confirms nothing.
+pub(crate) fn typed(input: BorrowedFd<'_>, text: &str) -> bool {
+    matches!(
+        line(input, text.len().min(LONGEST)),
+        Ok((line, End::Newline)) if &line.bytes[..line.size] == text.as_bytes()
+    )
+}
+
+/// Ask for the one word that authorizes. Nothing else does.
 pub(crate) fn confirm(input: BorrowedFd<'_>, err: &mut dyn Write) -> Result<(), Stop> {
     say(err, "Type SPEND to authorize:")?;
-    match line(input, WORD.len()) {
-        Ok((line, End::Newline)) if &line.bytes[..line.size] == WORD => Ok(()),
-        _ => Err("not confirmed. Nothing was sent".into()),
+    if typed(input, "SPEND") {
+        Ok(())
+    } else {
+        Err("not confirmed. Nothing was sent".into())
     }
 }
 

@@ -22,6 +22,18 @@ btc-policy-operator-rs ceremony seal --assembly ASSEMBLY
 btc-policy-operator-rs backup-verify-v2 ASSEMBLY/sealed
 ```
 
+`assemble` checks the whole input, then shows the recovery timelock in days, in units of 512 seconds and as the raw
+value it seals, with the earliest maturity for coins confirmed now. It writes nothing before you confirm. Type `yes`. On
+mainnet a lock below the default of 180 days takes its own value instead, as the question shows it, for example
+`90.00 days`. The folder then keeps what you typed in `timelock-confirmation.txt`. On a test network a short lock
+only brings a warning. A script gives the answer as one line on standard input.
+
+Read the rest of what it prints:
+
+- An escape wallet that shares a seed with another key of the vault turns duress into theft. Prefer a multisig one.
+- `duress_delay_secs` is a ceiling and not a guarantee. The report gives the floor of this vault beside it, and the one
+  kind of Hot spend that can bring Lockdown forward below that floor.
+
 Store each guardian's reply as `ASSEMBLY/endorsement-<id>.txt` before sealing.
 
 ## What each step writes
@@ -33,6 +45,7 @@ Store each guardian's reply as `ASSEMBLY/endorsement-<id>.txt` before sealing.
 | `wallet-id.txt`, `manifest-hash.txt`, `coordinator-auth.pubkey` | yes | yes | 256 |
 | `ceremony.json` | yes | no | 262144 |
 | `independence.txt` | yes | no | none, never read back |
+| `timelock-confirmation.txt` | for a short lock on mainnet | no | none, never read back |
 | `node-<id>.unsigned.toml` | yes | no | 262144 |
 | `endorsement-<id>.txt` | from the guardian | no | 256 |
 | `node-<id>.toml` | no | yes | 262144 |

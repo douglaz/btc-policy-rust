@@ -335,10 +335,28 @@ requirements:
     controls:
       - test-signer-takes-a-mainnet-vault
       - test-key-read-before-the-display
+  - id: OPR-78
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    implementation: crates/policy-operator/src/timelock.rs
+    tests:
+      - crates/policy-operator/src/timelock.rs
+      - crates/policy-operator/tests/ceremony.rs
+    controls:
+      - short-lock-takes-a-fixed-word
+      - written-before-the-timelock-is-confirmed
+  - id: OPR-79
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    implementation: crates/policy-operator/src/timelock.rs
+    tests:
+      - crates/policy-operator/tests/ceremony.rs
+    controls:
+      - written-before-the-timelock-is-confirmed
   - id: OPR-89
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: partial
-    limits: no test writes to a medium without modes; assemble does not print the warnings of MAN-29 and asks for no typed confirmation of a short lock (OPR-78)
+    limits: no test writes to a medium without modes
     implementation: crates/policy-operator/src/rev5.rs
     tests:
       - crates/policy-operator/src/rev5.rs

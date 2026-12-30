@@ -20,6 +20,7 @@ pub mod sign;
 pub mod spend;
 pub mod submit;
 mod terminal;
+pub mod timelock;
 pub mod watch;
 pub mod workflow;
 

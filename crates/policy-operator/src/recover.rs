@@ -648,7 +648,7 @@ fn large_fee(payment: &Payment) -> &'static str {
 }
 
 /// A fraction with two decimal places, rounded down.
-fn hundredths(part: u64, whole: u64) -> String {
+pub(crate) fn hundredths(part: u64, whole: u64) -> String {
     let value = u128::from(part) * 100 / u128::from(whole.max(1));
     format!("{}.{:02}", value / 100, value % 100)
 }

@@ -273,7 +273,7 @@ impl Federation {
         }
         let (input, assembly) = (folder.0.join("ceremony.json"), folder.0.join("assembly"));
         std::fs::write(&input, spec.to_string()).unwrap();
-        assemble(&input, &assembly, false).unwrap();
+        assemble(&input, &assembly, false, |_| Ok(())).unwrap();
         for (id, held) in held.iter().enumerate() {
             let template =
                 std::fs::read(assembly.join(format!("node-{id}.unsigned.toml"))).unwrap();

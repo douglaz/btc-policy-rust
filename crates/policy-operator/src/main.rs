@@ -10,6 +10,7 @@ use policy_operator::refresh;
 use policy_operator::sign;
 use policy_operator::spend;
 use policy_operator::submit::Io;
+use policy_operator::timelock::Timelock;
 use policy_operator::watch::snapshot_vault;
 use policy_operator::workflow::{plan_escape_with_optional_cpfp, SpendInputRef};
 use policy_operator::{escape_warning, federation_status, verify_descriptor_backup_file};
@@ -149,7 +150,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match words.as_slice() {
         ["key", "new", "--out", path] => return Ok(policy_operator::rev5::key_new(Path::new(path))?),
         ["ceremony", "assemble", "--spec", spec, "--out", path] => {
-            return Ok(policy_operator::rev5::assemble(Path::new(spec), Path::new(path), shared)?);
+            let (input, mut err) = (std::io::stdin(), File::from(std::io::stderr().as_fd().try_clone_to_owned()?));
+            let ask = |lock: &Timelock| lock.ask(input.as_fd(), &mut err);
+            return Ok(policy_operator::rev5::assemble(Path::new(spec), Path::new(path), shared, ask)?);
         }
         ["ceremony", "seal", "--assembly", path] => {
             return Ok(policy_operator::rev5::seal(Path::new(path), shared)?);

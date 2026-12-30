@@ -122,6 +122,22 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::a_running_guardian_holds_its_keys_in_locked_memory_alone",
     ),
     (
+        "short-lock-takes-a-fixed-word",
+        "policy-operator",
+        "policy-operator/src/timelock.rs",
+        "        self.mainnet && self.short()\n",
+        "        false\n",
+        "ceremony.rs::the_operator_confirms_the_recovery_timelock",
+    ),
+    (
+        "written-before-the-timelock-is-confirmed",
+        "policy-operator",
+        "policy-operator/src/rev5.rs",
+        "    confirm(&lock)?;\n    files.extend(lock.record());\n    tell_shared(shared)?;\n    publish(out, files)?;\n",
+        "    files.extend(lock.record());\n    tell_shared(shared)?;\n    publish(out, files)?;\n    confirm(&lock)?;\n",
+        "ceremony.rs::the_operator_confirms_the_recovery_timelock",
+    ),
+    (
         "share-assigned-after-the-handshake",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
