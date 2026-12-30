@@ -35,7 +35,8 @@ lists the theorems.
 The native runtime supplies the evidence those transitions consume. Trust in
 end-to-end operation includes the following components.
 
-- The Lean compiler and runtime, C11 wire bridge, and Rust FFI owner thread. The
+- The Lean compiler and runtime, C11 wire bridge, and Rust FFI owner thread. The audit
+  does not check which Lean declaration holds each C name that the bridge calls. The
   runtime is linked into the programs from the static archives of the pinned toolchain,
   without Lean's own kernel and compiler. It starts only the modules that the policy core
   imports. The runtime also brings mimalloc and the CaDiCaL solver, which no policy code
