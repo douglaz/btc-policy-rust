@@ -297,14 +297,17 @@ fn receive_and_balance_take_only_a_live_vault() {
         let (status, out, note) = run(wrong, &[]);
         assert!(status == 2 && out.is_empty() && note.contains("Usage: "), "{note}");
     }
-    // An address that standard output did not take is no success (`OPR-4`).
-    let lost = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
-        .args(["receive", "--sealed", folder])
-        .stdout(fs::File::open("/dev/null").unwrap())
-        .output()
-        .unwrap();
-    assert_eq!(lost.status.code(), Some(1));
-    assert!(String::from_utf8(lost.stderr).unwrap().contains("the output cannot be written"));
+    // What standard output did not take is no success (`OPR-4`).
+    let key = ceremony.root.join("lost-key");
+    for command in [["receive", "--sealed", folder].to_vec(), vec!["key", "new", "--out", key.to_str().unwrap()]] {
+        let lost = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
+            .args(&command)
+            .stdout(fs::File::open("/dev/null").unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(lost.status.code(), Some(1), "{command:?}");
+        assert!(String::from_utf8(lost.stderr).unwrap().contains("the output cannot be written"));
+    }
 
     let manifest = |change: &dyn Fn(&mut Value)| {
         let text = fs::read_to_string(sealed.join("manifest.json")).unwrap();

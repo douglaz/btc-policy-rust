@@ -499,6 +499,14 @@ RUST_CONTROLS = [
         "scripted::spend::refresh_batches_hold_the_oldest_coins_and_leave_what_no_guardian_releases",
     ),
     (
+        "lost-public-key-is-a-success",
+        "policy-operator",
+        "policy-operator/src/rev5.rs",
+        'written.map_err(|error| format!("the output cannot be written: {error}"))',
+        "written.or(Ok(()))",
+        "ceremony.rs::receive_and_balance_take_only_a_live_vault",
+    ),
+    (
         "reply-of-a-guardian-is-decoded",
         "policy-operator",
         "policy-fed/src/rev5/wire.rs",

@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -124,13 +125,24 @@ pub(crate) fn create_file(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
+/// Write to a standard stream, checked and flushed (`OPR-4`). The library's own streams call a write to a
+/// descriptor that takes none a success. A plain file does not.
+fn tell(stream: impl AsFd, text: &str) -> Result<(), String> {
+    let written = stream.as_fd().try_clone_to_owned().and_then(|own| {
+        let mut own = fs::File::from(own);
+        own.write_all(text.as_bytes())?;
+        own.flush()
+    });
+    written.map_err(|error| format!("the output cannot be written: {error}"))
+}
+
 pub fn key_new(path: &Path) -> Result<(), String> {
     let key = Key::generate()?;
     let mut text = Zeroizing::new([b'\n'; 65]);
     hex::encode_to_slice(key.secret_bytes(), &mut text[..64]).map_err(|err| err.to_string())?;
     create_file(path, std::str::from_utf8(&*text).expect("hexadecimal key"))?;
-    println!("pubkey {}", hex::encode(key.public_key()));
-    Ok(())
+    let line = format!("pubkey {}\n", hex::encode(key.public_key()));
+    tell(std::io::stdout(), &line).map_err(|error| format!("{error}. The key file was written"))
 }
 
 impl Spec {
@@ -328,13 +340,15 @@ fn judge_namespace(mode: u32, modeless: bool, allowed: bool) -> Result<bool, Str
 }
 
 /// The warning, and the line for the audit record (`OPS-35`).
-fn tell_shared(shared: bool) {
+fn tell_shared(shared: bool) -> Result<(), String> {
     if shared {
-        eprintln!(
-            "WARNING: this filesystem keeps no modes, so anybody who can write to it can replace the ceremony's files"
-        );
-        println!("override: --allow-shared-parent");
+        tell(
+            std::io::stderr(),
+            "WARNING: this filesystem keeps no modes, so anybody who can write to it can replace the ceremony's files\n",
+        )?;
+        tell(std::io::stdout(), "override: --allow-shared-parent\n")?;
     }
+    Ok(())
 }
 
 /// Create a folder with these files, owner-only whatever the umask (`MAN-32`). Nothing is created
@@ -381,16 +395,16 @@ pub fn assemble(path: &Path, out: &Path, allow_shared: bool) -> Result<(), Strin
     files.push(("independence.txt".into(), independence));
     files.extend(spec.templates(&manifest, "unsigned.toml")?);
     files.push(("ceremony.json".into(), text));
-    tell_shared(shared);
+    tell_shared(shared)?;
     publish(out, files)?;
-    println!(
-        "manifest_hash {}\nwallet_id {}\nassembled {} unsigned templates in {}",
+    let report = format!(
+        "manifest_hash {}\nwallet_id {}\nassembled {} unsigned templates in {}\n",
         manifest.manifest_hash,
         manifest.wallet_id,
         manifest.n,
         out.display()
     );
-    Ok(())
+    tell(std::io::stdout(), &report).map_err(|error| format!("{error}. The files were written"))
 }
 
 pub fn seal(assembly: &Path, allow_shared: bool) -> Result<(), String> {
@@ -431,7 +445,7 @@ pub fn seal(assembly: &Path, allow_shared: bool) -> Result<(), String> {
     if out.symlink_metadata().is_ok() {
         return Err("sealed directory already exists".into());
     }
-    tell_shared(shared);
+    tell_shared(shared)?;
     let stage = assembly.join(format!(".sealed-staging-{}", hex::encode(random::<16>()?)));
     publish(&stage, files)?;
     check_backup(&stage)?;
@@ -439,12 +453,12 @@ pub fn seal(assembly: &Path, allow_shared: bool) -> Result<(), String> {
     fs::File::open(assembly)
         .and_then(|file| file.sync_all())
         .map_err(|err| err.to_string())?;
-    println!(
-        "manifest_hash {}\nsealed {count} public files in {}",
+    let report = format!(
+        "manifest_hash {}\nsealed {count} public files in {}\n",
         manifest.manifest_hash,
         out.display()
     );
-    Ok(())
+    tell(std::io::stdout(), &report).map_err(|error| format!("{error}. The files were written"))
 }
 
 pub fn check_backup(directory: &Path) -> Result<Manifest, String> {
