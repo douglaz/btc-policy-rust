@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn a_record_only_grows_and_is_its_owners_alone() {
-        let name = format!("bpr-record-{}", std::process::id());
+        let name = format!("operator-record-{}", std::process::id());
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         let (txids, points) = (["aa".to_owned()], ["bb".to_owned()]);
