@@ -295,14 +295,8 @@ impl Request {
         })
     }
 
-    /// Give the request one fresh nonce and the coordinator's signature over all of it (`WIR-21`), and
-    /// return its body. It must fit a guardian as `largest_fits` counts.
-    pub fn authenticate(
-        mut self,
-        wallet: &[u8; 32],
-        credential: &Key,
-        bound: usize,
-    ) -> Result<Zeroizing<Vec<u8>>, String> {
+    /// Give the request one fresh nonce and the coordinator's signature over all of it (`WIR-21`).
+    pub fn authenticate(mut self, wallet: &[u8; 32], credential: &Key) -> Result<Self, String> {
         let fresh = hex::encode(random::<32>()?);
         match &mut self {
             Self::Spend(fields) => fields.nonce = fresh,
@@ -313,6 +307,11 @@ impl Request {
             Self::Spend(fields) => fields.coord_sig = signed,
             Self::Refresh(fields) => fields.coord_sig = signed,
         }
+        Ok(self)
+    }
+
+    /// The body of the finished request. It must fit a guardian as `largest_fits` counts (`OPR-46`).
+    pub fn body(&self, bound: usize) -> Result<Zeroizing<Vec<u8>>, String> {
         let body = self.canonical(0);
         if body.len() > MAX_BODY || self.padded(bound).is_err() {
             return Err("the request is larger than a guardian takes".into());
@@ -650,7 +649,8 @@ mod tests {
         let send = |text: usize, bound: usize| {
             let pin = Zeroizing::new("\u{1}".repeat(64));
             let (hot, sweep) = ("A".repeat(text), "B".repeat(text));
-            Request::spend(hot, sweep, pin, u64::MAX, 7).authenticate(&[1; 32], &credential, bound)
+            let request = Request::spend(hot, sweep, pin, u64::MAX, 7);
+            request.authenticate(&[1; 32], &credential).unwrap().body(bound)
         };
         let body = send(1000, MAX_BODY).unwrap();
         // The guardian reads back what was signed, and no two requests share a nonce.
@@ -671,7 +671,7 @@ mod tests {
         assert!(send(1000, envelope).is_ok() && send(1000, envelope - 1).is_err());
 
         let refresh = Request::refresh("YQ==".into(), 600, 7);
-        let refresh = refresh.authenticate(&[1; 32], &credential, MAX_BODY).unwrap();
+        let refresh = refresh.authenticate(&[1; 32], &credential).unwrap().body(MAX_BODY).unwrap();
         assert!(matches!(Request::parse(&refresh), Ok(Request::Refresh(_))));
     }
 

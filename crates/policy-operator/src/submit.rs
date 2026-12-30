@@ -270,10 +270,12 @@ pub(crate) fn deliver(
         _ => Request::refresh(primary, expiry, policy_version),
     };
     drop(pin);
-    let body = request.authenticate(&live.checked.wallet, &credential, live.manifest.max_msg_bytes)?;
+    let request = request.authenticate(&live.checked.wallet, &credential)?;
     let guardians = Guardians::new(&live.manifest, &live.checked, &credential)?;
     drop(credential);
     let id = hex::encode(approved.primary.commitment(&live.checked.wallet, expiry, policy_version));
+    let body = request.body(live.manifest.max_msg_bytes)?;
+    drop(request);
     keep(expiry)?;
     let points = approved.primary.tx.inputs.iter().map(|input| {
         hex::encode([&input.prev_txid_le[..], &input.prev_vout.to_le_bytes()].concat())
