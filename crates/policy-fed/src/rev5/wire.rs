@@ -404,7 +404,7 @@ fn text_at<'a>(object: &'a [u8], name: &str) -> Option<&'a str> {
 /// Reads the body of a `200` reply to `/sign`. The parser only checks it: it would decode a text with an
 /// escape, and quote one in the wrong place, in memory that nobody wipes (`OPR-8`).
 pub fn answer(body: &[u8]) -> Option<Answer<'_>> {
-    serde_json::from_slice::<serde::de::IgnoredAny>(body).ok()?;
+    serde_json::from_str::<serde::de::IgnoredAny>(std::str::from_utf8(body).ok()?).ok()?;
     let reply = members(body)?;
     match (member(&reply, r#""accepted""#)?, member(&reply, r#""refusal""#)?) {
         (Some(accepted), None) => text_at(accepted, r#""commitment_id""#).map(Answer::Accepted),
@@ -707,6 +707,7 @@ mod tests {
         ] {
             assert_eq!(answer(other.as_bytes()), None, "{other}");
         }
+        assert_eq!(answer(b"{\"\xff\":0,\"refusal\":{\"code\":\"BAD_PIN\"}}"), None, "not UTF-8");
     }
 
     #[test]

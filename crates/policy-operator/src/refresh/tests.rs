@@ -157,6 +157,7 @@ fn a_plan_says_that_there_is_no_estimate_and_takes_no_other_failure_for_that() {
         (json!({"result": {"errors": ["CHOSEN"], "blocks": 2}}), true),
         (json!({"result": {"blocks": 2}}), false),
         (json!({"result": {"errors": [], "blocks": 2}}), false),
+        (json!({"result": {"errors": [false], "blocks": 2}}), false),
         (json!({"result": {"errors": ["CHOSEN"], "feerate": null}}), false),
         (json!({"error": {"code": -32603, "message": "CHOSEN"}}), false),
         (json!({"error": {"code": -32601, "message": "CHOSEN"}}), false),

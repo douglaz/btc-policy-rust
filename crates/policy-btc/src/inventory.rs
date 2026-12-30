@@ -454,7 +454,7 @@ impl<B: Backend> Reader<'_, B> {
         let estimated = read("estimatesmartfee", json!([6, "CONSERVATIVE"]), &|reply| {
             let estimate = match (reply.get("feerate"), reply["errors"].as_array()) {
                 // Only this is the backend's word that it has none.
-                (None, Some(errors)) if !errors.is_empty() => None,
+                (None, Some(said)) if !said.is_empty() && said.iter().all(Value::is_string) => None,
                 (rate, _) => Some(quote(rate.unwrap_or(&Value::Null))?),
             };
             Ok(Fees { estimate, floor: 0, alone: 0 })
