@@ -163,6 +163,7 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         return Err(format!("--amount is above hot_max_per_tx, which is {most} sat").into());
     }
     refuse_used_path("--out", &out)?;
+    let signer = live.signer()?;
 
     let policy = live.policy();
     let payment = Payment {
@@ -173,6 +174,7 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         escape_feerate_floor: live.manifest.escape_feerate_floor,
         escape_coverage_pct: live.manifest.escape_coverage_pct,
         fits: &|hot, escape| live.fits(hot, Some(escape)),
+        signer: signer.as_ref(),
     };
     let vault = &live.checked.vault.script;
     let composed = with_reader(&core.client(), &vault.script_pubkey, network, io.err, io.at, |reader| {

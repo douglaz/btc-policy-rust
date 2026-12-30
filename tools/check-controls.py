@@ -122,6 +122,22 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::a_running_guardian_holds_its_keys_in_locked_memory_alone",
     ),
     (
+        "derivation-field-reaches-the-wire",
+        "policy-operator",
+        "policy-btc/src/signer.rs",
+        "            ..PsbtInput::default()\n",
+        "            derivations: std::mem::take(&mut input.derivations),\n            ..PsbtInput::default()\n",
+        "submit::tests::a_device_finds_its_key_in_every_plan_and_no_guardian_sees_the_field",
+    ),
+    (
+        "global-extended-key-taken",
+        "policy-operator",
+        "policy-btc/src/psbt.rs",
+        "            if k[0] == PSBT_GLOBAL_XPUB && profile != Profile::Guardian {",
+        "            if k[0] == PSBT_GLOBAL_XPUB && k.len() == 1 {",
+        "submit::tests::a_device_finds_its_key_in_every_plan_and_no_guardian_sees_the_field",
+    ),
+    (
         "wallet-policy-in-another-key-order",
         "policy-operator",
         "policy-fed/src/rev5/wallet_policy.rs",

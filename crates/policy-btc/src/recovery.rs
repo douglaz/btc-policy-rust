@@ -1,6 +1,7 @@
 //! The Recovery spend of a vault (`CHN-10`, `OPR-72`, `OPR-73`): its composition, its signing
 //! artifact, and the checks that turn two recovery signatures an input into a final transaction.
 
+use crate::account::Account;
 use crate::inventory::split_outpoint;
 use crate::psbt::PsbtV0;
 use crate::rev5::{display_prev, Vault};
@@ -117,18 +118,19 @@ impl Vault {
     }
 
     /// One payment of everything these coins hold, less the fee. Returns the unsigned artifact, its
-    /// transaction and the payment.
+    /// transaction and the payment. Every input names the keys of `signers` for their devices (`OPR-94`).
     pub fn compose_recovery(
         &self,
         coins: &[Funds],
         to: &[u8],
         price: Price,
+        signers: &[Account],
     ) -> Result<(PsbtV0, BitcoinTx, Payment), String> {
         let funds = coins.iter().try_fold(0u64, |sum, coin| sum.checked_add(coin.amount));
         let funds = funds.ok_or("the coins overflow")?;
         let payment = self.recovery_payment(coins.len(), funds, to, price)?;
         let outputs = vec![payment.output.clone()];
-        let (psbt, tx) = unsigned(&self.script, coins, self.recovery_lock, outputs)?;
+        let (psbt, tx) = unsigned(&self.script, coins, self.recovery_lock, outputs, signers)?;
         Ok((psbt, tx, payment))
     }
 
@@ -223,12 +225,14 @@ impl Vault {
 }
 
 /// The artifact that a signer takes (`CHN-18`, `CHN-22`): version 2, no lock time, and on every input
-/// the whole creating transaction, the coin, the vault's script and `SIGHASH_ALL`.
+/// the whole creating transaction, the coin, the vault's script, `SIGHASH_ALL` and the fields
+/// for these signers' devices.
 pub(crate) fn unsigned(
     vault: &VaultScript,
     coins: &[Funds],
     sequence: u32,
     outputs: Vec<TxOut>,
+    signers: &[Account],
 ) -> Result<(PsbtV0, BitcoinTx), String> {
     let mut inputs = Vec::with_capacity(coins.len());
     for coin in coins {
@@ -246,6 +250,7 @@ pub(crate) fn unsigned(
         });
         input.sighash_type = Some(SIGHASH_ALL);
         input.witness_script = Some(vault.witness_script.clone());
+        input.derivations = signers.iter().map(Account::field).collect();
     }
     Ok((psbt, tx))
 }

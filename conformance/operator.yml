@@ -146,21 +146,23 @@ requirements:
     controls:
       - credential-kept-during-the-offer
   - id: OPR-20
-    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: partial
-    limits: test-sign reads the PSBTs that OPR-30 gives it, and not request.json
-    implementation: crates/policy-btc/src/signer.rs
+    limits: test-sign reads the PSBTs that OPR-30 gives it, and not request.json. No program opens a device, so the order of validator and device is a step of the guide
+    implementation: crates/policy-fed/src/rev5/validate.rs
     tests:
       - crates/policy-btc/src/scripted/spend.rs
       - crates/policy-operator/src/submit/tests.rs
   - id: OPR-24
-    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified
     implementation: crates/policy-btc/src/signer.rs
     tests:
+      - crates/policy-operator/src/submit/tests.rs
       - crates/policy-btc/src/scripted/spend.rs
     controls:
       - recovery-trusts-the-stated-amount
+      - global-extended-key-taken
   - id: OPR-25
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: verified
@@ -244,11 +246,13 @@ requirements:
       - crates/policy-operator/src/terminal.rs
       - crates/policy-operator/src/submit/tests.rs
   - id: OPR-46
-    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified
     implementation: crates/policy-operator/src/submit.rs
     tests:
       - crates/policy-operator/src/submit/tests.rs
+    controls:
+      - derivation-field-reaches-the-wire
   - id: OPR-47
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: verified
@@ -359,6 +363,17 @@ requirements:
     implementation: crates/policy-fed/src/rev5/wallet_policy.rs
     tests:
       - crates/policy-operator/tests/ceremony.rs
+  - id: OPR-94
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: partial
+    limits: there is no backup challenge, and the fields' values for the published accounts are checked in the ceremony's test
+    implementation: crates/policy-btc/src/account.rs
+    tests:
+      - crates/policy-operator/src/submit/tests.rs
+      - crates/policy-operator/tests/ceremony.rs
+    controls:
+      - derivation-field-reaches-the-wire
+      - global-extended-key-taken
   - id: OPR-78
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified

@@ -169,7 +169,7 @@ impl Desk {
     }
 }
 
-fn run_all(args: &[&str]) -> (u8, String, String) {
+pub(crate) fn run_all(args: &[&str]) -> (u8, String, String) {
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let status = run(&args, &mut out, &mut err, &|_| ());
@@ -506,7 +506,7 @@ fn finalize_refuses_every_altered_artifact() {
         let mut tx = unsigned(&psbt);
         change(&mut tx, &mut psbt);
         psbt.unsigned_tx_bytes = tx.serialize_legacy();
-        psbt.output_count = tx.outputs.len();
+        psbt.outputs = vec![Default::default(); tx.outputs.len()];
         if signed_after {
             desk.sign(&mut psbt, &[0, 1]);
         }

@@ -245,7 +245,7 @@ impl Spend {
             prevouts: vec![],
             fee: 0,
             valueless: false,
-            derived_outputs: psbt.derived_outputs,
+            derived_outputs: (0..).zip(&psbt.outputs).filter(|(_, fields)| !fields.is_empty()).map(|(index, _)| index).collect(),
             wrong_sighash: false,
         };
         for mut input in psbt.inputs {

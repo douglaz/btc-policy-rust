@@ -9,12 +9,15 @@ use crate::guardian::{Call, Guardians};
 use crate::record;
 use crate::recover::{say, Args, At, Core, Stop, PSBT_LIMIT};
 use crate::terminal::{self, Pin};
-use policy_btc::rev5::{backend_output, Rules, Spend};
+use policy_btc::rev5::{backend_output, Spend};
 use policy_btc::secret::read_secret;
 use policy_btc::signer::{Group, Policy};
 use policy_crypto::rev5::Key;
 use policy_fed::rev5::wire::Request;
-use policy_fed::rev5::{read_artifact, read_ceremony, read_public_bytes, CheckedManifest, GuardianConfig, Manifest};
+use policy_fed::rev5::{
+    read_artifact, read_ceremony, read_policy, read_public_bytes, CheckedManifest, GuardianConfig, Manifest,
+};
+use policy_btc::account::Account;
 use policy_ffi::TxOut;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -56,15 +59,14 @@ impl Live {
     }
 
     pub(crate) fn policy(&self) -> Policy<'_> {
-        Policy {
-            rules: Rules {
-                vault: &self.checked.vault.script,
-                hot: &self.checked.hot,
-                escape: &self.checked.escape,
-            },
-            hot_max_per_tx: self.manifest.hot_max_per_tx,
-            refresh_max_feerate: self.manifest.refresh_max_feerate,
-        }
+        self.manifest.policy(&self.checked)
+    }
+
+    /// The user key's account for a device, if the set has a wallet policy file. Only a command that
+    /// plans reads it, and a file that fails its check ends that command (`OPR-94`).
+    pub(crate) fn signer(&self) -> Result<Option<Account>, String> {
+        let accounts = read_policy(&self.folder, &self.checked.vault, self.manifest.network == "bitcoin")?;
+        Ok(accounts.map(|mut accounts| accounts.swap_remove(0)))
     }
 
     /// Whether the largest request with members of these lengths fits a guardian (`OPR-46`).

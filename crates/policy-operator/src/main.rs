@@ -204,7 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "inputs": psbt.inputs.len(),
-                    "outputs": psbt.output_count,
+                    "outputs": psbt.outputs.len(),
                     "partial_sig_counts": psbt.inputs.iter().map(|i| i.partial_sigs.len()).collect::<Vec<_>>(),
                     "finalized_inputs": psbt.inputs.iter().filter(|i| i.final_script_witness.is_some()).count(),
                 }))?

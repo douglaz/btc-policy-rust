@@ -68,7 +68,7 @@ fn a_group_is_signed_as_a_whole_after_it_was_shown() {
     let vault = &desk.live.checked.vault;
     let to = script_of(crate::recover::tests::TO, "regtest").unwrap();
     let coins: Vec<_> = coins.collect();
-    let (artifact, ..) = vault.compose_recovery(&coins, &to, Price::Rate(2)).unwrap();
+    let (artifact, ..) = vault.compose_recovery(&coins, &to, Price::Rate(2), &[]).unwrap();
     std::fs::write(desk.path("cold.psbt"), artifact.to_base64()).unwrap();
     let (status, _, err) = test_sign(&desk, "user", &["cold.psbt"]);
     assert!(status == 1 && err.contains("not one of this vault's recovery keys"), "{err}");

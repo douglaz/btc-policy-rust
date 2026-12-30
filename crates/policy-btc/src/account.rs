@@ -71,6 +71,11 @@ impl Account {
         self.keys[2]
     }
 
+    /// The definite key's derivation field in a PSBT (`OPR-94`).
+    pub fn field(&self) -> (Vec<u8>, Vec<u8>) {
+        (self.definite().to_vec(), self.derivation())
+    }
+
     /// The value of the definite key's derivation field in a PSBT (`OPR-94`).
     pub fn derivation(&self) -> Vec<u8> {
         let steps = self.path.iter().chain(&[0, 0]);

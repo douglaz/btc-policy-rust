@@ -132,6 +132,7 @@ impl Desk {
             escape_feerate_floor: self.sealed.0,
             escape_coverage_pct: self.sealed.1,
             fits,
+            signer: None,
         };
         compose::spend(&self.view()?, fees, &payment)
     }
@@ -623,7 +624,7 @@ fn refresh_batches_hold_the_oldest_coins_and_leave_what_no_guardian_releases() {
         operate_with(&desk.world, |reader| reader.parents(proved)).0
     };
     let parents = again().unwrap();
-    let (artifact, tx) = compose::refresh(capped, &inventory, &parents, &policy).unwrap();
+    let (artifact, tx) = compose::refresh(capped, &inventory, &parents, &policy, None).unwrap();
     assert_eq!((tx.outputs.len(), tx.outputs[0].amount), (1, 100_000 - capped.fee));
     let (signed, _) = desk.sign(&artifact);
     let group = Group::refresh(signed.to_base64().as_bytes(), &policy, Stage::Signed).unwrap();

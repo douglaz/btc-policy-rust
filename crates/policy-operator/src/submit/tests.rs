@@ -5,15 +5,17 @@ use super::*;
 use base64::Engine;
 use crate::copies::copies;
 use crate::delivery::tests::Held;
-use crate::recover::tests::{decode, serve, unsigned, Deposit, Fault, TIP, TO};
+use crate::recover::tests::{decode, run_all, serve, unsigned, Deposit, Fault, TIP, TO};
 use crate::refresh::refresh;
 use crate::rev5::{assemble, seal};
 use crate::sign::test_sign;
 use crate::spend::{freeze, spend};
-use policy_btc::psbt::PsbtV0;
+use policy_btc::psbt::{Derivations, PsbtV0};
 use policy_btc::tx::{BitcoinTx, TxInput};
-use policy_crypto::rev5::{random, verify};
-use policy_fed::rev5::canonical_der;
+use policy_btc::descriptor::base58check_encode;
+use policy_btc::signer::{Group, Stage};
+use policy_crypto::rev5::{child_mac, random, verify};
+use policy_fed::rev5::{canonical_der, validate_request, WALLET_POLICY};
 use std::ffi::OsString;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -40,6 +42,8 @@ pub(crate) type Answer = Box<dyn Fn(usize, &Request) -> Option<String> + Send>;
 pub(crate) struct Desk {
     pub(crate) folder: PathBuf,
     pub(crate) user: Key,
+    /// The recovery keys of a vault with the option of `MAN-47`.
+    cold: Vec<Key>,
     coordinator: Arc<Key>,
     pub(crate) live: Live,
     core: String,
@@ -110,34 +114,57 @@ impl Desk {
 
     /// The same with the height of each coin, for a ceremony that is changed first.
     pub(crate) fn with(coins: &[(u64, u64)], change: &dyn Fn(&mut Value)) -> Self {
+        Self::build(coins, None, change)
+    }
+
+    /// With accounts, those of the user and of the recovery keys, the ceremony takes the option of `MAN-47`.
+    fn build(coins: &[(u64, u64)], accounts: Option<[(String, Key); 4]>, change: &dyn Fn(&mut Value)) -> Self {
         let folder = std::env::temp_dir().join(format!("sub-{}", hex::encode(random::<8>().unwrap())));
         std::fs::create_dir(&folder).unwrap();
-        let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
-        let mut members: Vec<_> = (0..3).map(|_| Key::generate().unwrap()).collect();
-        members.sort_by_key(Key::public_key);
+        let coordinator = Key::generate().unwrap();
+        let mut members: Vec<_> = (0..3).map(|_| Key::guardian(Key::generate, child_mac).unwrap()).collect();
+        members.sort_by_key(|(key, _)| key.public_key());
         let point = |key: &Key| hex::encode(key.public_key());
         let listeners: Vec<_> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
-        let guardians = members.iter().zip(&listeners).map(|(key, listener)| {
+        let guardians = members.iter().zip(&listeners).map(|((key, _), listener)| {
             json!({"signing_pubkey": point(key), "channel_pubkey": point(&key.channel_key().unwrap()),
                 "endpoints": [listener.local_addr().unwrap().to_string()], "chain_backend": "127.0.0.1:18443"})
         });
         let guardians: Vec<_> = guardians.collect();
         let mut spec: Value = serde_json::from_str(include_str!("../../tests/data/ceremony.json")).unwrap();
         spec["network"] = json!("regtest");
-        spec["user_pubkey"] = json!(point(&user));
         spec["coordinator_auth_pubkey"] = json!(point(&coordinator));
         spec["guardians"] = json!(guardians);
         spec["read_auth"] = json!(false);
         spec["policy"]["max_derivation_index"] = json!(1);
         spec["policy"]["escape_feerate_floor"] = json!(1);
         spec.as_object_mut().unwrap().remove("escape_operator");
+        let (user, cold) = match accounts {
+            None => (Key::generate().unwrap(), vec![]),
+            Some(accounts) => {
+                let (texts, keys): (Vec<_>, Vec<_>) = accounts.into_iter().unzip();
+                spec["wallet_policy"] = json!(true);
+                spec["user_xpub"] = json!(texts[0]);
+                spec["recovery_xpubs"] = json!(texts[1..]);
+                spec.as_object_mut().unwrap().remove("recovery_pubkeys");
+                for (entry, (_, parent)) in spec["guardians"].as_array_mut().unwrap().iter_mut().zip(&members) {
+                    entry["parent_pubkey"] = json!(hex::encode(parent));
+                }
+                let mut keys = keys.into_iter();
+                (keys.next().unwrap(), keys.collect())
+            }
+        };
+        match cold.len() {
+            0 => spec["user_pubkey"] = json!(point(&user)),
+            _ => drop(spec.as_object_mut().unwrap().remove("user_pubkey")),
+        }
         change(&mut spec);
         let (input, out) = (folder.join("input.json"), folder.join("vault"));
         std::fs::write(&input, spec.to_string()).unwrap();
         assemble(&input, &out, false, |_| Ok(())).unwrap();
         let manifest = std::fs::read_to_string(out.join("manifest.json")).unwrap();
         let manifest: Manifest = serde_json::from_str(&manifest).unwrap();
-        for (node, key) in manifest.nodes.iter().zip(&members) {
+        for (node, (key, _)) in manifest.nodes.iter().zip(&members) {
             let digest = manifest.endorsement_digest(node).unwrap();
             let signature = hex::encode(key.sign(&digest).unwrap());
             std::fs::write(out.join(format!("endorsement-{}.txt", node.node_id)), signature).unwrap();
@@ -172,6 +199,7 @@ impl Desk {
         let desk = Self {
             folder,
             user,
+            cold,
             coordinator: Arc::new(coordinator),
             live,
             core,
@@ -343,6 +371,145 @@ pub(crate) fn coin(output: &TxOut) -> Value {
 fn typed(pin: &str) -> String {
     // In one allocation, because a test counts the copies of a PIN.
     ["SPEND\n", pin, "\n"].concat()
+}
+
+/// A device's account on a test network with this fingerprint, and the vault's key below it.
+fn account(fingerprint: &str) -> (String, Key) {
+    let (parent, chain) = (Key::generate().unwrap(), random::<32>().unwrap());
+    let head = [4, 53, 135, 207, 1, 7, 7, 7, 7, 128, 0, 0, 0];
+    let text = base58check_encode(&[&head[..], &chain, &parent.public_key()].concat());
+    let (middle, chain) = parent.child(&chain, child_mac).unwrap().unwrap();
+    let (key, _) = middle.child(&chain, child_mac).unwrap().unwrap();
+    (format!("[{fingerprint}/0']{text}"), key)
+}
+
+/// `OPR-94`: every plan names the keys of its signers and nothing else, whatever comes back in those fields
+/// is accepted, and none of it reaches a guardian. A global extended key is refused (`OPR-24`).
+#[test]
+fn a_device_finds_its_key_in_every_plan_and_no_guardian_sees_the_field() {
+    let prints = ["a1a1a1a1", "b2b2b2b2", "c3c3c3c3", "d4d4d4d4"];
+    let desk = Desk::build(&[(400_000, 200), (700_000, 200)], Some(prints.map(account)), &|spec| {
+        spec["recovery_timelock"] = json!(0x0040_0004);
+        spec["policy"]["refresh_min_interval_secs"] = json!(5_000);
+        spec["policy"]["hot_window_secs"] = json!(172_800);
+    });
+    let field = |print: &str, key: &Key| {
+        (key.public_key().to_vec(), hex::decode(format!("{print}000000800000000000000000")).unwrap())
+    };
+    let user = [field(prints[0], &desk.user)].into();
+    let cold = prints[1..].iter().zip(&desk.cold).map(|(print, key)| field(print, key)).collect();
+    let script = &desk.live.checked.vault.script.witness_script;
+    let read = |file: &str, signers: &Derivations, outputs: &[bool]| {
+        let psbt = decode(&desk.path(file));
+        assert!(psbt.inputs.len() == 2 && psbt.inputs.iter().all(|input| input.derivations == *signers));
+        assert!(psbt.inputs.iter().all(|input| input.witness_script.as_ref() == Some(script)));
+        let own: Vec<_> = outputs.iter().map(|own| if *own { signers.clone() } else { Derivations::new() }).collect();
+        assert_eq!(psbt.outputs, own);
+        psbt
+    };
+    let (status, shown, errors) = desk.plan("900000", "plan");
+    assert_eq!(status, 0, "{errors}");
+    read("plan/hot.psbt", &user, &[false, true]);
+    read("plan/escape.psbt", &user, &[false]);
+    let fresh = desk.path("fresh");
+    let (status, batch, errors) = desk.run(&["refresh", "plan", "--out", &fresh], "", ("", ""));
+    assert_eq!(status, 0, "{errors}");
+    read("fresh/batch-1/refresh.psbt", &user, &[true]);
+    // The validator before the device shows what the plan showed, and only for this vault.
+    let validate = |request: &str| validate_request(&desk.live.folder, Path::new(&desk.path(request)));
+    assert!(shown.starts_with(&validate("plan/request.json").unwrap()));
+    assert!(batch.contains(&validate("fresh/batch-1/request.json").unwrap()));
+    let request = std::fs::read_to_string(desk.path("plan/request.json")).unwrap();
+    for (from, to, reason) in [
+        (&desk.live.manifest.wallet_id[..], "another", "request of another vault"),
+        ("\"escape\"", "\"refresh\"", "unknown field"),
+    ] {
+        std::fs::write(desk.path("wrong"), request.replace(from, to)).unwrap();
+        let refused = validate("wrong").unwrap_err();
+        assert!(refused.contains(reason), "{refused}");
+    }
+
+    let (sealed, cookie) = (desk.live.folder.to_str().unwrap(), desk.path("cookie"));
+    let (backup, policy) = (format!("{sealed}/descriptor-backup.json"), format!("{sealed}/{WALLET_POLICY}"));
+    let recover = |source: &[&str], out: &str| {
+        let out = desk.path(out);
+        run_all(&[&["plan"], source, &["--core", &desk.core, "--core-auth", &cookie, "--to", TO, "--out", &out]].concat())
+    };
+    assert_eq!(recover(&["--sealed", sealed], "cold").0, 0);
+    read("cold", &cold, &[false]);
+    assert_eq!(recover(&["--backup", &backup, "--wallet-policy", &policy], "same").0, 0);
+    let bytes = |file: &str| std::fs::read(desk.path(file)).unwrap();
+    assert_eq!(bytes("cold"), bytes("same"));
+    assert_eq!(recover(&["--sealed", sealed, "--wallet-policy", &policy], "none").0, 2);
+
+    // From here on the file is damaged. Only what needs it stops.
+    let damaged = std::fs::read_to_string(&policy).unwrap() + "\n";
+    std::fs::write(&policy, damaged).unwrap();
+    for source in [&["--sealed", sealed][..], &["--backup", &backup, "--wallet-policy", &policy]] {
+        let (status, _, errors) = recover(source, "none");
+        assert!(status == 1 && errors.contains(WALLET_POLICY), "{errors}");
+    }
+    let (status, _, errors) = desk.plan("900000", "none");
+    assert!(status == 1 && errors.contains("wallet-policy.json: its bytes"), "{errors}");
+    assert_eq!(recover(&["--backup", &backup], "bare").0, 0);
+    let bare = read("bare", &Derivations::new(), &[false]);
+    assert_eq!(bare.unsigned_tx_bytes, decode(&desk.path("cold")).unsigned_tx_bytes);
+
+    // One holder after the other: the file keeps the fields and the first signature.
+    let vault = &desk.live.checked.vault;
+    let mut signed = decode(&desk.path("cold"));
+    for key in &desk.cold[1..] {
+        policy_btc::signer::sign(std::slice::from_mut(&mut signed), &vault.script, key).unwrap();
+        signed = PsbtV0::read_artifact(signed.to_base64().as_bytes()).unwrap();
+    }
+    assert!(signed.inputs.iter().all(|input| input.derivations == cold && input.partial_sigs.len() == 2));
+    vault.finalize_recovery(signed.to_base64().as_bytes()).unwrap();
+
+    let hot = desk.sign("plan/hot.psbt");
+    desk.sign("plan/escape.psbt");
+    let named = |file: &str| decode(&desk.path(file));
+    let write = |file: &str, bytes: Vec<u8>| std::fs::write(desk.path(file), bytes).unwrap();
+    let bare = ["plan/hot.psbt", "plan/escape.psbt"].map(|file| {
+        let mut psbt = named(file);
+        psbt.inputs.iter_mut().for_each(|input| input.derivations.clear());
+        psbt.outputs.iter_mut().for_each(|fields| fields.clear());
+        psbt.to_base64()
+    });
+    let group = Group::spend(bare[0].as_bytes(), bare[1].as_bytes(), &desk.live.policy(), Stage::Signed).unwrap();
+    let expected: Vec<_> = group.0.iter().map(|member| member.wire(&vault.script).to_base64()).collect();
+    // Another fingerprint in one member, and no field left in the other.
+    let mut altered = named("plan/hot.psbt");
+    altered.inputs[0].derivations.values_mut().for_each(|value| value[0] ^= 1);
+    altered.outputs[0].extend(user.clone());
+
+    // A global extended key, or a field that BIP-174 does not allow, is refused before anything is sent.
+    let mut global = altered.serialize();
+    global.splice(5..5, [&[79, 1][..], &[2; 78], &[4, 0, 0, 0, 0]].concat());
+    let mut malformed = altered.clone();
+    malformed.inputs[1].derivations.values_mut().for_each(|value| value.truncate(3));
+    for (file, reason) in [(global.clone(), "global extended public key"), (malformed.serialize(), "invalid PSBT input field")] {
+        write("plan/hot.psbt", file);
+        let (status, _, errors) = desk.submit(["600", "4000"], &[], &typed(OTHER_PIN), ("", ""));
+        assert!(status == 1 && errors.contains(reason), "{errors}");
+        assert!(desk.seen.lock().unwrap().is_empty());
+    }
+    let hot_file = desk.path("plan/hot.psbt");
+    write("plan/hot.psbt", global.clone());
+    let (_, _, errors) = desk.run(&["test-sign", "--key", "none", "--psbt", &hot_file], "", ("", ""));
+    assert!(errors.contains("global extended public key"), "{errors}");
+    assert!(vault.finalize_recovery(&global).unwrap_err().contains("global extended public key"));
+    PsbtV0::deserialize(&global).unwrap_err();
+
+    write("plan/hot.psbt", altered.to_base64().into());
+    write("plan/escape.psbt", bare[1].clone().into());
+    let live = Live::read(&desk.live.folder).unwrap();
+    desk.guardians(move |_, request| accept(&Desk::id(&live, request)));
+    desk.coins(vec![coin(&hot.outputs[1])]);
+    let (status, _, errors) = desk.submit(["600", "4000"], &[], &typed(OTHER_PIN), ("", ""));
+    assert_eq!(status, 0, "{errors}");
+    let seen = desk.seen.lock().unwrap();
+    let sent = Request::parse(&seen[0].body).unwrap();
+    assert_eq!([sent.primary(), sent.escape().unwrap()], [&expected[0], &expected[1]]);
 }
 
 #[test]

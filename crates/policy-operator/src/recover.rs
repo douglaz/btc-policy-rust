@@ -5,6 +5,7 @@
 //! `finalize` checks what comes back against the descriptor and the chain. It never asks a guardian.
 
 use crate::rev5::{create_file, Backup};
+use policy_btc::account::Account;
 use policy_btc::address::{address_of, script_of};
 use policy_btc::inventory::{ask, split_outpoint, Evidence, Fees, Inventory, Reader, Stage, RETAINED};
 use policy_btc::recovery::{Funds, Payment, Price, LARGEST};
@@ -14,7 +15,10 @@ use policy_btc::tx::BitcoinTx;
 use policy_btc::{BitcoinRpcClient, BtcError};
 use policy_crypto::sha256;
 use policy_ffi::TxOut;
-use policy_fed::rev5::{artifact_json, read_public_bytes, read_public_file, trimmed, MAX_BODY, REVISION};
+use policy_fed::rev5::{
+    artifact_json, check_policy, read_policy, read_public_bytes, read_public_file, size_limit, trimmed, MAX_BODY,
+    REVISION, WALLET_POLICY,
+};
 use serde_json::{json, Map, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,9 +35,9 @@ const COINBASE_MATURITY: u64 = 100;
 
 pub const USAGE: &str = "\
 Usage:
-  btc-policy-operator-rs recover plan (--sealed <DIR> | --backup <descriptor-backup.json>)
-    --core <IP:PORT> --core-auth <PATH> --to <ADDRESS> --out <NEW_PATH> [--coin <TXID:VOUT> ...]
-    [--fee <U64>]
+  btc-policy-operator-rs recover plan (--sealed <DIR> | --backup <descriptor-backup.json>
+    [--wallet-policy <wallet-policy.json>]) --core <IP:PORT> --core-auth <PATH> --to <ADDRESS>
+    --out <NEW_PATH> [--coin <TXID:VOUT> ...] [--fee <U64>]
   btc-policy-operator-rs recover finalize (--sealed <DIR> | --backup <descriptor-backup.json>)
     --core <IP:PORT> --core-auth <PATH> --psbt <PATH> --out <NEW_PATH> [--broadcast yes]
 ";
@@ -50,6 +54,11 @@ the coins to spend. Without it, `plan` spends all of them. If it cannot, the ref
 The fee is what your Bitcoin Core asks for now, or the whole fee in satoshis that you give with --fee.
 The report shows the fee, its rate and its share of the coins. A low fee can keep the transaction
 waiting, and a high one is lost to you. Check it before anybody signs.
+
+A device that signs through a wallet policy needs its key named in the PSBT. `plan` names the three
+recovery keys if the sealed folder has wallet-policy.json, or if you give that file with --wallet-policy
+beside --backup. A damaged file is refused. Then use --backup alone, which writes the same payment without
+those names, for signers that need none.
 
 Two recovery-key holders sign the PSBT, each on their own machine. This program takes no key. Before
 signing, each holder checks with their own descriptor backup and their own Bitcoin Core that every
@@ -153,7 +162,7 @@ fn command(
         _ => return Err(usage("recover is `recover plan` or `recover finalize`")),
     };
     let own: &[&str] = if plan {
-        &["--out", "--to", "--coin", "--fee"]
+        &["--out", "--to", "--coin", "--fee", "--wallet-policy"]
     } else {
         &["--out", "--psbt", "--broadcast"]
     };
@@ -178,7 +187,11 @@ fn command(
             None => None,
             Some(fee) => Some(number(fee).ok_or_else(|| usage("--fee is a whole number of satoshis"))?),
         };
-        shared.plan(to, &chosen, fee, out, err, at)
+        let wallet_policy = args.path("--wallet-policy");
+        if wallet_policy.is_some() && matches!(shared.source, Source::Sealed(_)) {
+            return Err(usage("--wallet-policy goes with --backup. A sealed folder has its own file"));
+        }
+        shared.plan(to, &chosen, fee, wallet_policy.as_deref(), out, err, at)
     } else {
         let send = match args.all("--broadcast").next() {
             None => false,
@@ -308,6 +321,25 @@ impl Source {
             network,
             warning,
         })
+    }
+}
+
+impl Source {
+    /// The accounts of the three recovery keys, if there is a wallet policy file: the sealed set's own, or the
+    /// one that was given beside the backup (`OPR-94`).
+    fn signers(&self, cold: &Cold, given: Option<&Path>) -> Result<Vec<Account>, String> {
+        let mainnet = cold.network == "bitcoin";
+        let accounts = match (self, given) {
+            (Self::Sealed(folder), _) => read_policy(folder, &cold.vault, mainnet)?,
+            (Self::Backup(_), None) => None,
+            (Self::Backup(_), Some(file)) => {
+                let limit = size_limit(WALLET_POLICY).unwrap_or(MAX_BODY);
+                let checked = read_public_file(file, limit).and_then(|text| check_policy(&text, &cold.vault, mainnet));
+                Some(checked.map_err(|reason| format!("{}: {reason}", file.display()))?)
+            }
+        };
+        let first = 1 + cold.vault.script.guardian_pubkeys.len();
+        Ok(accounts.map_or(vec![], |accounts| accounts[first..].to_vec()))
     }
 }
 
@@ -730,12 +762,14 @@ impl Shared {
         to: &str,
         chosen: &BTreeSet<String>,
         fee: Option<u64>,
+        wallet_policy: Option<&Path>,
         out: &mut dyn Write,
         err: &mut dyn Write,
         at: &dyn Fn(At),
     ) -> Result<(), Stop> {
         let cold = self.source.read()?;
         say(err, &cold.warning)?;
+        let signers = self.source.signers(&cold, wallet_policy)?;
         let script = script_of(to, &cold.network)?;
         refuse_used_path("--out", &self.file)?;
         let (chain, fees) = read_chain(&self.core.client(), &cold, err, at, |reader| {
@@ -806,7 +840,7 @@ impl Shared {
             .collect();
         // Canonical order: by transaction, then by the number of the output.
         coins.sort_by(|a, b| split_outpoint(&a.point).cmp(&split_outpoint(&b.point)));
-        let composed = cold.vault.compose_recovery(&coins, &script, terms.price);
+        let composed = cold.vault.compose_recovery(&coins, &script, terms.price, &signers);
         let (psbt, tx, payment) = composed.map_err(|reason| {
             let next = if whole { format!(". {}", chain.way_out(&terms)) } else { String::new() };
             Stop::Refused(reason + &next)

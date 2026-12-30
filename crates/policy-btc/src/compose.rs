@@ -2,7 +2,8 @@
 //! the batches of a Refresh (`OPR-65`). Nothing here reads the chain.
 
 use crate::inventory::{outpoint_order, Evidence, Fees, Inventory, RETAINED};
-use crate::psbt::{PsbtInput, PsbtV0};
+use crate::account::Account;
+use crate::psbt::{Derivations, PsbtInput, PsbtV0};
 use crate::recovery::{unsigned, Funds, LARGEST};
 use crate::rev5::{finalized_vsize, LONGEST_SIGNATURE};
 use crate::signer::{Group, Policy, Stage};
@@ -44,6 +45,8 @@ pub struct Payment<'a> {
     pub escape_coverage_pct: u8,
     /// Whether a request with members of these base64 lengths fits a guardian (`OPR-46`).
     pub fits: &'a dyn Fn(usize, usize) -> bool,
+    /// The user key's account, if the vault has a wallet policy file.
+    pub signer: Option<&'a Account>,
 }
 
 /// The composed pair and what the notice of `OPR-85` says about it.
@@ -279,8 +282,7 @@ pub(crate) fn wire_length(vault: &VaultScript, inputs: usize, outputs: &[&[u8]])
     let tx = |inputs: usize| PsbtV0 {
         unsigned_tx_bytes: vec![0; legacy_size(inputs, outputs)],
         inputs: vec![],
-        output_count: outputs.len(),
-        derived_outputs: vec![],
+        outputs: vec![Derivations::new(); outputs.len()],
     };
     let mut one = tx(1);
     let bare = one.serialize().len();
@@ -302,6 +304,24 @@ pub(crate) fn wire_length(vault: &VaultScript, inputs: usize, outputs: &[&[u8]])
 fn held(inventory: &Inventory, points: &[String]) -> (usize, u64) {
     let amounts = points.iter().map(|point| inventory.coins[point].amount);
     (points.len(), amounts.sum())
+}
+
+/// The artifact of a Spend's member or of a Refresh. With an account, the user key's derivation field is in
+/// every input and in every output to the vault (`OPR-94`).
+fn planned(
+    vault: &VaultScript,
+    coins: &[Funds],
+    outputs: Vec<TxOut>,
+    signer: Option<&Account>,
+) -> Result<(PsbtV0, BitcoinTx), Refusal> {
+    let signers = signer.map_or(&[][..], std::slice::from_ref);
+    let (mut psbt, tx) = unsigned(vault, coins, SEQUENCE, outputs, signers).map_err(Refusal::Other)?;
+    for (fields, output) in psbt.outputs.iter_mut().zip(&tx.outputs) {
+        if output.script_pubkey == vault.script_pubkey {
+            fields.extend(signer.map(Account::field));
+        }
+    }
+    Ok((psbt, tx))
 }
 
 fn dust(script: &[u8]) -> Result<u64, Refusal> {
@@ -377,7 +397,7 @@ pub fn spend(view: &View, fees: Fees, payment: &Payment<'_>) -> Result<Pair, Ref
     let chosen: BTreeSet<usize> = pick.coins.iter().copied().collect();
     let coins: Vec<Funds> = pick.coins.iter().map(|coin| search.choices[*coin].funds.clone()).collect();
     let member = |outputs: Vec<TxOut>| -> Result<String, Refusal> {
-        let (psbt, _) = unsigned(vault, &coins, SEQUENCE, outputs).map_err(Refusal::Other)?;
+        let (psbt, _) = planned(vault, &coins, outputs, payment.signer)?;
         Ok(psbt.to_base64())
     };
     let pays = |script: &[u8], amount: u64| TxOut {
@@ -472,6 +492,7 @@ pub fn refresh(
     inventory: &Inventory,
     parents: &std::collections::BTreeMap<String, Rc<Vec<u8>>>,
     policy: &Policy<'_>,
+    signer: Option<&Account>,
 ) -> Result<(String, BitcoinTx), Refusal> {
     let mut coins = batch.coins.clone();
     coins.sort_by(|a, b| outpoint_order(a).cmp(&outpoint_order(b)));
@@ -490,8 +511,7 @@ pub fn refresh(
         amount: batch.sum - batch.fee,
         script_pubkey: policy.rules.vault.script_pubkey.clone(),
     };
-    let (psbt, tx) =
-        unsigned(policy.rules.vault, &coins, SEQUENCE, vec![output]).map_err(Refusal::Other)?;
+    let (psbt, tx) = planned(policy.rules.vault, &coins, vec![output], signer)?;
     let text = psbt.to_base64();
     Group::refresh(text.as_bytes(), policy, Stage::Unsigned)
         .map_err(|reason| Refusal::Other(format!("a composed batch is refused: {reason}")))?;

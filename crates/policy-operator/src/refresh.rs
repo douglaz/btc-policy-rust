@@ -73,6 +73,7 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     core.local()?;
     let live = Live::read(sealed)?;
     refuse_used_path("--out", &out)?;
+    let signer = live.signer()?;
 
     let (policy, network) = (live.policy(), &live.manifest.network);
     let vault = policy.rules.vault;
@@ -94,7 +95,7 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         let artifacts: Result<Vec<_>, _> = batches
             .iter()
             .map(|batch| {
-                let artifact = || compose::refresh(batch, coins, &parents, &policy).map(|(text, _)| text);
+                let artifact = || compose::refresh(batch, coins, &parents, &policy, signer.as_ref()).map(|(text, _)| text);
                 (!batch.aside).then(artifact).transpose()
             })
             .collect();

@@ -6,6 +6,7 @@ pub mod operator;
 pub mod socket;
 mod template;
 pub mod tls;
+mod validate;
 mod wallet_policy;
 pub mod wire;
 
@@ -13,6 +14,7 @@ pub use artifact::*;
 pub use health::*;
 pub use manifest::*;
 pub use template::check_template;
+pub use validate::validate_request;
 pub use wallet_policy::*;
 
 pub const REVISION: u32 = 5;

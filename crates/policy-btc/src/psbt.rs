@@ -7,7 +7,8 @@
 //! - Per-input `PSBT_IN_NON_WITNESS_UTXO = 0x00`, `PSBT_IN_WITNESS_UTXO = 0x01`,
 //!   `PSBT_IN_PARTIAL_SIG = 0x02`,
 //!   `PSBT_IN_SIGHASH_TYPE = 0x03`, `PSBT_IN_WITNESS_SCRIPT = 0x05`,
-//!   and `PSBT_IN_FINAL_SCRIPTWITNESS = 0x08`
+//!   `PSBT_IN_BIP32_DERIVATION = 0x06` and `PSBT_IN_FINAL_SCRIPTWITNESS = 0x08`
+//! - Per-output `PSBT_OUT_BIP32_DERIVATION = 0x02`
 //! - Strict BIP-174 magic (`psbt\xff`) and duplicate-key rejection.
 
 use crate::tx::{push_compact_size, BitcoinTx};
@@ -23,7 +24,19 @@ const PSBT_IN_WITNESS_UTXO: u8 = 0x01;
 const PSBT_IN_PARTIAL_SIG: u8 = 0x02;
 const PSBT_IN_SIGHASH_TYPE: u8 = 0x03;
 const PSBT_IN_WITNESS_SCRIPT: u8 = 0x05;
+const PSBT_IN_BIP32_DERIVATION: u8 = 0x06;
 const PSBT_IN_FINAL_SCRIPTWITNESS: u8 = 0x08;
+const PSBT_GLOBAL_XPUB: u8 = 0x01;
+const PSBT_OUT_BIP32_DERIVATION: u8 = 0x02;
+
+/// A public key -> the fingerprint and the path by which a device finds it (`OPR-94`). These are hints:
+/// nothing is derived from them.
+pub type Derivations = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// Whether BIP-174 allows this derivation field.
+fn derivation(key: &[u8], value: &[u8]) -> bool {
+    value.len() >= 4 && value.len() % 4 == 0 && policy_crypto::rev5::point(&key[1..])
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PsbtInput {
@@ -34,6 +47,7 @@ pub struct PsbtInput {
     pub sighash_type: Option<u32>,
     /// Compressed 33-byte pubkey -> DER signature (including sighash byte).
     pub partial_sigs: BTreeMap<[u8; 33], Vec<u8>>,
+    pub derivations: Derivations,
     pub final_script_witness: Option<Vec<Vec<u8>>>,
 }
 
@@ -53,9 +67,8 @@ enum Profile {
 pub struct PsbtV0 {
     pub unsigned_tx_bytes: Vec<u8>,
     pub inputs: Vec<PsbtInput>,
-    pub output_count: usize,
-    /// Outputs whose map claims a key derivation, which marks them as intended change.
-    pub(crate) derived_outputs: Vec<usize>,
+    /// The derivation fields of each output. One that has any claims to be change.
+    pub outputs: Vec<Derivations>,
 }
 
 impl PsbtV0 {
@@ -63,8 +76,7 @@ impl PsbtV0 {
         Self {
             unsigned_tx_bytes: tx.serialize_legacy(),
             inputs: vec![PsbtInput::default(); tx.inputs.len()],
-            output_count: tx.outputs.len(),
-            derived_outputs: vec![],
+            outputs: vec![Derivations::new(); tx.outputs.len()],
         }
     }
 
@@ -104,6 +116,7 @@ impl PsbtV0 {
             if let Some(ref ws) = inp.witness_script {
                 write_kv(&mut out, &[PSBT_IN_WITNESS_SCRIPT], ws);
             }
+            write_derivations(&mut out, PSBT_IN_BIP32_DERIVATION, &inp.derivations);
             if let Some(ref wit) = inp.final_script_witness {
                 let mut val = Vec::new();
                 push_compact_size(&mut val, wit.len() as u64);
@@ -116,9 +129,9 @@ impl PsbtV0 {
             out.push(0x00); // end input map
         }
 
-        // Output maps (empty separator per output)
-        for _ in 0..self.output_count {
-            out.push(0x00);
+        for fields in &self.outputs {
+            write_derivations(&mut out, PSBT_OUT_BIP32_DERIVATION, fields);
+            out.push(0x00); // end output map
         }
         out
     }
@@ -171,6 +184,10 @@ impl PsbtV0 {
             {
                 return Err(crate::rev5::error("invalid PSBT global field"));
             }
+            // `OPR-24`: every command refuses it. It would show a signer keys that nothing here checks.
+            if k[0] == PSBT_GLOBAL_XPUB && profile != Profile::Guardian {
+                return Err(crate::rev5::error("it has a global extended public key, which no vault's file carries"));
+            }
             if k == [PSBT_GLOBAL_UNSIGNED_TX] {
                 if unsigned_tx_bytes.is_some() {
                     return Err(BtcError::Protocol(
@@ -217,6 +234,7 @@ impl PsbtV0 {
                         PSBT_IN_PARTIAL_SIG => !matches!(k.len(), 34 | 66),
                         PSBT_IN_SIGHASH_TYPE => k.len() != 1 || v.len() != 4,
                         PSBT_IN_WITNESS_SCRIPT => k.len() != 1,
+                        PSBT_IN_BIP32_DERIVATION => profile == Profile::Artifact && !derivation(&k, &v),
                         _ => false,
                     }
                 {
@@ -256,6 +274,9 @@ impl PsbtV0 {
                     PSBT_IN_WITNESS_SCRIPT if k.len() == 1 => {
                         pin.witness_script = Some(v);
                     }
+                    PSBT_IN_BIP32_DERIVATION if derivation(&k, &v) => {
+                        pin.derivations.insert(k[1..].to_vec(), v);
+                    }
                     PSBT_IN_FINAL_SCRIPTWITNESS if k.len() == 1 => {
                         let mut c = 0usize;
                         let count = read_compact_size(&v, &mut c)?;
@@ -281,23 +302,19 @@ impl PsbtV0 {
         }
 
         // Consume output maps
-        let mut derived_outputs = Vec::new();
-        for index in 0..out_count {
+        let mut outputs = vec![Derivations::new(); out_count];
+        for fields in &mut outputs {
             keys.clear();
             while let Some((key, value)) = read_kv(bytes, &mut cursor)? {
-                if key[0] == 2 && derived_outputs.last() != Some(&index) {
-                    derived_outputs.push(index);
-                }
-                if rev5
-                    && (!keys.insert(key.clone())
-                        || (key[0] == 2
-                            && (value.len() < 4
-                                || value.len() % 4 != 0
-                                || !policy_crypto::rev5::point(&key[1..]))))
-                {
+                let derived = key[0] == PSBT_OUT_BIP32_DERIVATION;
+                let valid = derived && derivation(&key, &value);
+                if rev5 && (!keys.insert(key.clone()) || (derived && !valid)) {
                     return Err(crate::rev5::error(
                         "duplicate PSBT output key or invalid public derivation",
                     ));
+                }
+                if valid {
+                    fields.insert(key[1..].to_vec(), value);
                 }
             }
         }
@@ -308,9 +325,14 @@ impl PsbtV0 {
         Ok(Self {
             unsigned_tx_bytes,
             inputs,
-            output_count: out_count,
-            derived_outputs,
+            outputs,
         })
+    }
+}
+
+fn write_derivations(out: &mut Vec<u8>, kind: u8, fields: &Derivations) {
+    for (point, value) in fields {
+        write_kv(out, &[&[kind], &point[..]].concat(), value);
     }
 }
 

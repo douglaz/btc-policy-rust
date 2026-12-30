@@ -3,7 +3,7 @@
 
 use crate::address::address_of;
 use crate::inventory::created_output;
-use crate::psbt::{PsbtInput, PsbtV0};
+use crate::psbt::{Derivations, PsbtInput, PsbtV0};
 use crate::rev5::{display_prev, Coin, Role, Rules, Spend};
 use crate::tx::{BitcoinTx, TxInput, SIGHASH_ALL};
 use crate::vault_script::VaultScript;
@@ -153,8 +153,8 @@ impl Member {
         inputs.map(|input| (input.prev_txid_le, input.prev_vout)).collect()
     }
 
-    /// The one form that a guardian gets (`OPR-46`): no creating transaction, and only the fields that
-    /// were checked and shown.
+    /// The one form that a guardian gets (`OPR-46`): no creating transaction, no derivation field, and
+    /// only what was checked and shown.
     pub fn wire(&self, vault: &VaultScript) -> PsbtV0 {
         wire(&self.psbt, vault)
     }
@@ -178,6 +178,7 @@ fn wire(psbt: &PsbtV0, vault: &VaultScript) -> PsbtV0 {
             ..PsbtInput::default()
         };
     }
+    wire.outputs.fill(Derivations::new());
     wire
 }
 
