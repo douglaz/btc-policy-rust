@@ -29,6 +29,8 @@ const SLACK: u64 = 60;
 thread_local! {
     /// Added to the delays of the federations that this test prepares, and to its requests' expiry.
     static LONGER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Added to the hold of those federations alone.
+    static HOLD_LONGER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The guardians of the federations that this test prepares.
     static GUARDIANS: std::cell::Cell<u16> = const { std::cell::Cell::new(3) };
 }
@@ -253,7 +255,7 @@ impl Federation {
         spec.as_object_mut().unwrap().remove("escape_operator");
         for (name, value) in [
             ("max_derivation_index", 1),
-            ("hold_secs", HOLD + LONGER.get()),
+            ("hold_secs", HOLD + LONGER.get() + HOLD_LONGER.get()),
             ("duress_delay_secs", DURESS + LONGER.get()),
             ("epsilon_secs", 0),
             ("combine_slack_secs", slack),

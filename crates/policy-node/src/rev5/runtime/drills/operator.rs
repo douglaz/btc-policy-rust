@@ -4,7 +4,7 @@
 use super::*;
 use policy_btc::address::address_of;
 use policy_operator::delivery::Clock;
-use policy_operator::spend::spend;
+use policy_operator::spend::{freeze, spend};
 use policy_operator::submit::Io;
 use std::ffi::OsString;
 use std::os::fd::AsFd;
@@ -77,7 +77,10 @@ impl Office {
             at: &|_| (),
             clock: &Hasty(over),
         };
-        let status = spend(&given, &mut io);
+        let status = match args[0] {
+            "freeze" => freeze(&given, &mut io),
+            _ => spend(&given, &mut io),
+        };
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (status, text(out), text(err))
     }
@@ -182,4 +185,34 @@ fn live_bitcoind_the_operator_watches_after_a_lost_answer() {
     assert!(err.contains("node 0: refusal NONCE_REPLAYED"), "{err}");
     assert_eq!(office.pool(), [second]);
     assert_eq!(std::fs::read_to_string(office.path("journal")).unwrap().lines().count(), 2);
+}
+
+/// A second PIN stops a payment that the first one started. The payment is held for 29 seconds, and
+/// Lockdown comes 3 seconds after the freeze.
+#[test]
+fn live_bitcoind_the_operator_freezes_a_payment() {
+    HOLD_LONGER.set(25);
+    let Some(office) = Office::open(5, &[0.1]) else { return };
+    let port = office.federation.ports[0];
+    let (_, _, escape) = office.plan("pair", "2000000");
+    let (saved, over) = (office.path("saved"), AtomicBool::new(false));
+    thread::scope(|scope| {
+        let submitted = scope.spawn(|| office.submit("pair", &["--save", &saved], &over));
+        until(20, "an accepted payment", || {
+            let reply = http(port, "GET", "/pending", b"", 1)?;
+            (reply["pending"].as_array()?.len() == 1).then_some(())
+        });
+        let frozen = scope.spawn(|| {
+            let args = ["freeze", "--request", &saved, "--watch-grace-secs", "80"];
+            office.run(&args, &format!("SPEND\n{DURESS_PIN}\n"), &over)
+        });
+        until(60, "the Escape", || (office.pool() == [escape.clone()]).then_some(()));
+        over.store(true, Ordering::SeqCst);
+        for command in [submitted, frozen] {
+            let (status, out, err) = command.join().unwrap();
+            assert_eq!(status, 1, "{out}{err}");
+            assert!(err.contains("accepted the request") && err.contains("inconclusive: "), "{err}");
+        }
+    });
+    assert!((0..5).all(|member| office.federation.health(member).locked_down));
 }

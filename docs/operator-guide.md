@@ -413,3 +413,45 @@ key and a PIN. The journal helps against nobody who controls this machine: nothi
 19. While a payment over pending change is resident, the next Spend is refused; this lasts until the
     first parent confirms, or the first parent or that payment leaves the mempool, with no protocol
     time bound. During the Hold the payment is not resident and this does not apply.
+
+## 6. Freezing a payment
+
+If you were forced to authorize a payment, or you think that the PIN is known, the guardians can still stop
+it while they hold it. Give `spend submit` the argument `--save <NEW_PATH>` each time. It keeps the signed
+pair with its expiry in a file that has no PIN. While that first command still watches, or after you ended
+it, run this:
+
+```bash
+btc-policy-operator-rs freeze --sealed sealed --key coordinator.key --request payment.saved \
+  --core 127.0.0.1:18443 --core-auth ~/.bitcoin/regtest/.cookie \
+  --journal ~/vault-journal --watch-grace-secs 600
+```
+
+It shows the pair as `spend submit` does, asks for `SPEND` and the PIN, and sends the same payment once more
+with the same expiry. **Type the PIN that you chose for duress.** The program cannot tell the two PINs apart:
+it says and does the same for both, so nobody who looks on learns which one you typed.
+
+The watch looks for the payment, not for its Escape. A freeze that works therefore ends like this, with exit
+status 1:
+
+```text
+Type SPEND to authorize:SPEND
+PIN: 
+delivery may already have happened; terminating ingress/watch is NOT proof the transaction did not/will not broadcast; the change may already be spent; NEVER reissue without an independent chain check.
+node 0: accepted
+node 0 accepted the request
+commitment id 276e8848aa5e6b264291372f71770250306e58cb0c09315a5775f1a83668e9e1
+...
+watch: Bitcoin Core does not show the transaction. Looking again
+inconclusive: the watch ended, and Bitcoin Core never showed the transaction
+delivery may already have happened; terminating ingress/watch is NOT proof the transaction did not/will not broadcast; the change may already be spent; NEVER reissue without an independent chain check.
+```
+
+- **Do not look for a Lockdown while you may still be watched.** Once you are safe, `/healthz` of each
+  guardian shows it. If some of them are not locked down, start the next freeze at one of those, with
+  `--node` and its index in the manifest.
+- The freeze cannot be undone. The guardians that take it lock down, and the coins go to the escape wallet.
+- It takes back no signature that a guardian has given already, and it needs enough guardians before the
+  payment is due. So do it at once. `observed` means that the payment went out.
+- Do it before the saved expiry, or the program refuses the file. Then make a new pair with `spend plan`,
+  sign it, and give `spend submit` the same PIN.

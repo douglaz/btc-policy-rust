@@ -1,10 +1,10 @@
-//! `spend plan` and `spend submit` (`OPR-42`, `OPR-43`).
+//! `spend plan` and `spend submit` (`OPR-42`, `OPR-43`), and `freeze` (`OPR-90`).
 
 use crate::notice::{help, notice};
 use crate::recover::{refuse_used_path, say, status, with_reader, Args, At, Core, Stop};
 use crate::rev5::publish;
 use crate::submit::{
-    approve, deliver, read_psbt, settle, Approved, Io, Live, Outcome, Reports, Route,
+    approve, deliver, read_psbt, settle, Approved, Expiry, Io, Live, Outcome, Reports, Route,
     ROUTE,
 };
 use crate::terminal;
@@ -13,12 +13,16 @@ use policy_btc::compose::{self, Payment};
 use policy_btc::rev5::first_script;
 use policy_btc::signer::{Group, Stage};
 use policy_btc::view::Refusal;
-use policy_fed::rev5::{object, quote};
+use policy_fed::rev5::{artifact_json, object, quote, read_public_file};
+use serde::Deserialize;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+/// The most bytes of a saved pair. A guardian takes no request of this size.
+const SAVED: usize = 4 << 20;
 
 const SPEND: &str = "\
 Usage:
@@ -52,7 +56,7 @@ The offer goes on for --valid-secs at most, and for 60 seconds at one endpoint. 
 --valid-secs, a slow endpoint early in the order can use up the time of those after it. --node starts
 the offer at another guardian, by its index in the manifest.
 
---save keeps the signed pair and its expiry in a new file. The file has no PIN.
+--save keeps the signed pair in a new file for `freeze`. The file has no PIN.
 
 --journal is your own record of what you authorized. Each command adds its request to it before it
 sends anything. It helps you find a request that somebody else made with a stolen user key and PIN.
@@ -71,10 +75,40 @@ If the terminal shows nothing that you type after the program was killed at the 
 What the display of a payment cannot show:
 ";
 
+const FREEZE: &str = "\
+Usage:
+  btc-policy-operator-rs freeze --sealed <DIR> --key <PATH> --request <PATH> --core <IP:PORT>
+    --core-auth <PATH> --journal <PATH> --watch-grace-secs <POSITIVE_U64> [--node <INDEX>]
+";
+
+const FREEZE_HELP: &str = "
+Sends a pair that `spend submit --save` kept once more, with its own expiry, under the PIN that you type
+now. It shows the pair again and asks you to type SPEND first. The PIN decides what the guardians do.
+This program behaves in the same way for each PIN and cannot tell which one you typed.
+
+Do it before the saved expiry. A file whose expiry is over or missing is refused. Send the pair as a new
+request with `spend submit` then.
+
+An acceptance ends the offer, and a guardian that took the pair before can take it again. If some of the
+guardians are locked down afterwards and others are not, start the next freeze at one that is not, with
+--node and its index in the manifest.
+
+The other arguments, the watch and the exit status are those of `spend submit`. The watch looks for the
+payment of the pair and not for its Escape, so a freeze that works usually ends inconclusive, with exit
+status 1. Ask each guardian's /healthz for the Lockdown. The offer goes on until the saved expiry at
+most, and a slow endpoint early in the order can use up the time of those after it.
+";
+
 /// The arguments after `spend`. Returns the exit status.
 pub fn spend(args: &[OsString], io: &mut Io<'_>) -> u8 {
     let result = command(args, io);
     status(result, SPEND, io.err)
+}
+
+/// The arguments after `freeze`. Returns the exit status.
+pub fn freeze(args: &[OsString], io: &mut Io<'_>) -> u8 {
+    let result = resend(args, io);
+    status(result, FREEZE, io.err)
 }
 
 fn command(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
@@ -90,7 +124,7 @@ fn command(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     }
 }
 
-/// The request as the offline verifier reads it.
+/// The request as the offline verifier reads it and as `freeze` gets it back.
 fn pair(live: &Live, hot: &str, escape: &str) -> String {
     let members = [("wallet_id", &live.manifest.wallet_id[..]), ("spend", hot), ("escape", escape)];
     object(&members.map(|(name, text)| (name, quote(text))), "  ")
@@ -212,7 +246,7 @@ fn submit(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     drop((hot, escape));
     let approved = approve(&live, group, io)?;
     let mut saved = save.map(|path| Saved::new(&path, &live, &approved)).transpose()?;
-    let sent = send(&live, &route, &approved, lasts, &mut saved, io);
+    let sent = send(&live, &route, &approved, Expiry::After(lasts), &mut saved, "", io);
     match (sent, saved) {
         (Err(stop), Some(saved)) => Err(saved.withdraw(stop)),
         (Err(stop), None) => Err(stop),
@@ -225,8 +259,9 @@ fn send(
     live: &Live,
     route: &Route,
     approved: &Approved,
-    lasts: u64,
+    expiry: Expiry,
     saved: &mut Option<Saved>,
+    undelivered: &str,
     io: &mut Io<'_>,
 ) -> Result<Result<(), Stop>, Stop> {
     let pin = terminal::pin(io.input, io.err)?;
@@ -236,9 +271,48 @@ fn send(
             .add(&format!("  \"expiry\": {expiry}\n}}\n"))
             .map_err(|error| Stop::Refused(format!("--save cannot be written: {error}. Nothing was sent"))),
     };
-    let offered = deliver(live, route, approved, Some(pin), lasts, &mut keep, io)?;
+    let offered = deliver(live, route, approved, Some(pin), expiry, &mut keep, io)?;
     let mut reports = Reports::default();
-    let outcome = settle(route, approved, offered, "", "", &mut reports, io);
+    let outcome = settle(route, approved, offered, "", undelivered, &mut reports, io);
     let observed = outcome == Outcome::Observed && !reports.lost;
     Ok(if observed { Ok(()) } else { Err(Stop::Told) })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedPair {
+    spend: Members,
+    expiry: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Members {
+    wallet_id: String,
+    spend: String,
+    escape: String,
+}
+
+fn resend(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
+    if args.iter().any(|arg| arg == "--help") {
+        return say(io.out, &format!("{FREEZE}{FREEZE_HELP}"));
+    }
+    let args = Args::read(args, &[&ROUTE[..], &["--request"]].concat(), "")?;
+    let route = Route::parse(&args)?;
+    let request = Path::new(args.need("--request")?);
+    let live = route.open(None, io)?;
+    let text = read_public_file(request, SAVED).map_err(|error| format!("--request: {error}"))?;
+    let saved: SavedPair = artifact_json(&text)
+        .map_err(|_| "--request is not a finished file of spend submit --save. Nothing was sent")?;
+    if saved.spend.wallet_id != live.manifest.wallet_id {
+        return Err("--request is a pair of another vault. Nothing was sent".into());
+    }
+    if saved.expiry <= io.clock.wall() {
+        return Err("the saved pair has expired. Send it as a new request with spend submit".into());
+    }
+    let pair = (saved.spend.spend.as_bytes(), saved.spend.escape.as_bytes());
+    let group = Group::spend(pair.0, pair.1, &live.policy(), Stage::Signed)?;
+    let approved = approve(&live, group, io)?;
+    let undelivered = " Nothing was frozen: the saved payment can still go out. Send the freeze again.";
+    send(&live, &route, &approved, Expiry::At(saved.expiry), &mut None, undelivered, io)?
 }

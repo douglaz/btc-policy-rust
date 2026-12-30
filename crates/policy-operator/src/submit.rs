@@ -220,6 +220,13 @@ pub(crate) fn approve(live: &Live, group: Group, io: &mut Io<'_>) -> Result<Appr
     })
 }
 
+/// When a request ends.
+#[derive(Clone, Copy)]
+pub(crate) enum Expiry {
+    After(u64),
+    At(u64),
+}
+
 /// A request that was offered. Nothing of the request itself is left in it.
 pub(crate) struct Offered {
     id: String,
@@ -235,14 +242,17 @@ pub(crate) fn deliver(
     route: &Route,
     approved: &Approved,
     pin: Option<Pin>,
-    lasts: u64,
+    expiry: Expiry,
     keep: &mut dyn FnMut(u64) -> Result<(), Stop>,
     io: &mut Io<'_>,
 ) -> Result<Offered, Stop> {
     let credential = live.credential(&route.key)?;
     // One reading of both clocks, with nothing between them (`OPR-47`).
     let (now, started) = (io.clock.wall(), io.clock.now());
-    let expiry = now.checked_add(lasts).ok_or("the expiry is out of range")?;
+    let expiry = match expiry {
+        Expiry::After(lasts) => now.checked_add(lasts).ok_or("the expiry is out of range")?,
+        Expiry::At(expiry) => expiry,
+    };
     let left = expiry.checked_sub(now).filter(|left| *left > 0);
     let left = left.ok_or("the request has expired. Nothing was sent")?;
     let deadline = started.checked_add(Duration::from_secs(left));

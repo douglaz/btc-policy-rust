@@ -1,4 +1,4 @@
-//! `spend plan` and `spend submit` with a scripted Bitcoin Core and guardians that listen on
+//! `spend plan`, `spend submit` and `freeze` with a scripted Bitcoin Core and guardians that listen on
 //! this machine. The commands run in this process, so that a test can look for what they leave in it.
 
 use super::*;
@@ -7,7 +7,7 @@ use crate::copies::copies;
 use crate::delivery::tests::Held;
 use crate::recover::tests::{decode, serve, unsigned, Deposit, Fault, TIP, TO};
 use crate::rev5::{assemble, seal};
-use crate::spend::spend;
+use crate::spend::{freeze, spend};
 use policy_btc::psbt::PsbtV0;
 use policy_btc::tx::{BitcoinTx, TxInput};
 use policy_crypto::rev5::{random, verify};
@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 /// Only one test types it, because that test counts its copies.
 const PIN: &str = "pin-5f1c-a77e";
+const OTHER_PIN: &str = "nip-e77a-c1f5";
 
 /// What one request was when a guardian had read it.
 struct Seen {
@@ -242,8 +243,9 @@ impl Desk {
         self.calls.lock().unwrap().clear();
         let (cookie, sealed) = (self.path("cookie"), self.live.folder.to_str().unwrap().to_owned());
         let shared = ["--sealed", &sealed, "--core", &self.core, "--core-auth", &cookie];
-        let own = args[2..].iter().chain(&shared);
-        let given: Vec<OsString> = args[1..2].iter().chain(own).map(OsString::from).collect();
+        let words = if args[0] == "freeze" { 1 } else { 2 };
+        let own = args[words..].iter().chain(&shared);
+        let given: Vec<OsString> = args[1..words].iter().chain(own).map(OsString::from).collect();
         let (input, mut keys) = std::io::pipe().unwrap();
         keys.write_all(typed.as_bytes()).unwrap();
         drop(keys);
@@ -255,7 +257,10 @@ impl Desk {
             at: &|_| (),
             clock: &self.clock,
         };
-        let status = spend(&given, &mut io);
+        let status = match args[0] {
+            "freeze" => freeze(&given, &mut io),
+            _ => spend(&given, &mut io),
+        };
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (status, text(out), text(err))
     }
@@ -306,6 +311,12 @@ impl Desk {
         }
         args.extend(more);
         self.run(&args, typed, closes)
+    }
+
+    fn freeze(&self, typed: &str) -> (u8, String, String) {
+        let [key, saved, journal] = ["key", "saved", "journal"].map(|name| self.path(name));
+        let args = ["freeze", "--key", &key, "--request", &saved, "--journal", &journal];
+        self.run(&[&args[..], &["--watch-grace-secs", "4000"]].concat(), typed, ("", ""))
     }
 }
 
@@ -411,6 +422,21 @@ fn a_pair_is_sent_as_it_was_shown_and_only_the_chain_ends_the_watch() {
     for text in [&out, &err, &journal, &kept, &shown] {
         assert!(!text.contains(PIN) && !text.contains("CHOSEN"), "{text}");
     }
+
+    // `freeze` sends the same pair and expiry in another request, and is the same for each PIN.
+    desk.coins(vec![coin(change)]);
+    let ends: Vec<_> = [PIN, OTHER_PIN].iter().map(|pin| desk.freeze(&typed(pin))).collect();
+    assert_eq!(ends[0].0, 0, "{}", ends[0].2);
+    let same = |text: &str| -> String {
+        let lines = text.lines().filter(|line| !line.starts_with("commitment id "));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!((ends[0].0, &ends[0].1, same(&ends[0].2)), (ends[1].0, &ends[1].1, same(&ends[1].2)));
+    let seen = desk.seen.lock().unwrap();
+    let sent: Vec<_> = seen.iter().map(|seen| Request::parse(&seen.body).unwrap()).collect();
+    let (first, last) = (&sent[0], sent.last().unwrap());
+    assert_eq!((first.primary(), first.expiry()), (last.primary(), last.expiry()));
+    assert!(first.nonce() != last.nonce() && last.pin() == OTHER_PIN);
 }
 
 #[test]
@@ -480,6 +506,15 @@ fn only_a_request_that_never_left_may_be_sent_again() {
     assert!(err.contains("inconclusive: ") && err.matches(WARNING).count() == 3, "{err}");
     assert!(!out.contains("observed") && !err.contains(NO_DELIVERY));
     assert!(Path::new(&saved).exists());
+    // The request has expired since, and a saved pair without its end is unfinished.
+    let (status, _, err) = desk.freeze(&words);
+    assert!(status == 1 && err.contains("has expired"), "{err}");
+    let whole = std::fs::read_to_string(&saved).unwrap();
+    std::fs::write(&saved, whole.split("  \"expiry\"").next().unwrap()).unwrap();
+    let (status, _, err) = desk.freeze(&words);
+    assert!(status == 1 && err.contains("not a finished file"), "{err}");
+    std::fs::write(&saved, whole.replace(&desk.live.manifest.wallet_id, &"00".repeat(32))).unwrap();
+    assert!(desk.freeze(&words).2.contains("another vault"));
     std::fs::remove_file(&saved).unwrap();
 
     // A report that is lost after the offer ends no watch, and the exit status shows it.
