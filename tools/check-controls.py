@@ -937,7 +937,7 @@ set_option genCtorIdx false in
 inductive Planted.Two | first | second
 unsafe def Planted.Two.ctorIdx._impl (_ : Planted.Two) : Nat := 1
 @[implemented_by Planted.Two.ctorIdx._impl] def Planted.Two.ctorIdx (two : Planted.Two) : Nat :=
-  Planted.Two.casesOn two 0 1
+  Planted.Two.casesOn two (nat_lit 0) (nat_lit 1)
 """
 COMPILED_OVERRIDE_REFUSALS = """FAIL: Planted.replaced has an implemented_by attribute
 FAIL: Planted.foreign has an extern attribute
