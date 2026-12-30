@@ -218,7 +218,7 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
     spec["escape_operator"] = json!({"recipient": 1, "endpoint": "127.0.0.1:7000"});
     let (input, assembly) = (root.0.join("ceremony.json"), root.0.join("assembly"));
     fs::write(&input, spec.to_string()).unwrap();
-    assemble(&input, &assembly).unwrap();
+    assemble(&input, &assembly, false).unwrap();
 
     for (id, guardian) in guardians.iter().enumerate() {
         let (code, signature) = guardian.ask(
@@ -236,7 +236,7 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         .output()
         .unwrap();
     assert_eq!(unprinted.status.code(), Some(128));
-    seal(&assembly).unwrap();
+    seal(&assembly, false).unwrap();
 
     let guardian = &guardians[0];
     let template = fs::read_to_string(assembly.join("sealed/node-0.toml")).unwrap();

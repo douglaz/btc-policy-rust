@@ -299,12 +299,42 @@ impl Spec {
     }
 }
 
-fn public_namespace(directory: &Path) -> Result<(), String> {
+/// Whether a filesystem keeps no modes: that of FAT and exFAT media (`MAN-40`).
+fn modeless(directory: &Path) -> Result<bool, String> {
+    let found = rustix::fs::statfs(directory).map_err(|err| err.to_string())?;
+    Ok([0x4d44, 0x2011_bab0].contains(&(found.f_type as u64)))
+}
+
+/// `MAN-40`: nobody else may be able to replace what the ceremony writes. Returns whether the folder can
+/// not tell, which the owner has to accept with the flag that is `allowed`.
+fn public_namespace(directory: &Path, allowed: bool) -> Result<bool, String> {
     let metadata = directory.metadata().map_err(|err| err.to_string())?;
-    if !metadata.is_dir() || metadata.permissions().mode() & 0o022 != 0 {
+    if !metadata.is_dir() {
+        return Err("the parent of the ceremony's files is no folder".into());
+    }
+    judge_namespace(metadata.permissions().mode(), modeless(directory)?, allowed)
+}
+
+fn judge_namespace(mode: u32, modeless: bool, allowed: bool) -> Result<bool, String> {
+    if modeless && !allowed {
+        return Err("this filesystem keeps no modes, so anybody who can write to it could replace the \
+             ceremony's files. --allow-shared-parent accepts that"
+            .into());
+    }
+    if !modeless && mode & 0o022 != 0 {
         return Err("ceremony directory must have an owner-controlled namespace".into());
     }
-    Ok(())
+    Ok(modeless)
+}
+
+/// The warning, and the line for the audit record (`OPS-35`).
+fn tell_shared(shared: bool) {
+    if shared {
+        eprintln!(
+            "WARNING: this filesystem keeps no modes, so anybody who can write to it can replace the ceremony's files"
+        );
+        println!("override: --allow-shared-parent");
+    }
 }
 
 /// Create a folder with these files, owner-only whatever the umask (`MAN-32`). Nothing is created
@@ -318,8 +348,13 @@ pub(crate) fn publish(directory: &Path, files: Vec<(String, String)>) -> Result<
     DirBuilder::new()
         .mode(0o700)
         .create(directory)
-        .and_then(|()| fs::set_permissions(directory, Permissions::from_mode(0o700)))
         .map_err(|err| err.to_string())?;
+    // A filesystem without modes refuses this one, and `public_namespace` has judged that already.
+    if let Err(error) = fs::set_permissions(directory, Permissions::from_mode(0o700)) {
+        if !modeless(directory)? {
+            return Err(error.to_string());
+        }
+    }
     for (name, text) in files {
         create_file(&directory.join(name), &text)?;
     }
@@ -328,11 +363,12 @@ pub(crate) fn publish(directory: &Path, files: Vec<(String, String)>) -> Result<
     Ok(header)
 }
 
-pub fn assemble(path: &Path, out: &Path) -> Result<(), String> {
-    public_namespace(
+pub fn assemble(path: &Path, out: &Path, allow_shared: bool) -> Result<(), String> {
+    let shared = public_namespace(
         out.parent()
             .filter(|value| !value.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
+        allow_shared,
     )?;
     let text = read_public_file(path, CONFIG_LIMIT)?;
     let spec = Spec::read(&text)?;
@@ -345,6 +381,7 @@ pub fn assemble(path: &Path, out: &Path) -> Result<(), String> {
     files.push(("independence.txt".into(), independence));
     files.extend(spec.templates(&manifest, "unsigned.toml")?);
     files.push(("ceremony.json".into(), text));
+    tell_shared(shared);
     publish(out, files)?;
     println!(
         "manifest_hash {}\nwallet_id {}\nassembled {} unsigned templates in {}",
@@ -356,8 +393,8 @@ pub fn assemble(path: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn seal(assembly: &Path) -> Result<(), String> {
-    public_namespace(assembly)?;
+pub fn seal(assembly: &Path, allow_shared: bool) -> Result<(), String> {
+    let shared = public_namespace(assembly, allow_shared)?;
     let spec = Spec::read(&read_artifact(assembly, "ceremony.json")?)?;
     let endorsements = (0..spec.guardians.len())
         .map(|index| {
@@ -394,6 +431,7 @@ pub fn seal(assembly: &Path) -> Result<(), String> {
     if out.symlink_metadata().is_ok() {
         return Err("sealed directory already exists".into());
     }
+    tell_shared(shared);
     let stage = assembly.join(format!(".sealed-staging-{}", hex::encode(random::<16>()?)));
     publish(&stage, files)?;
     check_backup(&stage)?;
@@ -611,8 +649,21 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(spec).unwrap()).unwrap();
         listed["guardians"][0] = values(&listed["guardians"][0].to_string());
         fs::write(spec, listed.to_string()).unwrap();
-        let refused = assemble(spec, &sealed.with_file_name("other")).unwrap_err();
+        let refused = assemble(spec, &sealed.with_file_name("other"), false).unwrap_err();
         assert!(refused.contains("expected an object"));
+    }
+
+    #[test]
+    fn only_a_filesystem_without_modes_can_be_accepted_with_the_flag() {
+        for allowed in [false, true] {
+            assert_eq!(judge_namespace(0o40755, false, allowed), Ok(false));
+            judge_namespace(0o40775, false, allowed).unwrap_err();
+        }
+        // Such a filesystem shows whatever modes it was mounted with.
+        for mode in [0o40700, 0o40777] {
+            assert!(judge_namespace(mode, true, false).unwrap_err().contains("--allow-shared-parent"));
+            assert_eq!(judge_namespace(mode, true, true), Ok(true));
+        }
     }
 
     #[test]
@@ -670,7 +721,7 @@ mod tests {
         });
         let path = root.0.join("spec.json");
         fs::write(&path, spec.to_string()).unwrap();
-        assemble(&path, &assembly).unwrap();
+        assemble(&path, &assembly, false).unwrap();
         let manifest: Manifest =
             serde_json::from_str(&fs::read_to_string(assembly.join("manifest.json")).unwrap())
                 .unwrap();
@@ -692,7 +743,7 @@ mod tests {
             )
             .unwrap();
         }
-        seal(&assembly).unwrap();
+        seal(&assembly, false).unwrap();
         let sealed = assembly.join("sealed");
         let mut manifest = check_backup(&sealed).unwrap();
         let original = manifest.json();

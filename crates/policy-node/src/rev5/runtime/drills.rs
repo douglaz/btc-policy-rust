@@ -267,14 +267,14 @@ impl Federation {
         }
         let (input, assembly) = (folder.0.join("ceremony.json"), folder.0.join("assembly"));
         std::fs::write(&input, spec.to_string()).unwrap();
-        assemble(&input, &assembly).unwrap();
+        assemble(&input, &assembly, false).unwrap();
         for (id, held) in held.iter().enumerate() {
             let template =
                 std::fs::read(assembly.join(format!("node-{id}.unsigned.toml"))).unwrap();
             let signature = held.endorse(&template, false).unwrap();
             std::fs::write(assembly.join(format!("endorsement-{id}.txt")), signature).unwrap();
         }
-        seal(&assembly).unwrap();
+        seal(&assembly, false).unwrap();
 
         let (mut facts, mut members) = (None, Vec::new());
         for (id, held) in held.into_iter().enumerate().take(live) {

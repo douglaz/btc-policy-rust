@@ -7,6 +7,7 @@ use policy_operator::delivery::Monotonic;
 use policy_operator::funding;
 use policy_operator::recover::{self, At};
 use policy_operator::refresh;
+use policy_operator::sign;
 use policy_operator::spend;
 use policy_operator::submit::Io;
 use policy_operator::watch::snapshot_vault;
@@ -62,8 +63,8 @@ fn usage() -> String {
         "Usage: btc-policy-operator-rs <command> [args...]\n\
          Commands:\n  \
            key new --out FILE\n  \
-           ceremony assemble --spec FILE --out DIR\n  \
-           ceremony seal --assembly DIR\n  \
+           ceremony assemble --spec FILE --out DIR [--allow-shared-parent]\n  \
+           ceremony seal --assembly DIR [--allow-shared-parent]\n  \
            backup-verify-v2 DIR\n  \
            backup-verify <descriptor-backup.json>\n  \
            escape-cpfp <prev_txid> <prev_vout> <prev_sats> <cold_script_hex> <parent_fee> <max_parent_fee> <child_fee> <max_child_fee>\n  \
@@ -73,6 +74,7 @@ fn usage() -> String {
            spend plan | spend submit (see spend --help)\n  \
            freeze (see freeze --help)\n  \
            refresh plan | refresh submit (see refresh --help)\n  \
+           test-sign (see test-sign --help)\n  \
            psbt-inspect <psbt_hex_file>\n  \
            watch <threshold> <peers> <descriptor-backup.json> [rpc_host rpc_cookie]\n  \
            status <peers>\n",
@@ -82,14 +84,14 @@ fn usage() -> String {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     let name = raw.first().and_then(|name| name.to_str()).unwrap_or_default();
-    if ["receive", "balance", "recover", "spend", "freeze", "refresh"].contains(&name) {
+    if ["receive", "balance", "recover", "spend", "freeze", "refresh", "test-sign"].contains(&name) {
         // The dust check needs it, and nobody should have to know that in an emergency.
         std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
         let at = Arc::new(Mutex::new(At::Reading));
         // Nobody may take the end of a command that submits for a statement about the request, so it has
-        // no handler (`OPR-51`).
-        let submits = name == "freeze" || raw.get(1).is_some_and(|arg| arg == "submit");
-        if submits {
+        // no handler (`OPR-51`). What the others of these hold is a key.
+        let holds = ["freeze", "test-sign"].contains(&name) || raw.get(1).is_some_and(|arg| arg == "submit");
+        if holds {
             // The PIN and the credential stay out of a dump, and out of reach of a debugger.
             use rustix::process::{set_dumpable_behavior, DumpableBehavior};
             set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
@@ -123,6 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match name {
                     "spend" => spend::spend(args, &mut io),
                     "refresh" => refresh::refresh(args, &mut io),
+                    "test-sign" => sign::test_sign(args, &mut io),
                     _ => spend::freeze(args, &mut io),
                 }
             }
@@ -139,12 +142,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     use std::path::Path;
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    // The flag may stand anywhere, once.
+    let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let flag = words.iter().position(|word| *word == "--allow-shared-parent");
+    let shared = flag.filter(|_| words[0] == "ceremony").map(|at| words.remove(at)).is_some();
+    match words.as_slice() {
         ["key", "new", "--out", path] => return Ok(policy_operator::rev5::key_new(Path::new(path))?),
         ["ceremony", "assemble", "--spec", spec, "--out", path] => {
-            return Ok(policy_operator::rev5::assemble(Path::new(spec), Path::new(path))?);
+            return Ok(policy_operator::rev5::assemble(Path::new(spec), Path::new(path), shared)?);
         }
-        ["ceremony", "seal", "--assembly", path] => return Ok(policy_operator::rev5::seal(Path::new(path))?),
+        ["ceremony", "seal", "--assembly", path] => {
+            return Ok(policy_operator::rev5::seal(Path::new(path), shared)?);
+        }
         ["backup-verify-v2", path] => {
             let manifest = policy_operator::rev5::check_backup(Path::new(path))?;
             println!("ok: sealed descriptor backup for {} on {}", manifest.manifest_hash, manifest.network);

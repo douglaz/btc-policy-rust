@@ -8,6 +8,7 @@ use crate::delivery::tests::Held;
 use crate::recover::tests::{decode, serve, unsigned, Deposit, Fault, TIP, TO};
 use crate::refresh::refresh;
 use crate::rev5::{assemble, seal};
+use crate::sign::test_sign;
 use crate::spend::{freeze, spend};
 use policy_btc::psbt::PsbtV0;
 use policy_btc::tx::{BitcoinTx, TxInput};
@@ -37,7 +38,7 @@ pub(crate) type Answer = Box<dyn Fn(usize, &Request) -> Option<String> + Send>;
 
 pub(crate) struct Desk {
     pub(crate) folder: PathBuf,
-    user: Key,
+    pub(crate) user: Key,
     coordinator: Arc<Key>,
     pub(crate) live: Live,
     core: String,
@@ -132,7 +133,7 @@ impl Desk {
         change(&mut spec);
         let (input, out) = (folder.join("input.json"), folder.join("vault"));
         std::fs::write(&input, spec.to_string()).unwrap();
-        assemble(&input, &out).unwrap();
+        assemble(&input, &out, false).unwrap();
         let manifest = std::fs::read_to_string(out.join("manifest.json")).unwrap();
         let manifest: Manifest = serde_json::from_str(&manifest).unwrap();
         for (node, key) in manifest.nodes.iter().zip(&members) {
@@ -140,7 +141,7 @@ impl Desk {
             let signature = hex::encode(key.sign(&digest).unwrap());
             std::fs::write(out.join(format!("endorsement-{}.txt", node.node_id)), signature).unwrap();
         }
-        seal(&out).unwrap();
+        seal(&out, false).unwrap();
         let live = Live::read(&out.join("sealed")).unwrap();
         let secret = |name: &str, text: &str| crate::rev5::create_file(&folder.join(name), text).unwrap();
         secret("cookie", "user:pass");
@@ -251,8 +252,12 @@ impl Desk {
         self.calls.lock().unwrap().clear();
         let (cookie, sealed) = (self.path("cookie"), self.live.folder.to_str().unwrap().to_owned());
         let shared = ["--sealed", &sealed, "--core", &self.core, "--core-auth", &cookie];
-        let words = if args[0] == "freeze" { 1 } else { 2 };
-        let own = args[words..].iter().chain(&shared);
+        let (words, shared) = match args[0] {
+            "freeze" => (1, &shared[..]),
+            "test-sign" => (1, &shared[..2]),
+            _ => (2, &shared[..]),
+        };
+        let own = args[words..].iter().chain(shared);
         let given: Vec<OsString> = args[1..words].iter().chain(own).map(OsString::from).collect();
         let (input, mut keys) = std::io::pipe().unwrap();
         keys.write_all(typed.as_bytes()).unwrap();
@@ -268,13 +273,14 @@ impl Desk {
         let status = match args[0] {
             "freeze" => freeze(&given, &mut io),
             "refresh" => refresh(&given, &mut io),
+            "test-sign" => test_sign(&given, &mut io),
             _ => spend(&given, &mut io),
         };
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (status, text(out), text(err))
     }
 
-    fn plan(&self, amount: &str, out: &str) -> (u8, String, String) {
+    pub(crate) fn plan(&self, amount: &str, out: &str) -> (u8, String, String) {
         let out = self.path(out);
         let args = ["spend", "plan", "--destination", &self.hot(), "--amount", amount, "--out", &out];
         self.run(&args, "", ("", ""))

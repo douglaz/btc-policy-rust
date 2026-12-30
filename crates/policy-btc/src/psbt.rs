@@ -138,7 +138,7 @@ impl PsbtV0 {
 
     /// Read an artifact that a signer of the vault takes or returns from a PSBT file, in base64 or in the
     /// binary form that some signers write.
-    pub(crate) fn read_artifact(file: &[u8]) -> Result<Self, BtcError> {
+    pub fn read_artifact(file: &[u8]) -> Result<Self, BtcError> {
         if file.starts_with(&PSBT_MAGIC) {
             return Self::decode(file, Profile::Artifact);
         }

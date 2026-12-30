@@ -25,8 +25,8 @@ use zeroize::Zeroizing;
 
 /// The most bytes of a reply to `/sign`.
 const REPLY: usize = 64 << 10;
-/// The most bytes of the coordinator's key file.
-const KEY_FILE: usize = 256;
+/// The most bytes of a key file.
+pub(crate) const KEY_FILE: usize = 256;
 
 /// The streams and the clock of one command.
 pub struct Io<'a> {

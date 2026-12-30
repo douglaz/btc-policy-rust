@@ -8,6 +8,7 @@ use crate::rev5::{display_prev, Coin, Role, Rules, Spend};
 use crate::tx::{BitcoinTx, TxInput, SIGHASH_ALL};
 use crate::vault_script::VaultScript;
 use crate::BtcError;
+use policy_crypto::rev5::Key;
 use policy_ffi::{rev5::Violation, TxOut};
 use std::collections::BTreeSet;
 
@@ -236,4 +237,25 @@ impl Group {
         let members = self.0.iter().map(|member| member.describe(vault, network));
         heading(wallet) + &members.collect::<String>()
     }
+}
+
+/// Sign every input of artifacts that were checked against this vault, with `SIGHASH_ALL`. Every digest
+/// comes before the first signature, and an error leaves the artifacts as they were (`OPR-23`).
+pub fn sign(artifacts: &mut [PsbtV0], vault: &VaultScript, key: &Key) -> Result<(), String> {
+    let mut digests = Vec::new();
+    for psbt in &*artifacts {
+        let tx = BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).map_err(reason)?;
+        for (index, input) in (0..).zip(&psbt.inputs) {
+            let coin = input.witness_utxo.as_ref().ok_or("an input states no coin")?;
+            let digest = tx.bip143_sighash(index, &vault.witness_script, coin.amount, SIGHASH_ALL);
+            digests.push(digest.map_err(reason)?);
+        }
+    }
+    let signatures: Result<Vec<_>, _> = digests.iter().map(|digest| key.sign(digest)).collect();
+    let inputs = artifacts.iter_mut().flat_map(|psbt| &mut psbt.inputs);
+    for (input, mut signature) in inputs.zip(signatures?) {
+        signature.push(SIGHASH_ALL as u8);
+        input.partial_sigs.insert(key.public_key(), signature);
+    }
+    Ok(())
 }

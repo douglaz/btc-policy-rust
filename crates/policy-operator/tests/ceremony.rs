@@ -121,7 +121,7 @@ impl Ceremony {
     fn assemble(&self, spec: &str, name: &str) -> Result<PathBuf, String> {
         let (input, out) = (self.root.join("input.json"), self.root.join(name));
         fs::write(&input, spec).unwrap();
-        assemble(&input, &out).map(|()| out)
+        assemble(&input, &out, false).map(|()| out)
     }
 
     fn endorse(&self, assembly: &Path) {
@@ -145,7 +145,7 @@ impl Ceremony {
     fn sealed(&self, name: &str) -> PathBuf {
         let assembly = self.assemble(&self.spec.to_string(), name).unwrap();
         self.endorse(&assembly);
-        seal(&assembly).unwrap();
+        seal(&assembly, false).unwrap();
         assembly.join("sealed")
     }
 
@@ -163,7 +163,7 @@ impl Ceremony {
         }
         fs::write(assembly.join("ceremony.json"), input).unwrap();
         let before = names(&assembly);
-        let refused = seal(&assembly).unwrap_err();
+        let refused = seal(&assembly, false).unwrap_err();
         assert!(refused.contains(reason), "seal: {refused}: {reason}");
         assert_eq!(names(&assembly), before);
     }
@@ -288,6 +288,15 @@ fn receive_and_balance_take_only_a_live_vault() {
     assert!(address.starts_with("bc1q") && address.len() == 63 && address.ends_with('\n'));
     assert!(note.contains("on bitcoin. Every deposit reuses it"), "{note}");
     assert!(run("balance", &["--sealed", folder]).2.contains("connect 127.0.0.1:1"));
+    // The test signer says so before it looks at a file or at the key (`OPR-30`).
+    let sign = ["--sealed", folder, "--key", "/nonexistent/key", "--psbt", "/nonexistent/psbt"];
+    let (status, out, note) = run("test-sign", &sign);
+    assert!(status == 1 && out.is_empty() && note.contains("the vault is on mainnet"), "{note}");
+    // A command line that names no command is a usage error (`OPR-4`).
+    for wrong in ["", "spent"] {
+        let (status, out, note) = run(wrong, &[]);
+        assert!(status == 2 && out.is_empty() && note.contains("Usage: "), "{note}");
+    }
     // An address that standard output did not take is no success (`OPR-4`).
     let lost = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
         .args(["receive", "--sealed", folder])
@@ -682,14 +691,30 @@ fn ceremony_json_follows_the_strict_profile() {
     let zero = spec.replace("\"max_derivation_index\":2", "\"max_derivation_index\":-0");
     let assembled = ceremony.assemble(&zero, "signed-zero").unwrap();
     ceremony.endorse(&assembled);
-    seal(&assembled).unwrap();
+    seal(&assembled, false).unwrap();
     let manifest = fs::read_to_string(assembled.join("sealed/manifest.json")).unwrap();
     assert!(manifest.contains("\"max_derivation_index\": 0"));
     ceremony.refuses_change(|spec| spec["policy"]["note"] = json!(1), "unknown field");
     let input = ceremony.root.join("bytes.json");
     fs::write(&input, [b"{\"network\":\"", &[0xff][..], b"\"}"].concat()).unwrap();
-    let refused = assemble(&input, &ceremony.root.join("bytes")).unwrap_err();
+    let refused = assemble(&input, &ceremony.root.join("bytes"), false).unwrap_err();
     assert_eq!(refused, "artifact is not UTF-8");
+    // The flag is for a filesystem without modes. A folder that others can write to stays refused.
+    fs::write(&input, &spec).unwrap();
+    let shared = ceremony.root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    for (mode, status) in [(0o770, 1), (0o700, 0)] {
+        fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
+            .args(["ceremony", "assemble", "--allow-shared-parent", "--spec"])
+            .arg(&input)
+            .arg("--out")
+            .arg(shared.join("out"))
+            .output()
+            .unwrap();
+        assert_eq!((output.status.code(), shared.join("out").exists()), (Some(status), status == 0));
+        assert!(!String::from_utf8(output.stdout).unwrap().contains("override"));
+    }
 }
 
 #[test]

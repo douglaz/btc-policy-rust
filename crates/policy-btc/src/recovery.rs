@@ -132,12 +132,12 @@ impl Vault {
         Ok((psbt, tx, payment))
     }
 
-    /// Read a signed artifact. It must be a Recovery of this vault and nothing else: every input has
-    /// the sealed lock, its whole creating transaction and two valid recovery signatures. The caller
-    /// still compares the coins with the chain.
-    pub fn finalize_recovery(&self, file: &[u8]) -> Result<SignedRecovery, String> {
+    /// Read an artifact, signed or not. It must be a Recovery of this vault and nothing else: every input
+    /// has the sealed lock and its whole creating transaction. The caller still compares the coins with
+    /// the chain.
+    pub fn read_recovery(&self, file: &[u8]) -> Result<(PsbtV0, Recovery), String> {
         let psbt = PsbtV0::read_artifact(file).map_err(reason)?;
-        let mut tx = BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).map_err(reason)?;
+        let tx = BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).map_err(reason)?;
         if tx.version != 2 || tx.locktime != 0 {
             return Err("a Recovery has version 2 and no lock time of its own".into());
         }
@@ -170,8 +170,21 @@ impl Vault {
             coins.push((point, coin.amount));
         }
         let fee = tx.fee_sats(funds).map_err(|_| "the payment is above what the coins hold")?;
+        let payment = Payment {
+            output: tx.outputs[0].clone(),
+            funds,
+            fee,
+            size,
+        };
+        Ok((psbt, Recovery { tx, coins, payment }))
+    }
+
+    /// The same for an artifact that has two valid recovery signatures on every input.
+    pub fn finalize_recovery(&self, file: &[u8]) -> Result<Recovery, String> {
+        let (psbt, mut read) = self.read_recovery(file)?;
+        let Recovery { tx, coins, .. } = &mut read;
         let mut witnesses = Vec::new();
-        for (index, (given, (_, amount))) in psbt.inputs.iter().zip(&coins).enumerate() {
+        for (index, (given, (_, amount))) in psbt.inputs.iter().zip(&*coins).enumerate() {
             let script = &self.script.witness_script;
             let digest = tx
                 .bip143_sighash(index as u32, script, *amount, SIGHASH_ALL)
@@ -205,13 +218,7 @@ impl Vault {
         for (input, witness) in tx.inputs.iter_mut().zip(witnesses) {
             input.witness = witness;
         }
-        let payment = Payment {
-            output: tx.outputs[0].clone(),
-            funds,
-            fee,
-            size,
-        };
-        Ok(SignedRecovery { tx, coins, payment })
+        Ok(read)
     }
 }
 
@@ -251,8 +258,9 @@ fn above_dust(payment: &TxOut) -> Result<bool, String> {
     }
 }
 
+/// A Recovery as its artifact gives it. Its transaction is final once it is finalized.
 #[derive(Debug)]
-pub struct SignedRecovery {
+pub struct Recovery {
     pub tx: BitcoinTx,
     /// The outpoint and the amount of each input, as its previous transaction states them.
     pub coins: Vec<(String, u64)>,

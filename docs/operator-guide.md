@@ -516,3 +516,30 @@ batch 2 of 2: observed: Bitcoin Core has the transaction, and its output 0 pays 
 A batch can also be `locally refused`, which means that nothing of it was sent, or `refused`, `inconclusive` or
 `DEFINITE NO DELIVERY`. Each of these ends the run, and the batches after it are `unsent`. What section 5
 says about them holds here too.
+
+## 8. Rehearsing with test keys (`test-sign`)
+
+On signet and regtest the program can sign with a key in a file, so that you can practise every flow without a
+hardware signer. **It refuses a mainnet vault, and nothing changes that.**
+
+```bash
+btc-policy-operator-rs key new --out user.key    # before the ceremony; its pubkey goes in ceremony.json
+btc-policy-operator-rs test-sign --sealed sealed --key user.key \
+  --psbt payment/hot.psbt --psbt payment/escape.psbt
+```
+
+```text
+vault 2f54637d5485d9beeac41a237f3edc72f0e6b00713065ebd121f0fc39c239184 authorization (caller hint; the sealed state is authority)
+primary hot-destination transaction: 281 sat fee, 2000000 sat leaving the vault, 1 input(s)
+  output 0: 2000000 sat to bcrt1qrdl6ja69zg7m8mvk4yfy6h60j262jar7z9ahj9
+  output 1: 7999719 sat to bcrt1q7kxugcyq25e035tw3k90sem8zsl2rjewjd3q33ayxtujvnlswems75vma7 (vault change)
+escape-destination transaction: 250 sat fee, 9999750 sat leaving the vault, 1 input(s)
+  output 0: 9999750 sat to bcrt1q4w4d4nx276vdhh084t447rn2c6hqsp6ncdt478dy8643kvzksars5sh6lv
+signed 2 file(s)
+```
+
+It checks the files against the sealed folder and shows them before it opens the key, and it rewrites them only
+once all of them are signed. A payment takes its two files in one command, and a refresh one command for each
+batch. The file of `recover plan` works too: run the command once with each of two recovery keys, one after the
+other, and then `recover finalize`. It asks no Bitcoin Core, so do the checks of
+[section 4](#step-2-two-holders-sign) yourself.

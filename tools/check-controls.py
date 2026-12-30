@@ -1185,6 +1185,22 @@ RUST_CONTROLS = [
         "    Ok(outcome != Outcome::NoDelivery)\n",
         "refresh::tests::the_oldest_coins_go_first_and_each_batch_waits_for_the_one_before",
     ),
+    (
+        "test-signer-takes-a-mainnet-vault",
+        "policy-operator",
+        "policy-operator/src/sign.rs",
+        'if live.manifest.network == "bitcoin" {',
+        'if live.manifest.network == "main" {',
+        "ceremony.rs::receive_and_balance_take_only_a_live_vault",
+    ),
+    (
+        "test-key-read-before-the-display",
+        "policy-operator",
+        "policy-operator/src/sign.rs",
+        "    let files = files?;\n",
+        '    let files = files?;\n    read_secret("the test key", key, KEY_FILE).map_err(|error| error.to_string())?;\n',
+        "sign::tests::a_group_is_signed_as_a_whole_after_it_was_shown",
+    ),
 ]
 
 
