@@ -183,6 +183,19 @@ impl Place {
         std::fs::rename(&self.next, &self.file).map_err(|error| named(error.to_string()))?;
         sync_folder(&self.file).map_err(|error| named(error.to_string()))
     }
+
+    /// Delete the file and what a killed run left of it. The lock's file stays, and its holder calls this.
+    pub(crate) fn delete(&self) -> Result<(), String> {
+        for path in [&self.file, &self.next] {
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(format!("{} cannot be deleted: {error}", path.display()));
+                }
+                _ => {}
+            }
+        }
+        sync_folder(&self.file).map_err(|error| format!("the deletion of {}: {error}", self.file.display()))
+    }
 }
 
 fn damaged(file: &impl std::fmt::Display) -> String {

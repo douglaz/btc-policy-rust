@@ -817,3 +817,88 @@ It writes one line for each event:
 
 An `unavailable` whose reason is that Bitcoin Core did not take the Escape can have a cause that passes: the Escape spends
 the change of a payment that this Bitcoin Core does not know, or a payment that conflicts with it is waiting there.
+
+## 10. Moving to another vault (`retire plan`, `rotate`)
+
+A vault cannot be changed. Another PIN, another guardian or another key means a new vault, and the coins have to move.
+**No way moves the whole vault and leaves it in use.** `retire plan` shows the three ways out and their limits. It reads
+the sealed folder and nothing else:
+
+```bash
+btc-policy-operator-rs retire plan --sealed sealed --balance 250000000 --successor next/sealed --record plan.json
+```
+
+`--successor` checks the next vault: the same network, no shorter recovery timelock, no fewer guardians, no lower
+threshold, and no key that the old vault uses.
+
+`rotate` then goes with you through the move. Its trigger decides what comes first:
+
+| `--trigger` | When | What comes first |
+|---|---|---|
+| `duress` | Somebody forced you | The sweep |
+| `compromise` | Somebody else may have a key, a PIN or a guardian, or a guardian release is known to be compromised | The sweep |
+| `patch`, `dead-node`, `key-change` | Planned work | The next vault |
+| `forgotten-pin`, `lost-recovery-key` | A secret is gone and nobody else has it | The next vault |
+
+### Step 1: plan
+
+```bash
+btc-policy-operator-rs rotate plan --sealed sealed --trigger compromise --record rotation.jsonl \
+  --core 127.0.0.1:8332 --core-auth ~/.bitcoin/.cookie --sweep sweep
+```
+
+It lists the coins, says whether a sweep can be composed now and which coins it leaves, and starts the audit record.
+With `--sweep` it writes `hot.psbt` and `escape.psbt`, and [your signer signs both](#signing-with-a-hardware-signer).
+After any trigger of the lower rows, give `--successor` too. If your Hot spends within the budget are enough, leave
+`--sweep` out, move the coins with [`spend`](#5-paying-from-the-vault) and go to step 3.
+
+### Step 2: sweep
+
+```bash
+btc-policy-operator-rs rotate sweep --sealed sealed --record rotation.jsonl --key coordinator.key \
+  --hot sweep/hot.psbt --escape sweep/escape.psbt --core 127.0.0.1:8332 --core-auth ~/.bitcoin/.cookie \
+  --journal journal --valid-secs 90000 --watch-grace-secs 3660
+```
+
+**This ends the vault.** Type SPEND and then the **second PIN**. The guardians lock down when their duress delay is over,
+and send the coins to the escape wallet. With the first PIN they send the small payment of the pair, and nothing is swept.
+
+- It needs as many guardians as the threshold that are not locked down. With fewer, only
+  [Recovery](#4-recovery-without-guardians) is left.
+- `--valid-secs` and `--watch-grace-secs` follow the same rules as in [`spend submit`](#step-2-submit). The command looks
+  for the Escape, and ends with status 0 when Bitcoin Core has it.
+- The [escape wallet's machine](#9-the-escape-wallets-machine-escape-wallet) can have to pay for the Escape. This command
+  may then end inconclusive although the sweep worked. Step 3 finds out.
+
+### Step 3: complete
+
+Keep the [watch](#the-alarm-watch) running until the sweep has confirmed. Then end it and run:
+
+```bash
+btc-policy-operator-rs rotate complete --sealed sealed --record rotation.jsonl \
+  --core 127.0.0.1:8332 --core-auth ~/.bitcoin/.cookie --journal journal
+```
+
+It looks at the confirmed chain alone. While one coin of the sweep is still there, it changes nothing and ends with
+status 1. Then, after `duress` or `compromise`, it deletes the watch file beside `--journal`. It refuses while a watch
+still uses that file. Other rotations delete nothing.
+
+- **It cannot find every watch.** End those on other machines, with another `--journal` or with none, and timers that
+  start one. Delete the `.watch` file beside every other journal, the files of `watch --log`, and what your own alarm
+  program kept.
+- **If `freeze` or `spend submit` sent the sweep**, run step 1 without `--sweep`, and name the request here with
+  `--request` and the commitment id that the command printed.
+- **If the next vault is made afterwards**, run this step again with `--successor` and its sealed folder. The record
+  then names both vaults.
+- **If the coins left through Recovery alone** after a compromise, there is no sweep to wait for and this step refuses.
+  End the watch and delete the `.watch` file yourself once no coin is left.
+
+### What stays yours
+
+- Pay nothing to the old address any more. No program marks it.
+- Keep the old sealed folder and at least two of its recovery keys. Somebody can still pay to the old address:
+  `balance` shows such a coin, and `recover` moves it once it has matured.
+- Choose both PINs of the next vault anew. Neither may be one of the old PINs, not even with the two swapped, and
+  neither may belong to any other vault. No program checks this.
+- Keep `rotation.jsonl` with the records of both vaults. It has one line for each step: the coins, the sweep, what was
+  left, the keys that nobody may use again, and the names of both vaults. It is private, like the journal.

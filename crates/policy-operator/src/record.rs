@@ -3,6 +3,7 @@
 
 use policy_btc::secret::private;
 use rustix::fs::OFlags;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{File, Metadata, OpenOptions};
@@ -53,17 +54,24 @@ pub(crate) fn read(path: &Path) -> Result<Held, String> {
 }
 
 fn collect(path: &Path) -> std::io::Result<Held> {
+    let mut held = Held::default();
+    for line in lines::<Line>(path)? {
+        held.ids.insert(line.commitment_id);
+        held.txids.extend(line.txids);
+    }
+    Ok(held)
+}
+
+/// The lines of an owner-only file that have this form. Every other line is passed over.
+pub(crate) fn lines<T: DeserializeOwned>(path: &Path) -> std::io::Result<Vec<T>> {
     let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let file = OpenOptions::new().read(true).custom_flags(flags.bits().cast_signed()).open(path)?;
     judge(&file.metadata()?)?;
-    let mut held = Held::default();
+    let mut lines = Vec::new();
     for line in BufReader::new(file).split(b'\n') {
-        if let Ok(line) = serde_json::from_slice::<Line>(&line?) {
-            held.ids.insert(line.commitment_id);
-            held.txids.extend(line.txids);
-        }
+        lines.extend(serde_json::from_slice(&line?));
     }
-    Ok(held)
+    Ok(lines)
 }
 
 /// Add one whole line to the record. A new file is owner-only from birth.
@@ -103,7 +111,8 @@ pub(crate) fn same_file(first: &Path, second: &Path) -> bool {
     }
 }
 
-fn append(path: &Path, entry: &Entry<'_>) -> std::io::Result<()> {
+/// One whole line at the end of an owner-only file, on the disk before this returns.
+pub(crate) fn append(path: &Path, entry: &impl Serialize) -> std::io::Result<()> {
     let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let mut file: File = OpenOptions::new()
         .read(true)

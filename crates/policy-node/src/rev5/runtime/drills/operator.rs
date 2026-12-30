@@ -1,5 +1,5 @@
 //! The Operator's program against five guardians and a real Bitcoin Core (`OPR-42` to `OPR-54`,
-//! `OPR-65`, `OPR-90`).
+//! `OPR-65`, `OPR-66`, `OPR-90`).
 
 use super::*;
 use policy_btc::address::address_of;
@@ -7,6 +7,8 @@ use policy_operator::backup::backup;
 use policy_operator::delivery::{Clock, Monotonic};
 use policy_operator::escape_wallet::escape_wallet;
 use policy_operator::refresh::refresh;
+use policy_operator::retire::retire;
+use policy_operator::rotate::rotate;
 use policy_operator::sign::test_sign;
 use policy_operator::spend::{freeze, spend};
 use policy_operator::status::{pending, status};
@@ -112,11 +114,14 @@ impl Office {
         }
         if ["status", "pending", "watch"].contains(&args[0]) {
             args.extend(["--journal", &journal]);
-        } else if !["backup", "test-sign"].contains(&args[0]) {
+        } else if !["backup", "test-sign", "retire"].contains(&args[0]) {
             args.extend(["--core", &self.core.address, "--core-auth", &cookie]);
         }
-        if args[0] == "freeze" || args[1] == "submit" {
-            args.extend(["--key", &key, "--journal", &journal]);
+        if args[0] == "freeze" || ["submit", "sweep"].contains(&args[1]) {
+            args.extend(["--key", &key]);
+        }
+        if args[0] == "freeze" || ["submit", "sweep", "complete"].contains(&args[1]) {
+            args.extend(["--journal", &journal]);
         }
         let given: Vec<OsString> = args[1..].iter().map(OsString::from).collect();
         let (input, mut keys) = std::io::pipe().unwrap();
@@ -135,6 +140,8 @@ impl Office {
             "backup" => backup(&given, &mut io),
             "test-sign" => test_sign(&given, &mut io),
             "refresh" => refresh(&given, &mut io),
+            "retire" => retire(&given, &mut io),
+            "rotate" => rotate(&given, &mut io),
             "status" => status(&given, &mut io),
             "pending" => pending(&given, &mut io),
             "watch" => watch(&given, &mut io),
@@ -472,4 +479,59 @@ fn live_bitcoind_an_escape_below_the_floor_gets_a_child() {
     assert!(office.pool().is_empty());
     let kept = office.core.call("escape", "getbalances", json!([]))["mine"]["trusted"].as_f64().unwrap();
     assert!(kept > 0.0999, "{kept}");
+}
+
+/// `OPS-59`: a vault of five guardians, one of them dead, is swept after a compromise and retired. The audit record
+/// alone tells what moved.
+#[test]
+fn live_bitcoind_the_operator_retires_a_vault() {
+    let Some(office) = Office::open(4, &[0.1, 0.05]) else { return };
+    let (core, over) = (&office.core, AtomicBool::new(false));
+    let private = std::fs::Permissions::from_mode(0o600);
+    std::fs::File::create(office.path("journal")).unwrap().set_permissions(private).unwrap();
+    let [record, sweep] = ["audit", "sweep"].map(|name| office.path(name));
+    let run = |args: &[&str], typed: &str| {
+        office.run(&[&["rotate"], args, &["--record", &record]].concat(), typed, &over)
+    };
+    let (status, out, err) = office.run(&["retire", "plan", "--balance", "15000000"], "", &over);
+    assert!(status == 0 && out.contains("3-of-5 vault"), "{out}{err}");
+    let (status, out, err) = run(&["plan", "--trigger", "compromise", "--sweep", &sweep], "");
+    assert!(status == 0 && out.contains("It names every coin"), "{out}{err}");
+    let payment = office.sign("sweep/hot.psbt");
+    let escape = office.sign("sweep/escape.psbt");
+
+    let kept = || {
+        let names = std::fs::read_dir(&office.federation._folder.0).unwrap();
+        names.filter(|entry| entry.as_ref().unwrap().file_name().to_str().unwrap().ends_with(".watch")).count()
+    };
+    let (status, out, err) = office.run(&["watch", "--once"], "", &over);
+    assert_eq!((status, kept()), (3, 1), "{out}{err}");
+    let [hot, sent] = ["hot", "escape"].map(|member| office.path(&format!("sweep/{member}.psbt")));
+    let args = ["sweep", "--hot", &hot, "--escape", &sent, "--valid-secs", "100", "--watch-grace-secs", "80"];
+    let (status, out, err) = run(&args, &format!("SPEND\n{DURESS_PIN}\n"));
+    assert!(status == 0 && out.contains("to the sealed escape wallet"), "{out}{err}");
+    assert_eq!(office.pool(), [escape.clone()]);
+    until(30, "Lockdown", || (0..4).all(|member| office.federation.health(member).locked_down).then_some(()));
+
+    // In the mempool nothing is spent yet.
+    let (status, _, err) = run(&["complete"], "");
+    assert!(status == 1 && err.contains("2 coin(s) of the last sweep are not spent"), "{err}");
+    assert_eq!(kept(), 1);
+    let (late, vout) = core.fund(&office.federation.vault.script_pubkey, 0.02);
+    core.mine(1);
+    let (status, out, err) = run(&["complete"], "");
+    assert!(status == 0 && out.contains("only Recovery moves them"), "{out}{err}");
+    assert_eq!(kept(), 0);
+
+    let text = std::fs::read_to_string(&record).unwrap();
+    let steps: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let names: Vec<_> = steps.iter().map(|step| step["step"].as_str().unwrap()).collect();
+    assert_eq!(names, ["plan", "sweep", "complete"]);
+    let coins: Vec<_> = [10_000_000, 5_000_000].into_iter().zip(&office.coins).collect();
+    let coins: Value = coins.iter().map(|(amount, (txid, vout))| (format!("{txid}:{vout}"), json!(amount))).collect();
+    assert_eq!((&steps[0]["coins"], &steps[1]["coins"]), (&coins, &coins));
+    assert_eq!((&steps[1]["payment_txid"], &steps[2]["escape_txid"]), (&json!(payment), &json!(escape)));
+    assert_eq!(steps[2]["left"], json!({format!("{late}:{vout}"): 2_000_000}));
+    let arrived = core.call("escape", "getbalances", json!([]))["mine"]["trusted"].as_f64().unwrap();
+    assert!((0.149..0.15).contains(&arrived), "{arrived}");
 }

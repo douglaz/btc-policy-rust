@@ -10,9 +10,11 @@ use crate::submit::{
 };
 use crate::terminal;
 use policy_btc::address::script_of;
-use policy_btc::compose::{self, Payment};
+use policy_btc::compose::{self, Pair, Payment};
+use policy_btc::inventory::Fees;
 use policy_btc::rev5::first_script;
 use policy_btc::signer::{Group, Stage};
+use policy_btc::view::{Refusal, View};
 use policy_fed::rev5::{artifact_json, object, quote, read_public_file};
 use serde::Deserialize;
 use std::ffi::OsString;
@@ -163,12 +165,36 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         return Err(format!("--amount is above hot_max_per_tx, which is {most} sat").into());
     }
     refuse_used_path("--out", &out)?;
-    let signer = live.signer()?;
+    let none = |refusal: Refusal| format!("{refusal}. Nothing was written");
+    let (_, fees, composed) = compose_pair(&live, &core, &destination, amount, io)?.map_err(none)?;
+    let composed = composed.map_err(none)?;
+    say(io.err, fees.unestimated())?;
+    say(io.out, &review(&live, &composed))?;
+    (io.at)(At::Writing);
+    publish(&out, files(&live, composed)).map_err(|error| format!("--out cannot be written: {error}"))?;
+    say(
+        io.out,
+        "wrote hot.psbt, escape.psbt and request.json. Your signer signs the two PSBTs, then run spend submit.\n\
+         Compare what the signer shows with the display above.\n",
+    )
+}
 
-    let policy = live.policy();
+/// What was read, and the pair or why there is none.
+type Composed = (View, Fees, Result<Pair, Refusal>);
+
+/// Read the vault's coins and compose a payment with its Escape. The inner error means that they could not be read.
+pub(crate) fn compose_pair(
+    live: &Live,
+    core: &Core,
+    destination: &[u8],
+    amount: u64,
+    io: &mut Io<'_>,
+) -> Result<Result<Composed, Refusal>, Stop> {
+    let network = &live.manifest.network;
+    let (signer, policy) = (live.signer()?, live.policy());
     let payment = Payment {
         policy: &policy,
-        destination: &destination,
+        destination,
         amount,
         escape: &first_script(&live.manifest.escape_descriptor, network == "bitcoin")?,
         escape_feerate_floor: live.manifest.escape_feerate_floor,
@@ -177,30 +203,29 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         signer: signer.as_ref(),
     };
     let vault = &live.checked.vault.script;
-    let composed = with_reader(&core.client(), &vault.script_pubkey, network, io.err, io.at, |reader| {
+    with_reader(&core.client(), &vault.script_pubkey, network, io.err, io.at, |reader| {
         let view = reader.view(vault)?;
         let fees = reader.fees()?;
-        compose::spend(&view, fees, &payment).map(|composed| (composed, fees))
-    })?;
-    let (composed, fees) = composed.map_err(|refusal| format!("{refusal}. Nothing was written"))?;
-    say(io.err, fees.unestimated())?;
-    let display = composed.group.display(&live.checked.wallet, vault, network);
-    say(io.out, &format!("{display}{}", notice(&composed.facts)))?;
+        let composed = compose::spend(&view, fees, &payment);
+        Ok((view, fees, composed))
+    })
+}
 
-    let request = pair(&live, &composed.hot, &composed.escape);
+/// The display of a pair that nobody has signed yet, with its notice.
+pub(crate) fn review(live: &Live, composed: &Pair) -> String {
+    let display = composed.group.display(&live.checked.wallet, &live.checked.vault.script, &live.manifest.network);
+    display + &notice(&composed.facts)
+}
+
+/// The files of a pair.
+pub(crate) fn files(live: &Live, composed: Pair) -> Vec<(String, String)> {
+    let request = pair(live, &composed.hot, &composed.escape);
     let request = object(&[("spend", request)], "") + "\n";
-    let files = vec![
+    vec![
         ("hot.psbt".to_owned(), composed.hot + "\n"),
         ("escape.psbt".to_owned(), composed.escape + "\n"),
         ("request.json".to_owned(), request),
-    ];
-    (io.at)(At::Writing);
-    publish(&out, files).map_err(|error| format!("--out cannot be written: {error}"))?;
-    say(
-        io.out,
-        "wrote hot.psbt, escape.psbt and request.json. Your signer signs the two PSBTs, then run spend submit.\n\
-         Compare what the signer shows with the display above.\n",
-    )
+    ]
 }
 
 /// The file of `--save`. It goes away again when nothing was offered.

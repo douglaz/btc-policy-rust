@@ -550,6 +550,44 @@ requirements:
       - escape-wallet-takes-any-certificate
       - export-without-a-proof
       - locked-escape-wallet-is-served
+  - id: OPR-93
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: verified
+    implementation: crates/policy-operator/src/retire.rs
+    tests:
+      - crates/policy-operator/src/retire/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - successor-with-a-used-key
+      - successor-with-a-shorter-lock
+  - id: OPR-66
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: partial
+    limits: the clause gives no grammar, so the three steps are this program's own; the program cannot find a watch that was given another record or none, or a file of --log, and tells the Operator to end and delete them; a rotation after a compromise that ends without a sweep has no moment of deletion
+    implementation: crates/policy-operator/src/rotate.rs
+    tests:
+      - crates/policy-operator/src/rotate/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - sweep-not-called-terminal
+      - sweep-sent-before-its-record
+      - part-of-a-sweep-is-the-sweep
+      - first-pin-taken-for-a-sweep
+      - deletion-under-a-running-watch
+      - rotation-takes-the-request-of-another-vault
+      - routine-rotation-without-a-successor
+  - id: OPS-59
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    status: partial
+    limits: the old address is not marked as dead (OPR-59), and the keys of the escape and hot wallets are not compared
+    implementation: crates/policy-operator/src/rotate.rs
+    tests:
+      - crates/policy-operator/src/rotate/tests.rs
+      - crates/policy-operator/src/retire/tests.rs
+      - crates/policy-node/src/rev5/runtime/drills/operator.rs
+    controls:
+      - successor-with-a-used-key
+      - successor-with-a-shorter-lock
   - id: OPR-78
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: verified

@@ -8,7 +8,9 @@ use crate::copies::copies;
 use crate::delivery::tests::Held;
 use crate::recover::tests::{decode, run_all, serve, unsigned, Deposit, Fault, TIP, TO};
 use crate::refresh::refresh;
+use crate::retire::retire;
 use crate::rev5::{assemble, seal};
+use crate::rotate::rotate;
 use crate::sign::test_sign;
 use crate::spend::{freeze, spend};
 use crate::status::{pending, status};
@@ -318,6 +320,7 @@ impl Desk {
             "freeze" => (1, &shared[..]),
             "backup" => (2, if args[1] == "verify" { &[][..] } else { &shared[..2] }),
             "test-sign" | "status" | "pending" | "watch" => (1, &shared[..2]),
+            "retire" => (2, &shared[..2]),
             _ => (2, &shared[..]),
         };
         let own = args[words..].iter().chain(shared);
@@ -337,6 +340,8 @@ impl Desk {
             "freeze" => freeze(&given, &mut io),
             "backup" => backup(&given, &mut io),
             "refresh" => refresh(&given, &mut io),
+            "retire" => retire(&given, &mut io),
+            "rotate" => rotate(&given, &mut io),
             "test-sign" => test_sign(&given, &mut io),
             "status" => status(&given, &mut io),
             "pending" => pending(&given, &mut io),

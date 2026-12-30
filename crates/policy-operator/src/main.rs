@@ -6,6 +6,8 @@ use policy_operator::escape_wallet;
 use policy_operator::funding;
 use policy_operator::recover::{self, At};
 use policy_operator::refresh;
+use policy_operator::retire;
+use policy_operator::rotate;
 use policy_operator::sign;
 use policy_operator::spend;
 use policy_operator::status;
@@ -63,6 +65,8 @@ fn usage() -> String {
            status --sealed DIR (see status --help)\n  \
            pending --sealed DIR --journal FILE (see pending --help)\n  \
            watch --sealed DIR (see watch --help)\n  \
+           retire plan --sealed DIR (see retire --help)\n  \
+           rotate plan | rotate sweep | rotate complete (see rotate --help)\n  \
            test-sign (see test-sign --help)\n",
     )
 }
@@ -72,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let name = raw.first().and_then(|name| name.to_str()).unwrap_or_default();
     let ours = [
         "receive", "balance", "backup", "recover", "spend", "freeze", "refresh", "status", "pending", "watch", "test-sign",
-        "escape-wallet",
+        "escape-wallet", "retire", "rotate",
     ];
     if ours.contains(&name) {
         // The dust check needs it, and nobody should have to know that in an emergency.
@@ -80,7 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let at = Arc::new(Mutex::new(At::Reading));
         // Nobody may take the end of a command that submits for a statement about the request, so it has
         // no handler (`OPR-51`). What the others of these hold is a key or a read credential.
-        let holds = ["freeze", "status", "pending", "watch", "test-sign", "escape-wallet"].contains(&name) || raw.get(1).is_some_and(|arg| arg == "submit");
+        let holds = ["freeze", "status", "pending", "watch", "test-sign", "escape-wallet"].contains(&name) || raw.get(1).is_some_and(|arg| arg == "submit" || arg == "sweep");
         if holds {
             // The PIN and the credential stay out of a dump, and out of reach of a debugger.
             use rustix::process::{set_dumpable_behavior, DumpableBehavior};
@@ -89,6 +93,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let written = match name {
                 "recover" => {
                     "the file of --out may exist, and a broadcast that was asked for may have been sent"
+                }
+                "retire" => "the file of --record may exist and may be unfinished, and nothing was sent",
+                "rotate" => {
+                    "--sweep may be unfinished, --record may lack its line, the watch file may be deleted, and \
+                     nothing was sent. Run the step again, with a new folder for --sweep"
                 }
                 "backup" => "the file of --out may exist, and nothing was sent",
                 _ => "the folder of --out may exist and may be unfinished, and nothing was sent",
@@ -121,6 +130,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "status" => status::status(args, &mut io),
                     "pending" => status::pending(args, &mut io),
                     "watch" => watch::watch(args, &mut io),
+                    "retire" => retire::retire(args, &mut io),
+                    "rotate" => rotate::rotate(args, &mut io),
                     "test-sign" => sign::test_sign(args, &mut io),
                     _ => spend::freeze(args, &mut io),
                 }

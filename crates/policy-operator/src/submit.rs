@@ -217,8 +217,32 @@ pub(crate) struct Approved {
     display: String,
     txids: Vec<String>,
     /// The output that the watch looks for. It pays the vault.
+    seen: Seen,
+    /// The only output of a Spend's Escape.
+    escape: Option<TxOut>,
+}
+
+/// An output of one of the transactions.
+struct Seen {
+    member: usize,
     vout: u32,
     output: TxOut,
+    pays: &'static str,
+}
+
+impl Approved {
+    /// Watch for the Escape and not for the payment: this Spend is a sweep (`OPR-66`).
+    pub(crate) fn for_its_escape(mut self) -> Self {
+        if let Some(output) = self.escape.take() {
+            self.seen = Seen {
+                member: 1,
+                vout: 0,
+                output,
+                pays: "to the sealed escape wallet",
+            };
+        }
+        self
+    }
 }
 
 /// `OPR-44` to `OPR-46`: show the checked group, ask for the word if it is a Spend, and give the
@@ -229,6 +253,7 @@ pub(crate) fn approve(live: &Live, group: Group, io: &mut Io<'_>) -> Result<Appr
     let txids = group.0.iter().map(|member| member.spend.tx.txid_display_hex()).collect();
     let vout = u32::from(group.0.len() == 2);
     let outputs = &group.0[0].spend.tx.outputs;
+    let escape = group.0.get(1).and_then(|escape| escape.spend.tx.outputs.first().cloned());
     let output = outputs
         .get(vout as usize)
         .filter(|output| output.script_pubkey == vault.script_pubkey)
@@ -253,8 +278,13 @@ pub(crate) fn approve(live: &Live, group: Group, io: &mut Io<'_>) -> Result<Appr
         wire,
         display,
         txids,
-        vout,
-        output,
+        seen: Seen {
+            member: 0,
+            vout,
+            output,
+            pays: "back to the vault",
+        },
+        escape,
     })
 }
 
@@ -407,11 +437,17 @@ pub(crate) fn settle(
     reports.tell(io.err, &format!("{label}{report}{taken}\ncommitment id {id}\n"));
     reports.tell(io.err, &format!("{WARNING}\n{watching}\n"));
     let client = route.core.client();
+    let Seen {
+        member,
+        vout,
+        output,
+        pays,
+    } = &approved.seen;
     let mut look = || {
-        let coin = client.call("gettxout", json!([approved.txids[0], approved.vout, true]));
+        let coin = client.call("gettxout", json!([approved.txids[*member], vout, true]));
         match coin {
             Ok(Value::Null) => Look::Absent,
-            Ok(coin) if backend_output(&coin).as_ref() == Ok(&approved.output) => Look::There,
+            Ok(coin) if backend_output(&coin).as_ref() == Ok(output) => Look::There,
             Ok(_) => Look::Absent,
             Err(_) => Look::Failed,
         }
@@ -425,9 +461,9 @@ pub(crate) fn settle(
     };
     if watch(until, io.clock, &mut look, &mut tell) {
         let text = format!(
-            "{label}observed: Bitcoin Core has the transaction, and its output {} pays {} sat back to the \
-             vault. It was broadcast, which is no confirmation\n",
-            approved.vout, approved.output.amount
+            "{label}observed: Bitcoin Core has the transaction, and its output {vout} pays {} sat {pays}. \
+             It was broadcast, which is no confirmation\n",
+            output.amount
         );
         reports.tell(io.out, &text);
         return Outcome::Observed;

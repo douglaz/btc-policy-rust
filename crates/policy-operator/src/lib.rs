@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! The Operator's program (`btc-policy-operator-rs`): the ceremony, the proof of its backups, `status` and `watch`,
-//! the escape wallet's end of an exported Escape, a vault's deposit address and coins, and the Recovery of a vault.
+//! the escape wallet's end of an exported Escape, a vault's deposit address and coins, the Recovery of a vault, and the
+//! rotation from one vault to the next.
 //!
 //! The dust thresholds are Lean's, through `policy-ffi`.
 
@@ -19,7 +20,9 @@ mod poll;
 mod record;
 pub mod recover;
 pub mod refresh;
+pub mod retire;
 pub mod rev5;
+pub mod rotate;
 pub mod sign;
 pub mod spend;
 pub mod status;

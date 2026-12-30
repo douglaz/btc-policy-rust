@@ -1,7 +1,7 @@
 //! `receive` (`OPR-56`) and `balance` (`OPR-58`): where a vault takes deposits, and what it holds.
 //! Neither asks a guardian or takes a key.
 
-use crate::recover::{read_chain, say, status, Args, At, Cold, Source, Stop, CHAIN};
+use crate::recover::{read_chain, say, status, Args, At, Chain, Cold, Core, Source, Stop, CHAIN};
 use policy_btc::address::address_of;
 use policy_btc::rev5::Vault;
 use policy_fed::rev5::{read_ceremony, Manifest};
@@ -93,6 +93,23 @@ fn show_address(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> 
     say(out, &format!("{address}\n"))
 }
 
+/// What a read of the confirmed chain needs of a sealed vault.
+pub(crate) fn cold(manifest: &Manifest) -> Result<Cold, String> {
+    Ok(Cold {
+        vault: Vault::parse(&manifest.vault_descriptor)?,
+        network: manifest.network.clone(),
+        warning: String::new(),
+    })
+}
+
+/// The vault's coins on the confirmed chain (`OPR-58`).
+pub(crate) fn confirmed(cold: &Cold, core: &Core, err: &mut dyn Write, at: &dyn Fn(At)) -> Result<Chain, Stop> {
+    let read = read_chain(&core.client(), cold, err, at, |reader| {
+        reader.prove(&|_| false).map(|found| (found, ()))
+    });
+    read.map(|(chain, ())| chain)
+}
+
 fn show_coins(
     args: &[OsString],
     out: &mut dyn Write,
@@ -107,18 +124,11 @@ fn show_coins(
     let cold = match source {
         // Only Recovery may leave out a check of a live vault (`OPR-12`, `OPR-13`).
         Source::Sealed(folder) => {
-            let manifest = read_ceremony(&folder)?;
-            Cold {
-                vault: Vault::parse(&manifest.vault_descriptor)?,
-                network: manifest.network,
-                warning: String::new(),
-            }
+            cold(&read_ceremony(&folder)?)?
         }
         backup => backup.read()?,
     };
-    let (chain, ()) = read_chain(&core.client(), &cold, err, at, |reader| {
-        reader.prove(&|_| false).map(|found| (found, ()))
-    })?;
+    let chain = confirmed(&cold, &core, err, at)?;
     let coins = &chain.inventory.coins;
     let total: u64 = coins.values().map(|coin| coin.amount).sum();
     let report = chain.report(&BTreeSet::new(), None);
