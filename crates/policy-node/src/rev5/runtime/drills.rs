@@ -784,13 +784,17 @@ fn a_share_of_the_connections_is_kept_for_the_other_members() {
 
     let places = &federation.members[0].0.places;
     let hold = |host: u8| places.assign([127, 0, 0, host].into());
-    let _crowd: Vec<_> = (0..96).map(|_| hold(9).unwrap()).collect();
+    // The guardian gives a place back a moment after its connection closed.
+    let _crowd: Vec<_> = (0..96).map(|_| until(10, "a place", || hold(9))).collect();
     assert!(silent(9) < PAUSE, "an arrival without a place is closed at once");
     assert_eq!(relayed(9, &first), None);
     until(10, "the address of a member's host name", || hold(1).map(drop));
     assert_eq!((relayed(2, &first), relayed(1, &second)), (Some(400), Some(400)));
     // 32 places for two members are 16 for each.
-    let whole: Vec<_> = std::iter::from_fn(|| hold(2)).collect();
+    let whole = until(10, "the places of one member", || {
+        let whole: Vec<_> = std::iter::from_fn(|| hold(2)).collect();
+        (whole.len() >= 16).then_some(whole)
+    });
     assert_eq!(whole.len(), 16);
     assert!(silent(2) < PAUSE);
     assert_eq!(relayed(1, &second), Some(400));
