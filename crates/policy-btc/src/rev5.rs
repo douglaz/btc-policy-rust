@@ -807,6 +807,26 @@ mod tests {
         ] {
             assert!(decode(Some((kind, value))).is_err(), "{kind:#x} {value:?}");
         }
+        // An output's derivation field decides a refusal code, so a malformed one is refused. An input's is not read.
+        let hint = |kind: u8, key: &[u8], size: u8, maps_after: usize| {
+            let record = [&[key.len() as u8 + 1, kind], key, &[size], &vec![0; size.into()]].concat();
+            let mut bytes = plain.clone();
+            let end = bytes.len() - 1 - maps_after;
+            bytes.splice(end..end, record);
+            Spend::decode(&STANDARD.encode(bytes), &vault).is_ok()
+        };
+        // The generator of the curve in its 65-byte form.
+        let long = hex::decode(
+            "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\
+             483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8",
+        )
+        .unwrap();
+        let (short, none) = (user.public_key(), [&[2][..], &[0xff; 32]].concat());
+        let refused = [(&short[..], 3, false), (&short, 5, false), (&none, 4, false), (&long, 4, false)];
+        for (key, size, formed) in [(&short[..], 4, true)].into_iter().chain(refused) {
+            assert_eq!(hint(0x02, key, size, 0), formed, "{} {size}", hex::encode(key));
+            assert!(hint(0x06, key, size, 1), "{} {size}", hex::encode(key));
+        }
     }
 
     /// `CHN-34`'s upper bound, in weight units, written out from the specification.

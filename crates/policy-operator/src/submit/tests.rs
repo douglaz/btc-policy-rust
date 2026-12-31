@@ -538,12 +538,24 @@ fn a_device_finds_its_key_in_every_plan_and_no_guardian_sees_the_field() {
     altered.inputs[0].derivations.values_mut().for_each(|value| value[0] ^= 1);
     altered.outputs[0].extend(user.clone());
 
-    // A global extended key, or a field that BIP-174 does not allow, is refused before anything is sent.
+    // A global extended key, or a malformed field, is refused before anything is sent. A 65-byte key is malformed.
     let mut global = altered.serialize();
     global.splice(5..5, [&[79, 1][..], &[2; 78], &[4, 0, 0, 0, 0]].concat());
-    let mut malformed = altered.clone();
-    malformed.inputs[1].derivations.values_mut().for_each(|value| value.truncate(3));
-    for (file, reason) in [(global.clone(), "global extended public key"), (malformed.serialize(), "invalid PSBT input field")] {
+    let long = hex::decode(
+        "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\
+         483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8",
+    );
+    let long = Derivations::from([(long.unwrap(), vec![0; 4])]);
+    let [mut cut, mut coin_side, mut change_side] = [(); 3].map(|()| altered.clone());
+    cut.inputs[1].derivations.values_mut().for_each(|value| value.truncate(3));
+    coin_side.inputs[1].derivations.extend(long.clone());
+    change_side.outputs[1].extend(long);
+    for (file, reason) in [
+        (global.clone(), "global extended public key"),
+        (cut.serialize(), "invalid PSBT input field"),
+        (coin_side.serialize(), "invalid PSBT input field"),
+        (change_side.serialize(), "invalid public derivation"),
+    ] {
         write("plan/hot.psbt", file);
         let (status, _, errors) = desk.submit(["600", "4000"], &[], &typed(OTHER_PIN), ("", ""));
         assert!(status == 1 && errors.contains(reason), "{errors}");

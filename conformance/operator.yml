@@ -158,7 +158,7 @@ requirements:
     controls:
       - validator-without-the-policy-core
   - id: OPR-24
-    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    spec_commit: 94197a45aae5294743eba5351463162b7f9da6e9
     status: verified
     implementation: crates/policy-btc/src/signer.rs
     tests:
@@ -167,6 +167,7 @@ requirements:
     controls:
       - recovery-trusts-the-stated-amount
       - global-extended-key-taken
+      - uncompressed-derivation-key-taken
   - id: OPR-25
     spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
     status: verified

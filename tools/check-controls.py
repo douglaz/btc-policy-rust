@@ -146,6 +146,14 @@ RUST_CONTROLS = [
         "submit::tests::a_device_finds_its_key_in_every_plan_and_no_guardian_sees_the_field",
     ),
     (
+        "uncompressed-derivation-key-taken",
+        "policy-btc",
+        "policy-btc/src/psbt.rs",
+        " && policy_crypto::rev5::point(&key[1..])",
+        " && (policy_crypto::rev5::point(&key[1..]) || (key.len() == 66 && key[1] == 4))",
+        "rev5::tests::decoding_refuses_final_fields_and_a_foreign_witness_script",
+    ),
+    (
         "wallet-policy-in-another-key-order",
         "policy-operator",
         "policy-fed/src/rev5/wallet_policy.rs",
