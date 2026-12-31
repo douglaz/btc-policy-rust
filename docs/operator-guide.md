@@ -704,6 +704,8 @@ Compare what the signer shows with the display above.
   output says how many coins it has, their sum and when the first of their locks ends. A warning comes when
   one of them is past 5/6 of its lock. Those coins stay as they are. Plan again when fees are lower, or spend them.
 - If a coin of the vault is being spent in the mempool, nothing is planned until that is settled.
+- A warning comes when the sealed `refresh_max_feerate` is below the floor of your Bitcoin Core's mempool. The batches are
+  written, but this backend may take none of them until the floor falls.
 
 Each output must go to the address of your vault. Your signer signs each `refresh.psbt`. For a device, check the request of
 each batch first, as in [Signing with a hardware signer](#signing-with-a-hardware-signer).

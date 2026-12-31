@@ -31,6 +31,13 @@ fn submit(desk: &Desk, batches: &[&str], closes: (&str, &str)) -> (u8, String, S
     desk.run(&args, "", closes)
 }
 
+/// The two floors of Bitcoin Core's mempool from now on, in satoshis for 1,000 vB.
+fn floors(desk: &Desk, relay: u64, least: u64) {
+    let pool = json!({"incrementalrelayfee": relay as f64 / 1e8, "mempoolminfee": least as f64 / 1e8});
+    *desk.fault.lock().unwrap() =
+        Box::new(move |method| (method == "getmempoolinfo").then(|| json!({"result": pool})));
+}
+
 fn accepting(desk: &Desk) {
     let live = Live::read(&desk.folder.join("vault/sealed")).unwrap();
     desk.guardians(move |_, request| accept(&Desk::id(&live, request)));
@@ -125,6 +132,7 @@ fn a_plan_without_a_batch_writes_nothing() {
         (&[(600, TIP - 20)], 1, "batch-1 is set aside, "),
     ] {
         let desk = desk(coins);
+        floors(&desk, 1_000, 1_000_000);
         let (given, out, err) = plan(&desk);
         assert_eq!(given, status, "{err}");
         assert!(out.contains(says), "{out}");
@@ -152,6 +160,16 @@ fn a_plan_without_a_batch_writes_nothing() {
 #[test]
 fn a_plan_says_that_there_is_no_estimate_and_takes_no_other_failure_for_that() {
     let desk = desk(&[(400_000, TIP - 20)]);
+    // Above the sealed maximum of 100 sat/vB each floor is a warning, and the batch is written.
+    for (relay, least, warns) in [(1_000, 100_000, false), (1_000, 100_001, true), (100_001, 1_000, true)] {
+        floors(&desk, relay, least);
+        let (status, _, err) = plan(&desk);
+        assert_eq!(status, 0, "{err}");
+        let warned = err.contains("refresh_max_feerate 100 sat/vB is below this Bitcoin Core's floor of 101 sat/vB")
+            && err.contains("this backend may take no batch of the plan until the floor falls");
+        assert_eq!(warned, warns, "{err}");
+        std::fs::remove_dir_all(desk.path("out")).unwrap();
+    }
     for (reply, taken) in [
         (json!({"result": {"feerate": 0.00002001, "blocks": 6}}), true),
         (json!({"result": {"errors": ["CHOSEN"], "blocks": 2}}), true),

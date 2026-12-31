@@ -30,7 +30,8 @@ It has no PIN and no Escape. It is two commands with your signer between them.
 first and 24 in a batch, and writes batch-1/refresh.psbt with its request.json and so on into the new
 folder --out. It takes no key and asks no guardian. A batch that no guardian could release, because its fee
 is too large for its coins, is set aside: it gets no file, and its coins stay as they are. If no coin is old
-enough, that is no error, and no folder is made.
+enough, that is no error, and no folder is made. A warning says when the sealed refresh_max_feerate is below the
+floor of your Bitcoin Core's mempool: that one may take no batch of the plan until the floor falls.
 
 `submit` takes the signed batches in the order of their numbers. Each is a request of its own, and the next
 one is sent only when your own Bitcoin Core has shown the one before. The first that it does not show ends
@@ -139,6 +140,14 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     say(io.err, &late)?;
     if files.is_empty() {
         return Err("every batch was set aside. Nothing was written".into());
+    }
+    if u128::from(most) * 1_000 < fees.floor.into() {
+        let warning = format!(
+            "WARNING: refresh_max_feerate {most} sat/vB is below this Bitcoin Core's floor of {} sat/vB: this backend may \
+             take no batch of the plan until the floor falls\n",
+            fees.floor.div_ceil(1_000)
+        );
+        say(io.err, &warning)?;
     }
     (io.at)(At::Writing);
     let written = publish(&out, Vec::new()).and_then(|folder| {
