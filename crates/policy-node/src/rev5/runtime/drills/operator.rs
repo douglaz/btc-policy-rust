@@ -435,8 +435,8 @@ impl Write for Lines {
 /// which pays for it.
 #[test]
 fn live_bitcoind_an_escape_below_the_floor_gets_a_child() {
-    let endpoint = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    OPERATOR.replace(Some(json!({"recipient": 7, "endpoint": endpoint.to_string()})));
+    let endpoint = format!("127.0.0.1:{}", free_ports(1)[0]);
+    OPERATOR.replace(Some(json!({"recipient": 7, "endpoint": endpoint})));
     let Some(office) = Office::open_at(0.0002, 5, &[0.1]) else { return };
     let [sealed, cookie, credential] = ["assembly/sealed", "cookie", "credential"].map(|name| office.path(name));
     let args = [

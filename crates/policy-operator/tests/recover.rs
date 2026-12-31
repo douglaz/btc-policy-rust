@@ -4,6 +4,10 @@
 //! `BTC_POLICY_REGTEST_BITCOIND=1` to run it, and `BTC_POLICY_LEAN_OPERATOR` to the published
 //! Operator of the reference implementation to pass artifacts between the two programs.
 
+#[path = "../../policy-node/tests/free_ports/mod.rs"]
+mod free_ports;
+
+use free_ports::free_ports;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use policy_btc::address::script_of;
 use policy_btc::descriptor::base58check_encode;
@@ -105,7 +109,7 @@ impl Desk {
         let guardians: Vec<_> = (0..3).map(|_| listen()).collect();
         let recovery: Vec<_> = (0..3).map(|_| Key::generate().unwrap()).collect();
         let set = sealed(&folder, &guardians, &recovery);
-        let address = listen().local_addr().unwrap().to_string();
+        let address = format!("127.0.0.1:{}", free_ports(1)[0]);
         // No transaction index and no password of its own: what an operator's own node has.
         let core = Command::new(std::env::var("BITCOIND_BIN").unwrap_or("bitcoind".into()))
             .args(["-regtest", "-server", "-listen=0", "-fallbackfee=0.0001"])

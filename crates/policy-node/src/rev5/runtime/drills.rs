@@ -13,8 +13,12 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
+#[path = "../../../tests/free_ports/mod.rs"]
+mod free_ports;
 mod operator;
 mod wallet;
+
+use free_ports::free_ports;
 
 const LIMITS: Limits = Limits {
     sample: Duration::from_millis(100),
@@ -236,14 +240,7 @@ impl Federation {
             })
             .collect();
         held.sort_by_key(|held| held.signing.public_key());
-        let free: Vec<_> = (0..GUARDIANS.get())
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let ports: Vec<_> = free
-            .iter()
-            .map(|socket| socket.local_addr().unwrap().port())
-            .collect();
-        drop(free);
+        let ports = free_ports(GUARDIANS.get());
         let cold = [(); 3].map(|()| Key::generate().unwrap());
         let sample = include_str!("../../../../policy-operator/tests/data/ceremony.json");
         let mut spec: Value = serde_json::from_str(sample).unwrap();
@@ -2564,9 +2561,7 @@ impl Drop for Core {
 impl Core {
     fn start(bitcoind: &str, relay_fee: f64) -> Self {
         let folder = Folder::new("core");
-        let port = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = port.local_addr().unwrap().to_string();
-        drop(port);
+        let address = format!("127.0.0.1:{}", free_ports(1)[0]);
         let core = Self {
             process: Self::spawn(bitcoind, &folder.0, &address, 0, relay_fee),
             folder,

@@ -1,5 +1,8 @@
 //! What a revision-five guardian refuses in its start configuration, on real processes.
 
+mod free_ports;
+
+use free_ports::free_ports;
 use policy_btc::PUBLIC_SIGNET_CHALLENGE;
 use policy_crypto::rev5::{public_child, random, Key, GUARDIAN_CHAIN_CODE};
 use policy_operator::rev5::{assemble, seal};
@@ -187,15 +190,8 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         .collect();
     guardians.sort_by_key(|guardian| guardian.bundle["signing_pubkey"].to_string());
 
-    // Distinct free ports. Nothing answers at any of them.
-    let held: Vec<_> = (0..4)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let ports: Vec<_> = held
-        .iter()
-        .map(|socket| socket.local_addr().unwrap().port())
-        .collect();
-    drop(held);
+    // Nothing answers at any of them.
+    let ports = free_ports(4);
     let backend = format!("127.0.0.1:{}", ports[3]);
     let key = || hex::encode(Key::generate().unwrap().public_key());
     let members: Vec<_> = guardians
