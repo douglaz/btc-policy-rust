@@ -147,8 +147,8 @@ fn a_watch_looks_each_minute_and_once_at_the_end() {
 #[test]
 fn an_echo_in_a_reply_is_copied_nowhere() {
     let echo = hex::encode(policy_crypto::rev5::random::<32>().unwrap());
-    // Long enough that what frees a copy leaves its end.
-    let text = Zeroizing::new(format!("{}{echo}", "x".repeat(4_000)));
+    // The echo is in the middle, because what frees a copy can write over both of its ends.
+    let text = Zeroizing::new(format!("{0}{echo}{0}", "x".repeat(2_000)));
     let forms = [
         r#"{"refusal":{"code":"ECHO"}}"#,
         r#"{"refusal":{"code":"\u0031ECHO"}}"#,
