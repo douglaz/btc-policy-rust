@@ -1045,6 +1045,13 @@ fn ceremony_json_follows_the_strict_profile() {
         assert_eq!((code, out.exists()), (Some(status), status == 0));
         assert!(!report.contains("override"));
     }
+    // Nor does it admit a folder of another user, whose owner can change its mode: `/` is root's.
+    for refused in [
+        assemble(&input, Path::new("/btc-policy-ceremony"), true, |_| Ok(())),
+        seal(Path::new("/"), true),
+    ] {
+        assert!(refused.unwrap_err().contains("belongs to another user"));
+    }
 }
 
 #[test]

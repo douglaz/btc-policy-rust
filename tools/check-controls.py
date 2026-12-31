@@ -178,6 +178,14 @@ RUST_CONTROLS = [
         "ceremony.rs::a_half_given_option_and_a_key_out_of_place_are_refused",
     ),
     (
+        "ceremony-in-a-folder-of-another-user",
+        "policy-operator",
+        "policy-operator/src/rev5.rs",
+        "    if !modeless && !own {",
+        "    if !modeless && !own && false {",
+        "ceremony.rs::ceremony_json_follows_the_strict_profile",
+    ),
+    (
         "half-given-option-taken",
         "policy-operator",
         "policy-operator/src/rev5.rs",

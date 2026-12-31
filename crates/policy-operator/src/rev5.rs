@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -424,14 +424,18 @@ fn public_namespace(directory: &Path, allowed: bool) -> Result<bool, String> {
     if !metadata.is_dir() {
         return Err("the parent of the ceremony's files is no folder".into());
     }
-    judge_namespace(metadata.permissions().mode(), modeless(directory)?, allowed)
+    let own = metadata.uid() == rustix::process::geteuid().as_raw();
+    judge_namespace(metadata.permissions().mode(), own, modeless(directory)?, allowed)
 }
 
-fn judge_namespace(mode: u32, modeless: bool, allowed: bool) -> Result<bool, String> {
+fn judge_namespace(mode: u32, own: bool, modeless: bool, allowed: bool) -> Result<bool, String> {
     if modeless && !allowed {
         return Err("this filesystem keeps no modes, so anybody who can write to it could replace the \
              ceremony's files. --allow-shared-parent accepts that"
             .into());
+    }
+    if !modeless && !own {
+        return Err("the folder of the ceremony's files belongs to another user, who could replace them".into());
     }
     if !modeless && mode & 0o022 != 0 {
         return Err("ceremony directory must have an owner-controlled namespace".into());
@@ -811,13 +815,14 @@ mod tests {
     #[test]
     fn only_a_filesystem_without_modes_can_be_accepted_with_the_flag() {
         for allowed in [false, true] {
-            assert_eq!(judge_namespace(0o40755, false, allowed), Ok(false));
-            judge_namespace(0o40775, false, allowed).unwrap_err();
+            assert_eq!(judge_namespace(0o40755, true, false, allowed), Ok(false));
+            judge_namespace(0o40775, true, false, allowed).unwrap_err();
+            assert!(judge_namespace(0o40755, false, false, allowed).unwrap_err().contains("another user"));
         }
         // Such a filesystem shows whatever modes it was mounted with.
         for mode in [0o40700, 0o40777] {
-            assert!(judge_namespace(mode, true, false).unwrap_err().contains("--allow-shared-parent"));
-            assert_eq!(judge_namespace(mode, true, true), Ok(true));
+            assert!(judge_namespace(mode, false, true, false).unwrap_err().contains("--allow-shared-parent"));
+            assert_eq!(judge_namespace(mode, false, true, true), Ok(true));
         }
     }
 

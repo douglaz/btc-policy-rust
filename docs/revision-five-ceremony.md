@@ -115,7 +115,8 @@ would exceed one writes nothing. Folders are created with mode 0700 and files wi
   and any other file name.
 
 - **The folder around the files:** the parent of the assembly folder, and the assembly folder itself for `seal`,
-  must not be writable by group or others. FAT and exFAT media keep no modes, so there both commands refuse
+  must belong to the user who runs the command and must not be writable by group or others. FAT and exFAT
+  media keep no such modes, so there both commands refuse
   unless you add `--allow-shared-parent`. They then warn that anybody who can write to the medium can replace
   the files, and print `override: --allow-shared-parent`. Keep that output with your records. The flag changes
   nothing on another filesystem.
