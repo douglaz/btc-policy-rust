@@ -3,6 +3,7 @@
 use super::*;
 use crate::delivery::Clock;
 use crate::poll::{read_health, Row, Unread};
+use crate::record::Held;
 use crate::status::tests::{chain, good, id, record};
 use crate::submit::tests::Desk;
 use serde_json::{json, Value};
@@ -184,6 +185,16 @@ fn every_unrecorded_request_raises_the_alarm_again() {
     // At the steps 1, 4 and 6, and the end at 7.
     assert_eq!(own, ["raised", "raised", "raised", "cleared"], "{lines:?}");
     assert_eq!(lines[0], "raised UNREQUESTED_PENDING_COMMITMENT 0: not in the record");
+
+    // A record that is gone before the first poll has read it. What the start read of it still counts.
+    let gone = journal.clone();
+    script(&desk, move |_, _, path, _| {
+        let _ = std::fs::remove_file(&gone);
+        (path == "/pending").then(|| ok(json!({"pending": [id(1)]})))
+    });
+    let (status, lines, errors) = run(&desk, &["--count", "2", "--journal", &journal], ("", ""));
+    assert_eq!((status, lines), (0, vec![]), "{errors}");
+    assert_eq!(errors.matches("goes on with what it read of it before").count(), 1, "{errors}");
 }
 
 /// `OPR-87`, "Consumed events": told once over a restart, and again if nobody took the line.

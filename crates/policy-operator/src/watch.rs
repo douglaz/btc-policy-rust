@@ -5,7 +5,7 @@ mod alarm;
 mod memory;
 
 use crate::poll::{journal, Poller, READS};
-use crate::record::{self, same_file, Held};
+use crate::record::{self, same_file};
 use crate::recover::{say, status, Args, Stop};
 use crate::status::{positive, STALE};
 use crate::submit::Io;
@@ -145,7 +145,7 @@ fn command(args: &[OsString], io: &mut Io<'_>) -> Result<u8, Stop> {
         screen: Sink::default(),
         log: settings.log.as_deref().map(Log::open).transpose()?,
     };
-    let mut held = Held::default();
+    let mut held = journal.as_deref().map(record::read).transpose()?.unwrap_or_default();
     let mut memory = Memory::new(kept);
     let (mut polls, mut raised, mut lost_record, mut lost_file) = (0, false, false, false);
     loop {

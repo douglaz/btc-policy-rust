@@ -379,7 +379,7 @@ requirements:
     tests:
       - crates/policy-operator/src/recover/tests.rs
   - id: OPR-87
-    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    spec_commit: 94197a45aae5294743eba5351463162b7f9da6e9
     status: verified
     limits: when the record cannot be read during a run, the watch says so and goes on with what it read of it before; a run without alarms whose last summary line was lost exits 1
     implementation: crates/policy-operator/src/watch.rs
