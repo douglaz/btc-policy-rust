@@ -211,7 +211,12 @@ mod tests {
             let caller = shown.map_or(Caller::Unbound, |der| caller(der));
             let mut stream = StreamOwned::new(session, stream);
             let mut request = Vec::new();
-            while !request.ends_with(b"BODY") && !request.ends_with(b"close\r\n\r\n") {
+            // The head arrives alone at times. A close before the body is read would reset the connection.
+            let whole = |request: &[u8]| match request.starts_with(b"POST") {
+                true => request.ends_with(b"BODY"),
+                false => request.ends_with(b"close\r\n\r\n"),
+            };
+            while !whole(&request) {
                 let mut part = [0; 256];
                 let count = stream.read(&mut part).ok()?;
                 request.extend(&part[..count]);
