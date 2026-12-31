@@ -184,17 +184,20 @@ impl Place {
         sync_folder(&self.file).map_err(|error| named(error.to_string()))
     }
 
-    /// Delete the file and what a killed run left of it. The lock's file stays, and its holder calls this.
-    pub(crate) fn delete(&self) -> Result<(), String> {
+    /// Delete the file and what a killed run left of it, and tell whether one of them was there. The lock's file stays,
+    /// and its holder calls this.
+    pub(crate) fn delete(&self) -> Result<bool, String> {
+        let mut there = false;
         for path in [&self.file, &self.next] {
             match std::fs::remove_file(path) {
                 Err(error) if error.kind() != ErrorKind::NotFound => {
                     return Err(format!("{} cannot be deleted: {error}", path.display()));
                 }
-                _ => {}
+                removed => there |= removed.is_ok(),
             }
         }
-        sync_folder(&self.file).map_err(|error| format!("the deletion of {}: {error}", self.file.display()))
+        sync_folder(&self.file).map_err(|error| format!("the deletion of {}: {error}", self.file.display()))?;
+        Ok(there)
     }
 }
 

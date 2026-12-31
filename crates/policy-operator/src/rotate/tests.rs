@@ -85,7 +85,12 @@ fn point(coin: &Value) -> String {
 
 #[test]
 fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
-    let desk = Desk::new(&[400_000, 700_000, 900_000]);
+    // With the dust limit of the first Hot destination the payment and its fee are above the budget.
+    let desk = Desk::with(&[400_000, 700_000, 900_000].map(|amount| (amount, TIP - 20)), &|spec| {
+        let hot = spec["hot_allowlist"][0].as_str().unwrap().to_owned();
+        spec["hot_allowlist"] = json!([hot.replacen("wpkh", "pkh", 1), hot]);
+        spec["policy"]["hot_max_per_tx"] = json!(1_600);
+    });
     let all = scan(&desk)["unspents"].as_array().unwrap().clone();
     let [journal, audit, key, pair, hot, escape] =
         ["journal", "audit", "key", "pair", "pair/hot.psbt", "pair/escape.psbt"].map(|name| desk.path(name));
@@ -108,6 +113,14 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
 
     // The third coin comes after the plan.
     chain(&desk, &all[..2], None, "");
+    // A folder that cannot be written leaves the plan, and the same command with a new one goes on from there.
+    let taken = desk.path("taken");
+    let folder = taken.clone();
+    *desk.step.lock().unwrap() = Box::new(move || drop(std::fs::create_dir(&folder)));
+    let (status, out, err) = run(&desk, "audit", &["plan", "--trigger", "compromise", "--sweep", &taken], "");
+    assert!(status == 1 && err.contains("The plan is in --record, and no sweep was written"), "{out}{err}");
+    assert_eq!(steps(&desk, "audit").len(), 1);
+    *desk.step.lock().unwrap() = Box::new(|| ());
     let (status, out, err) = plan("audit");
     assert_eq!(status, 0, "{err}");
     assert!(out.contains("First the sweep") && out.contains("It names every coin"), "{out}");
@@ -171,10 +184,10 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     // So it does when that change is spent. Its block is the last one that the walk has to read.
     let [paid, sweeping] = [&paid, &swept].map(|tx| hex::encode(tx.serialize_wire()));
     let escaped = swept.txid_display_hex();
-    let sent = steps(&desk, "audit")[1]["time"].as_u64().unwrap();
+    let sent = steps(&desk, "audit")[2]["time"].as_u64().unwrap();
     let back = |first: &str, second: &str| {
         let block = |time, raw: &str| (time, vec!["00".into(), raw.to_owned()]);
-        vec![block(sent + 9, first), block(sent - BEFORE, ""), block(sent - BEFORE - 1, second)]
+        vec![block(sent + 9, first), block(sent - 86_400, ""), block(sent - 86_401, second)]
     };
     mined(&desk, &all[2..], None, "", back("", &paid));
     let open = complete("audit", &[]);
@@ -184,7 +197,7 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
 
     // An earlier sweep of the record counts only by its Escape.
     let shown = format!("{}:1", swept.txid_display_hex());
-    let mut later = steps(&desk, "audit")[1].clone();
+    let mut later = steps(&desk, "audit")[2].clone();
     later["coins"] = json!({point(&all[2]): 900_000});
     later["escape_txid"] = json!("00".repeat(32));
     std::fs::copy(&audit, desk.path("two")).unwrap();
@@ -195,12 +208,13 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     chain(&desk, &all[2..], None, &shown);
     assert_eq!(complete("two", &[]).0, 0);
     assert_eq!(steps(&desk, "two").pop().unwrap()["escape_txid"], json!(escaped));
-    // Its output can be spent already, and then a block has it. What a record names once needs no block again.
-    for blocks in [back("", &sweeping), vec![]] {
+    // Its output can be spent already, and then a block has it. Without the blocks, what an earlier run saw counts.
+    let ends = [format!("Its Escape {escaped} is confirmed"), format!("An earlier run saw its Escape {escaped} confirmed")];
+    for (blocks, end) in [back("", &sweeping), vec![]].into_iter().zip(ends) {
         std::fs::write(&watched, "kept").unwrap();
         mined(&desk, &all[2..], None, "", blocks);
         let (status, out, err) = complete("spent", &[]);
-        assert!(status == 0 && out.contains(&format!("Its Escape {escaped} is confirmed")), "{out}{err}");
+        assert!(status == 0 && out.contains(&end), "{out}{err}");
     }
     std::fs::write(&watched, "kept").unwrap();
 
@@ -238,6 +252,14 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     let count = |name: &str| last["wallets"][name].as_array().unwrap().len();
     assert_eq!((last["burned"].as_object().unwrap().len(), count("Hot wallet 0"), count("escape wallet")), (11, 1, 3));
 
+    // A reorganisation can undo what an earlier run saw. The payment took its place, or neither of them did.
+    mined(&desk, &all[2..], None, "", vec![(sent + 9, vec!["00".into(), paid.clone()])]);
+    let (status, _, err) = complete("audit", &[]);
+    assert!(status == 1 && err.contains("that was the first PIN"), "{err}");
+    chain(&desk, &all[2..], None, "");
+    let (status, _, err) = complete("audit", &[]);
+    assert!(status == 1 && err.contains("THE CHAIN DOES NOT SHOW THE ESCAPE"), "{err}");
+
     // `freeze` or `spend submit` sent it: the authorization record names its coins.
     let id = steps(&desk, "journal")[0]["commitment_id"].as_str().unwrap().to_owned();
     assert_eq!(run(&desk, "second", &["plan", "--trigger", "duress"], "").0, 0);
@@ -254,6 +276,7 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     let (status, _, err) = complete("second", &["--request", &id]);
     assert!(status == 1 && watched.exists() && err.contains("2 coin(s) of the last sweep were never seen"), "{err}");
     assert!(err.contains("no block since the sweep has the Escape") && err.contains("run this again later"), "{err}");
+    assert!(err.contains("can no longer confirm, begin again with rotate plan"), "{err}");
     for name in ["third", "fourth"] {
         std::fs::copy(desk.path("second"), desk.path(name)).unwrap();
     }
@@ -270,15 +293,23 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     assert_eq!(complete("second", &["--request", &id]).0, 1);
     chain(&desk, &all[2..], None, "");
     let (status, out, err) = complete("second", &["--request", &id]);
-    assert!(status == 0 && !watched.exists(), "{err}");
-    assert!(out.contains("THE CHAIN DOES NOT SHOW THE ESCAPE") && out.contains("No block since the sweep"), "{out}");
-    assert!(out.contains("before you end the watch for good"), "{out}");
-    assert_eq!(steps(&desk, "second").pop().unwrap()["escape_txid"], Value::Null);
+    // The deletion stands, and nobody may take this end for a success.
+    assert!(status == 1 && out.is_empty() && !watched.exists() && err.contains("Deleted what the watch kept"), "{out}{err}");
+    assert!(err.contains("THE CHAIN DOES NOT SHOW THE ESCAPE") && err.contains("No block since the sweep"), "{err}");
+    assert!(err.contains("before you end the watch for good") && err.contains("What is yours to do"), "{err}");
+    let last = steps(&desk, "second").pop().unwrap();
+    assert_eq!((&last["escape_txid"], &last["watch_file_deleted"]), (&Value::Null, &json!(true)));
     mined(&desk, &all[2..], None, "", pruned());
-    let (status, out, _) = complete("second", &["--request", &id]);
-    assert!(status == 0 && out.contains("IS UNKNOWN") && !out.contains("DOES NOT SHOW"), "{out}");
+    let (status, out, err) = complete("second", &["--request", &id]);
+    assert!(status == 1 && out.is_empty() && err.contains("IS UNKNOWN") && !err.contains("DOES NOT SHOW"), "{out}{err}");
+    // No watch file was there, and nothing says that one was deleted.
     chain(&desk, &all[2..], None, &shown);
-    assert_eq!(complete("third", &["--request", &id]).0, 0);
+    let (status, out, err) = complete("third", &["--request", &id]);
+    assert!(status == 0 && out.contains("NO FILE OF A WATCH WAS BESIDE --journal") && !out.contains("Deleted"), "{out}{err}");
+    assert_eq!(steps(&desk, "third").pop().unwrap()["watch_file_deleted"], json!(false));
+    // A watch that was killed in its first write left only this.
+    std::fs::write(desk.path(&format!("{watch}.new")), "kept").unwrap();
+    assert!(complete("third", &["--request", &id]).1.contains("Deleted what the watch kept"));
 }
 
 #[test]

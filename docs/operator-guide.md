@@ -853,6 +853,8 @@ btc-policy-operator-rs rotate plan --sealed sealed --trigger compromise --record
 It lists the coins, says whether a sweep can be composed now and which coins it leaves, and starts the audit record.
 With `--sweep` it writes `hot.psbt` and `escape.psbt`, and [your signer signs both](#signing-with-a-hardware-signer).
 After any trigger of the lower rows, give `--successor` too. `--record` is a new file, or the one of an earlier rotation.
+The plan is in the record before the pair is written. If the folder of `--sweep` then cannot be written, the same command
+with a new folder makes the pair.
 
 You can leave `--sweep` out and move the coins with [`spend`](#5-paying-from-the-vault) within the budget. **Hot spends
 never empty a vault, because each leaves change.** Such a rotation ends only when the last change has left through
@@ -890,8 +892,15 @@ It looks at the confirmed chain alone, and adds what it saw to the record. While
 deletes nothing and ends with status 1. Then, after `duress` or `compromise`, it deletes the watch file beside
 `--journal`. It refuses while a watch still uses that file. Other rotations delete nothing.
 
-It looks for the Escape too. If the escape wallet has spent the output of the Escape already, it reads the confirmed
-blocks back to three hours before the sweep, and says so.
+It looks for the Escape too, in every run. If the escape wallet has spent the output of the Escape already, it reads the
+confirmed blocks back to 24 hours before the sweep, and says so.
+
+| Status | What it means |
+|---|---|
+| `0` | The step is done. Also where only the next vault is missing, and where this Bitcoin Core no longer has the blocks and an earlier run saw the Escape confirmed |
+| `1` with `refused:` | The rotation is not complete. The text says why, and what to do |
+| `1` with a report on standard error | Every coin of the sweep is gone, but the chain does not show the Escape, or a block was not given. **The vault can still be open.** What was deleted stays deleted, and the record has its line |
+| `2` | The arguments are wrong |
 
 - **If it says that the chain has the payment of the pair**, your PIN was the first one. The vault is open and not swept,
   and nothing was deleted. Keep the watch running and begin again with step 1.
@@ -901,7 +910,11 @@ blocks back to three hours before the sweep, and says so.
   open. Look in the escape wallet, and ask every guardian for the Lockdown with [`status`](#one-look-status-pending)
   before you end the watch for good.
 - **A coin that no step ever saw confirmed does not count as spent.** It can be the change of a payment that still waits.
-  Then only a confirmed Escape settles the sweep.
+  Then only a confirmed Escape settles the sweep. If the transaction that makes the coin can no longer confirm, begin
+  again with step 1.
+- **If it says that no file of a watch was there**, nothing was deleted. Unless an earlier run deleted it, your watch used
+  another `--journal`, another name of it through a link, or none, or it never ran. End that watch, and run this step
+  again with the `--journal` that it was given.
 - **It cannot find every watch.** End those on other machines, with another `--journal` or with none, and timers that
   start one. Delete the `.watch` file beside every other journal, the files of `watch --log`, and what your own alarm
   program kept.

@@ -27,7 +27,7 @@ use std::path::Path;
 /// The outputs of an Escape that are looked at one by one. The blocks show the Escape too.
 const OUTPUTS: u32 = 100;
 /// How far the median time past of a sweep's block can lie before the time that its record has.
-const BEFORE: u64 = 3 * 3_600;
+const BEFORE: u64 = 24 * 3_600;
 
 const USAGE: &str = "\
 Usage:
@@ -67,7 +67,9 @@ made after the sweep.
 --record is an audit file that each step adds to. Only you may be able to read it, and it names your coins.
 
 Exit status: 0 if the step did its whole work, 1 if it refused or did not see what it waited for, 2 if the
-arguments are wrong.
+arguments are wrong. `complete` also ends with 1 if the coins of the sweep are gone and the chain does not show the
+Escape. What it deleted and recorded stands then, and its report is on standard error. It ends with 0 if only the next
+vault is missing.
 ";
 
 /// The arguments after `rotate`. Returns the exit status.
@@ -124,7 +126,7 @@ enum Step {
         time: u64,
         manifest_hash: String,
         height: u64,
-        /// The Escape of the sweep, if the confirmed chain shows it.
+        /// The Escape of the sweep, if this run or an earlier one saw it on the confirmed chain.
         escape_txid: Option<String>,
         /// The coins of the sweep, which are all spent.
         swept: BTreeSet<String>,
@@ -265,7 +267,7 @@ impl Trace {
         let (left, mut trace) = (amounts(chain), Self::default());
         let gone = story.gone(&left);
         for Sweep { escape_txid, .. } in &gone {
-            let mut shown = story.shown.contains(escape_txid);
+            let mut shown = false;
             for vout in 0..OUTPUTS {
                 if shown {
                     break;
@@ -403,11 +405,14 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
             .into());
     }
 
-    let composed = match live.manifest.hot_allowlist.first() {
-        Some(wallet) => {
-            // The payment of the pair is as small as it can be. It goes out only under the first PIN.
-            let destination = first_script(wallet, live.manifest.network == "bitcoin")?;
-            let amount = dust_threshold(&destination).map_err(|error| error.to_string())?;
+    let payments = live.manifest.hot_allowlist.iter().map(|wallet| {
+        let destination = first_script(wallet, live.manifest.network == "bitcoin")?;
+        Ok((dust_threshold(&destination).map_err(|error| error.to_string())?, destination))
+    });
+    let payments = payments.collect::<Result<Vec<_>, String>>()?;
+    // The payment of the pair is as small as it can be. It goes out only under the first PIN.
+    let composed = match payments.into_iter().min_by_key(|(amount, _)| *amount) {
+        Some((amount, destination)) => {
             compose_pair(&live, &core, &destination, amount, io)?.map_err(|refusal| refusal.to_string())
         }
         // `POL-17` allows this vault.
@@ -446,11 +451,8 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         Err(refusal) => format!("NO SWEEP CAN BE COMPOSED NOW: {refusal}\n"),
     };
     say(io.out, &text)?;
-    if let Some(out) = &out {
-        let pair = pair.map_err(|_| "no sweep can be composed. Nothing was written")?;
-        (io.at)(At::Writing);
-        publish(out, files(&live, pair)).map_err(|error| format!("--sweep cannot be written: {error}"))?;
-    }
+    let sweep = out.map(|out| pair.map(|pair| (out, pair))).transpose();
+    let sweep = sweep.map_err(|_| "no sweep can be composed. Nothing was written")?;
     (io.at)(At::Writing);
     let step = Step::Plan {
         time: io.clock.wall(),
@@ -462,11 +464,20 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         coins,
     };
     record::append(file, &step).map_err(|error| format!("--record cannot be written: {error}"))?;
-    let next = match out {
-        Some(_) => format!(
-            "wrote hot.psbt and escape.psbt of the sweep. Your signer signs both, then run rotate sweep, and then \
-             {next_step}\n"
-        ),
+    // `rotate sweep` needs the plan, so a pair is never there without it.
+    let next = match sweep {
+        Some((out, pair)) => {
+            publish(&out, files(&live, pair)).map_err(|error| {
+                format!(
+                    "--sweep cannot be written: {error}. The plan is in --record, and no sweep was written: the same \
+                     command with a new folder makes one"
+                )
+            })?;
+            format!(
+                "wrote hot.psbt and escape.psbt of the sweep. Your signer signs both, then run rotate sweep, and then \
+                 {next_step}\n"
+            )
+        }
         None if hot => "wrote no sweep: --sweep makes one\n".into(),
         None => "wrote no sweep: this vault has none. Move each coin with recover once it has matured\n".into(),
     };
@@ -552,7 +563,7 @@ fn sweep(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
 /// A sweep whose coins are all spent.
 struct Settled<'a> {
     sweep: &'a Sweep,
-    /// Whether the confirmed chain shows its Escape.
+    /// Whether the confirmed chain shows its Escape, or showed it to an earlier run and has a block that cannot be read.
     shown: bool,
 }
 
@@ -561,7 +572,11 @@ const LATER: &str = "Keep the watch running and run this again later";
 
 /// The sweep that settled, or what is missing and what to do. `left` is what the vault holds on the confirmed chain.
 fn judge<'a>(story: &'a Story, left: &Coins, trace: &Trace) -> Result<Settled<'a>, (String, &'static str)> {
-    let shown = |sweep: &&Sweep| trace.found.contains(&sweep.escape_txid);
+    // What an earlier run saw counts only where the chain can no longer be asked: a reorganisation can have undone it.
+    let earlier = trace.cut.is_some() && trace.found.is_empty();
+    let shown = |sweep: &&Sweep| {
+        trace.found.contains(&sweep.escape_txid) || earlier && story.shown.contains(&sweep.escape_txid)
+    };
     // An earlier sweep can have been the one that went out. Only its Escape says so.
     if let Some(sweep) = story.gone(left).into_iter().find(shown) {
         return Ok(Settled { sweep, shown: true });
@@ -582,7 +597,11 @@ fn judge<'a>(story: &'a Story, left: &Coins, trace: &Trace) -> Result<Settled<'a
         0 if unseen > 0 => {
             let unseen = format!("{unseen} coin(s) of the last sweep were never seen on the confirmed chain");
             Err(match trace.cut {
-                None => (format!("{unseen}, and no block since the sweep has the Escape"), LATER),
+                None => (
+                    format!("{unseen}, and no block since the sweep has the Escape"),
+                    "Keep the watch running and run this again later. If the transaction that makes them can no longer \
+                     confirm, begin again with rotate plan",
+                ),
                 Some(cut) => (
                     format!(
                         "{unseen}. Whether the chain has the Escape is unknown, because this Bitcoin Core did not give \
@@ -654,6 +673,7 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
 
     let mut watched = "The watch of the old vault goes on for as long as it can still get coins.\n".to_owned();
     let deletes = journal.filter(|_| story.sweep_first);
+    let mut deleted = false;
     // Until this command ends, no watch can start and write the file again.
     let _held;
     if let Some(journal) = &deletes {
@@ -661,12 +681,18 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         _held = place.lock().map_err(|reason| {
             format!("{reason}. End that watch and run this again. The rotation is not complete, and nothing was deleted")
         })?;
-        place.delete().map_err(|reason| format!("{reason}. The rotation is not complete"))?;
-        watched = "Deleted what the watch kept of the old guardians beside --journal.\n\
-                   THIS PROGRAM CANNOT FIND a watch on another machine, one with another --journal or with none, or a \
-                   timer that starts one later. End them all, and delete the .watch file beside every other record, \
-                   the --log files of the watch and what your own programs kept of its alarms.\n"
-            .into();
+        deleted = place.delete().map_err(|reason| format!("{reason}. The rotation is not complete"))?;
+        watched = if deleted {
+            "Deleted what the watch kept of the old guardians beside --journal.\n"
+        } else {
+            "NO FILE OF A WATCH WAS BESIDE --journal, AND NOTHING WAS DELETED. Unless an earlier run of this step \
+             deleted it, the watch of the old vault used another --journal or none, or never ran. Run this again with \
+             the --journal that the watch was given, by the same name.\n"
+        }
+        .into();
+        watched += "THIS PROGRAM CANNOT FIND a watch on another machine, one with another --journal or with none, or a \
+                    timer that starts one later. End them all, and delete the .watch file beside every other record, \
+                    the --log files of the watch and what your own programs kept of its alarms.\n";
     }
     (io.at)(At::Writing);
     let successor = next.as_ref().map(|(named, _)| named.clone()).or(story.successor.clone());
@@ -681,16 +707,23 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         burned: keys(&live).into_iter().map(|(name, key)| (name, hex::encode(key))).collect(),
         wallets: wallet_keys(&live)?,
         successor,
-        watch_file_deleted: deletes.is_some(),
+        watch_file_deleted: deleted,
     };
     record::append(file, &step).map_err(|error| format!("--record cannot be written: {error}. Run this again"))?;
 
     let mut text = match &swept {
         Some(Settled { sweep, shown: true }) => format!(
-            "At height {height} all {} coin(s) of the sweep are spent on the confirmed chain. Its Escape {} is \
-             confirmed. Look in the escape wallet for what arrived\n",
+            "At height {height} all {} coin(s) of the sweep are spent on the confirmed chain. {} Look in the escape \
+             wallet for what arrived\n",
             sweep.coins.len(),
-            sweep.escape_txid
+            match trace.cut {
+                None => format!("Its Escape {} is confirmed.", sweep.escape_txid),
+                Some(cut) => format!(
+                    "An earlier run saw its Escape {} confirmed. This run could not look again: this Bitcoin Core no \
+                     longer has the blocks since the sweep, and did not give the one at height {cut}.",
+                    sweep.escape_txid
+                ),
+            }
         ),
         Some(Settled { sweep, shown: false }) => format!(
             "At height {height} all {} coin(s) of the last sweep are spent on the confirmed chain. {} THE VAULT CAN \
@@ -726,6 +759,11 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     } else {
         "The rotation is in --record. This program did not look whether the next vault holds coins: see `balance`.\n"
     };
+    if swept.is_some_and(|swept| !swept.shown) {
+        // Whether the vault has ended is open, and so this is no success (`OPR-4`).
+        say(io.err, &text)?;
+        return Err(Stop::Told);
+    }
     say(io.out, &text)
 }
 
