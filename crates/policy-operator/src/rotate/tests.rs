@@ -118,7 +118,7 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     let folder = taken.clone();
     *desk.step.lock().unwrap() = Box::new(move || drop(std::fs::create_dir(&folder)));
     let (status, out, err) = run(&desk, "audit", &["plan", "--trigger", "compromise", "--sweep", &taken], "");
-    assert!(status == 1 && err.contains("The plan is in --record, and no sweep was written"), "{out}{err}");
+    assert!(status == 1 && err.contains("The plan is in --record. Use nothing that is in the folder"), "{out}{err}");
     assert_eq!(steps(&desk, "audit").len(), 1);
     *desk.step.lock().unwrap() = Box::new(|| ());
     let (status, out, err) = plan("audit");
@@ -210,11 +210,11 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     assert_eq!(steps(&desk, "two").pop().unwrap()["escape_txid"], json!(escaped));
     // Its output can be spent already, and then a block has it. Without the blocks, what an earlier run saw counts.
     let ends = [format!("Its Escape {escaped} is confirmed"), format!("An earlier run saw its Escape {escaped} confirmed")];
-    for (blocks, end) in [back("", &sweeping), vec![]].into_iter().zip(ends) {
+    for (blocks, end) in [back("", &sweeping), vec![]].into_iter().zip(&ends) {
         std::fs::write(&watched, "kept").unwrap();
         mined(&desk, &all[2..], None, "", blocks);
         let (status, out, err) = complete("spent", &[]);
-        assert!(status == 0 && out.contains(&end), "{out}{err}");
+        assert!(status == 0 && out.contains(end), "{out}{err}");
     }
     std::fs::write(&watched, "kept").unwrap();
 
@@ -256,6 +256,25 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     mined(&desk, &all[2..], None, "", vec![(sent + 9, vec!["00".into(), paid.clone()])]);
     let (status, _, err) = complete("audit", &[]);
     assert!(status == 1 && err.contains("that was the first PIN"), "{err}");
+    // The payment can be the one of another pair. It undoes what was seen only if the two pairs share a coin.
+    let lines = steps(&desk, "audit");
+    let (first, end) = (&lines[2], lines.iter().find(|step| step["step"] == "complete").unwrap());
+    let mut own = first.clone();
+    own["payment_txid"] = json!("11".repeat(32));
+    for (name, coins, code) in [("shared", first["coins"].clone(), 1), ("apart", later["coins"].clone(), 0)] {
+        let mut other = first.clone();
+        (other["escape_txid"], other["coins"]) = (json!("00".repeat(32)), coins);
+        let order = if code == 1 { [&own, &other] } else { [&other, &own] };
+        for step in [&lines[0], order[0], order[1], end] {
+            record::append(Path::new(&desk.path(name)), step).unwrap();
+        }
+        mined(&desk, &[], None, "", vec![(sent + 9, vec!["00".into(), paid.clone()])]);
+        std::fs::write(&watched, "kept").unwrap();
+        let (status, out, err) = complete(name, &[]);
+        let told = if code == 1 { err.contains("that was the first PIN") } else { out.contains(&ends[1]) };
+        assert!(status == code && told, "{name}: {out}{err}");
+        std::fs::remove_file(&watched).ok();
+    }
     chain(&desk, &all[2..], None, "");
     let (status, _, err) = complete("audit", &[]);
     assert!(status == 1 && err.contains("THE CHAIN DOES NOT SHOW THE ESCAPE"), "{err}");

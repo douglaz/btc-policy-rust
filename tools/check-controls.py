@@ -1680,8 +1680,8 @@ RUST_CONTROLS = [
         "earlier-sweep-stands-in-for-the-last",
         "policy-operator",
         "policy-operator/src/rotate.rs",
-        "        trace.found.contains(&sweep.escape_txid) || earlier",
-        "        !sweep.escape_txid.is_empty() || earlier",
+        "let shown = |sweep: &&Sweep| trace.found.contains(&sweep.escape_txid) ||",
+        "let shown = |sweep: &&Sweep| !sweep.escape_txid.is_empty() ||",
         "rotate::tests::a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled",
     ),
     (
@@ -1696,8 +1696,8 @@ RUST_CONTROLS = [
         "plan-needs-a-hot-wallet",
         "policy-operator",
         "policy-operator/src/rotate.rs",
-        "match payments.into_iter().min_by_key(|(amount, _)| *amount) {",
-        "match Some(payments.into_iter().min_by_key(|(amount, _)| *amount).unwrap()) {",
+        "match payments.into_iter().min_by_key(|(amount, script)| (script.len(), *amount)) {",
+        "match Some(payments.into_iter().min_by_key(|(amount, script)| (script.len(), *amount)).unwrap()) {",
         "rotate::tests::a_vault_without_a_hot_wallet_has_a_plan_and_no_sweep",
     ),
     (

@@ -67,8 +67,8 @@ made after the sweep.
 --record is an audit file that each step adds to. Only you may be able to read it, and it names your coins.
 
 Exit status: 0 if the step did its whole work, 1 if it refused or did not see what it waited for, 2 if the
-arguments are wrong. `complete` also ends with 1 if the coins of the sweep are gone and the chain does not show the
-Escape. What it deleted and recorded stands then, and its report is on standard error. It ends with 0 if only the next
+arguments are wrong. `complete` also ends with 1 if the coins of the sweep are gone and neither the chain nor an
+earlier run shows the Escape. What it deleted and recorded stands then, and its report is on standard error. It ends with 0 if only the next
 vault is missing.
 ";
 
@@ -410,8 +410,9 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         Ok((dust_threshold(&destination).map_err(|error| error.to_string())?, destination))
     });
     let payments = payments.collect::<Result<Vec<_>, String>>()?;
-    // The payment of the pair is as small as it can be. It goes out only under the first PIN.
-    let composed = match payments.into_iter().min_by_key(|(amount, _)| *amount) {
+    // The payment of the pair goes out only under the first PIN, and it is small: its fee grows with its script, and
+    // above 24 sat/vB that is more than any difference between two dust limits.
+    let composed = match payments.into_iter().min_by_key(|(amount, script)| (script.len(), *amount)) {
         Some((amount, destination)) => {
             compose_pair(&live, &core, &destination, amount, io)?.map_err(|refusal| refusal.to_string())
         }
@@ -469,8 +470,8 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         Some((out, pair)) => {
             publish(&out, files(&live, pair)).map_err(|error| {
                 format!(
-                    "--sweep cannot be written: {error}. The plan is in --record, and no sweep was written: the same \
-                     command with a new folder makes one"
+                    "--sweep cannot be written: {error}. The plan is in --record. Use nothing that is in the folder: the \
+                     same command with a new one makes the sweep"
                 )
             })?;
             format!(
@@ -572,11 +573,14 @@ const LATER: &str = "Keep the watch running and run this again later";
 
 /// The sweep that settled, or what is missing and what to do. `left` is what the vault holds on the confirmed chain.
 fn judge<'a>(story: &'a Story, left: &Coins, trace: &Trace) -> Result<Settled<'a>, (String, &'static str)> {
-    // What an earlier run saw counts only where the chain can no longer be asked: a reorganisation can have undone it.
-    let earlier = trace.cut.is_some() && trace.found.is_empty();
-    let shown = |sweep: &&Sweep| {
-        trace.found.contains(&sweep.escape_txid) || earlier && story.shown.contains(&sweep.escape_txid)
+    // What an earlier run saw counts only where a block cannot be read, and not when a payment took one of the coins:
+    // a reorganisation can have undone it.
+    let paid = |sweep: &Sweep| {
+        let took = |other: &Sweep| trace.found.contains(&other.payment_txid) && !other.coins.is_disjoint(&sweep.coins);
+        story.sweeps.iter().any(took)
     };
+    let earlier = |sweep: &Sweep| trace.cut.is_some() && story.shown.contains(&sweep.escape_txid) && !paid(sweep);
+    let shown = |sweep: &&Sweep| trace.found.contains(&sweep.escape_txid) || earlier(sweep);
     // An earlier sweep can have been the one that went out. Only its Escape says so.
     if let Some(sweep) = story.gone(left).into_iter().find(shown) {
         return Ok(Settled { sweep, shown: true });
@@ -638,7 +642,10 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     }
     if let Some(id) = args.all("--request").next() {
         let journal = journal.as_deref().ok_or_else(|| Stop::Usage("--request needs --journal".into()))?;
-        story.sweeps = vec![Sweep::sent(journal, &id.to_string_lossy(), &live.checked.wallet)?];
+        let named = Sweep::sent(journal, &id.to_string_lossy(), &live.checked.wallet)?;
+        // It is the last one now. The payment of another pair can still have taken its coins.
+        story.sweeps.retain(|sweep| sweep.escape_txid != named.escape_txid);
+        story.sweeps.push(named);
     }
     let next = args.path("--successor").map(|path| successor(&live, &path)).transpose()?;
 
@@ -686,7 +693,7 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
             "Deleted what the watch kept of the old guardians beside --journal.\n"
         } else {
             "NO FILE OF A WATCH WAS BESIDE --journal, AND NOTHING WAS DELETED. Unless an earlier run of this step \
-             deleted it, the watch of the old vault used another --journal or none, or never ran. Run this again with \
+             deleted it or you moved it away, the watch of the old vault used another --journal or none, or never ran. Run this again with \
              the --journal that the watch was given, by the same name.\n"
         }
         .into();
@@ -709,7 +716,10 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         successor,
         watch_file_deleted: deleted,
     };
-    record::append(file, &step).map_err(|error| format!("--record cannot be written: {error}. Run this again"))?;
+    record::append(file, &step).map_err(|error| {
+        let gone = if deleted { ". The watch file is deleted already, and the next run finds none" } else { "" };
+        format!("--record cannot be written: {error}{gone}. Run this again")
+    })?;
 
     let mut text = match &swept {
         Some(Settled { sweep, shown: true }) => format!(
@@ -719,8 +729,8 @@ fn complete(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
             match trace.cut {
                 None => format!("Its Escape {} is confirmed.", sweep.escape_txid),
                 Some(cut) => format!(
-                    "An earlier run saw its Escape {} confirmed. This run could not look again: this Bitcoin Core no \
-                     longer has the blocks since the sweep, and did not give the one at height {cut}.",
+                    "An earlier run saw its Escape {} confirmed. This run did not see it, because this Bitcoin Core did \
+                     not give the block at height {cut}.",
                     sweep.escape_txid
                 ),
             }
