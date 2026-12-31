@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// The most time that one endpoint has for one answer.
-const LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const LIMIT: Duration = Duration::from_secs(10);
 /// The time after the first repeated read of a poll in which another one can begin.
 const AGAIN: Duration = Duration::from_secs(15);
 /// The most bytes of one answer. A full queue of alerts has less than half of them.
@@ -233,43 +233,43 @@ impl<'a> Poller<'a> {
 
     fn health(&self, node: usize) -> Result<Health, Unread> {
         let peers = (0..self.nodes()).filter(|peer| *peer != node && !self.live.checked.loopback);
-        read_health(&self.get(node, "GET /healthz", LIMIT)?, &peers.collect::<Vec<_>>()).ok_or(Unread::Unreadable)
+        read_health(&self.get(node, "GET /healthz")?, &peers.collect::<Vec<_>>()).ok_or(Unread::Unreadable)
     }
 
-    /// A guardian answers one read of this list at a time and turns away another with 429 (`API-22`). It is asked
-    /// again, one second after the last time, for as long as one read can take.
     fn ids(&self, node: usize) -> Result<BTreeSet<String>, Unread> {
-        let last = self.clock.now() + LIMIT;
-        loop {
-            let started = self.clock.now();
-            let answer = self.get(node, "GET /pending", last.saturating_duration_since(started));
-            let next = started + Duration::from_secs(1);
-            if !matches!(answer, Err(Unread::Status(429))) || next.max(self.clock.now()) >= last {
-                return read_ids(&answer?).ok_or(Unread::Unreadable);
-            }
-            self.clock.sleep(next.saturating_duration_since(self.clock.now()));
-        }
+        read_ids(&self.get(node, "GET /pending")?).ok_or(Unread::Unreadable)
     }
 
     fn events(&self, node: usize) -> Result<Queue, Unread> {
-        read_queue(&self.get(node, "GET /events?since=0", LIMIT)?, self.nodes()).ok_or(Unread::Unreadable)
+        read_queue(&self.get(node, "GET /events?since=0")?, self.nodes()).ok_or(Unread::Unreadable)
     }
 
-    /// One surface from the first endpoint that gives a whole answer, with this time for each.
-    fn get(&self, node: usize, line: &str, time: Duration) -> Result<Value, Unread> {
+    /// One surface from the first endpoint that gives a whole answer. A guardian answers one read of its pending list
+    /// at a time and turns away another with 429 (`API-22`). That endpoint is asked again, one second after the last
+    /// time, for as long as the time of one endpoint lasts.
+    fn get(&self, node: usize, line: &str) -> Result<Value, Unread> {
         let call = Call {
             line,
             body: &[],
             cap: ANSWER,
         };
         let mut found = Unread::Unreachable;
-        for endpoint in 0..self.guardians.endpoints()[node] {
+        let (mut endpoint, mut last) = (0, self.clock.now() + LIMIT);
+        while endpoint < self.guardians.endpoints()[node] {
+            let started = self.clock.now();
             // The sockets go by the machine's own clock.
-            let deadline = Instant::now() + time;
-            let Exchange::Sent(reply) = self.guardians.exchange(node, endpoint, &call, deadline) else {
-                continue;
+            let deadline = Instant::now() + last.saturating_duration_since(started);
+            let exchange = self.guardians.exchange(node, endpoint, &call, deadline);
+            let next = started + Duration::from_secs(1);
+            let answer = match &exchange {
+                Exchange::Sent(reply) => reply.read(),
+                Exchange::NotSent => (None, None),
             };
-            match reply.read() {
+            match answer {
+                (Some(429), _) if next.max(self.clock.now()) < last => {
+                    self.clock.sleep(next.saturating_duration_since(self.clock.now()));
+                    continue;
+                }
                 (None, _) => {}
                 (Some(200), body) => match body.and_then(|body| serde_json::from_slice(body).ok()) {
                     Some(value) => return Ok(value),
@@ -278,6 +278,7 @@ impl<'a> Poller<'a> {
                 (Some(status), _) if STATUSES.contains(&status) => return Err(Unread::Status(status)),
                 _ => return Err(Unread::OtherStatus),
             }
+            (endpoint, last) = (endpoint + 1, self.clock.now() + LIMIT);
         }
         Err(found)
     }
@@ -319,7 +320,11 @@ pub(crate) fn read_health(answer: &Value, peers: &[usize]) -> Option<Health> {
         let rows = answer.get("peers")?.as_array().filter(|rows| rows.len() == peers.len())?;
         for (row, peer) in rows.iter().zip(peers) {
             row.get("member")?.as_u64().filter(|member| *member == *peer as u64)?;
-            let failing = !row.get("failing_since")?.is_null();
+            let since = row.get("failing_since")?;
+            let failing = !since.is_null();
+            if failing {
+                since.as_u64()?;
+            }
             row.get("ok")?.as_bool().filter(|ok| *ok != failing)?;
             links.insert(*peer, failing);
         }

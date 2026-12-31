@@ -276,7 +276,10 @@ pub(crate) fn successor(old: &Live, folder: &Path) -> Result<(Named, String), St
         (before[was].kind, before[was].descriptor) == (after[is].kind, after[is].descriptor)
     };
     for (key, (name, at)) in all(&fresh, &after) {
-        if let Some((before, _)) = known.get(&key).into_iter().flatten().find(|(_, was)| !kept(*was, at)) {
+        let holders = known.get(&key).map_or(&[][..], Vec::as_slice);
+        // Two wallets of a vault can share a key, so one that stays is enough. A key of the vault itself never is.
+        let stays = holders.iter().any(|(_, was)| kept(*was, at));
+        if let Some((before, _)) = holders.iter().find(|(_, was)| was.is_none() || !stays) {
             return Err(refused(format!("its {name} is the {before} of this vault. A new vault takes new keys alone")));
         }
     }

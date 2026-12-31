@@ -493,7 +493,7 @@ impl Wallet {
             let enough = |child: &Child, paid| owed(child, paid).is_some_and(|due| due <= child.fee);
             let child = match &known {
                 Some(known) if enough(&known.child, paid) => known.child.clone(),
-                _ => self.child(parent, paid, &coins, rate, known.as_ref().map(|known| known.child.fee))?,
+                _ => self.child(parent, paid, &coins, rate, known.as_ref().map(|known| &known.child))?,
             };
             let base = self.submit(parent, raw, &child)?;
             let package = Package {
@@ -511,15 +511,19 @@ impl Wallet {
     }
 
     /// A signed child that spends these outputs back to the escape wallet, at the least fee that lifts both
-    /// transactions to the rate. It takes the place of a child that paid the fee `before`.
+    /// transactions to the rate. It takes the place of the child `before`, if that one is still in the mempool.
     fn child(
         &self,
         parent: &Signed,
         paid: u64,
         coins: &BTreeMap<u32, &TxOut>,
         rate: u64,
-        before: Option<u64>,
+        before: Option<&Child>,
     ) -> Result<Child, String> {
+        let before = match before.map(|child| (child.fee, self.core.call("getmempoolentry", json!([child.tx.txid])))) {
+            None | Some((_, Err(BtcError::Rpc { code: -5, .. }))) => None,
+            Some((fee, found)) => found.map(|_| Some(fee)).map_err(|error| format!("getmempoolentry: {error}"))?,
+        };
         let first = coins.values().next().ok_or("the Escape pays the escape wallet nothing")?;
         let total = coins.values().try_fold(0u64, |sum, coin| sum.checked_add(coin.amount));
         let total = total.ok_or("the outputs hold too much")?;

@@ -68,7 +68,25 @@ fn a_plan_states_the_limits_and_a_successor_is_no_weaker_and_shares_no_key() {
     });
     refused("its escape wallet key is the Hot wallet 0 key of this vault", &|old| {
         old.manifest.hot_allowlist = vec![new.manifest.escape_descriptor.clone()];
+        old.manifest.escape_descriptor = format!("wpkh({})", hex::encode(Key::generate().unwrap().public_key()));
     });
+
+    // Two Hot wallets of a vault can share a key. Both stay, unless the key is the vault's own as well.
+    let twin = |spec: &mut Value| {
+        let first = spec["hot_allowlist"][0].as_str().unwrap().to_owned();
+        spec["hot_allowlist"] = json!([first.replacen("wpkh", "pkh", 1), first]);
+    };
+    let mut two = Desk::with(&[], &twin);
+    let after = Desk::with(&[], &|spec| {
+        twin(spec);
+        spec["recovery_pubkeys"] = json!([(); 3].map(|()| hex::encode(Key::generate().unwrap().public_key())));
+    });
+    let after = after.path("vault/sealed");
+    let (_, check) = successor(&two.live, Path::new(&after)).unwrap();
+    assert!(check.contains("The keys of its Hot wallet 0 and Hot wallet 1 and escape wallet"), "{check}");
+    two.live.checked.vault.script.user_pubkey = hot[1];
+    let found = successor(&two.live, Path::new(&after)).unwrap_err();
+    assert!(found.contains("its Hot wallet 0 key is the user key of this vault"), "{found}");
 
     // An empty Hot allowlist leaves one way (`POL-17`).
     let cold = Desk::with(&[], &|spec| spec["hot_allowlist"] = json!([]));

@@ -154,7 +154,9 @@ fn a_failing_link_is_told_until_the_guardian_says_that_it_works() {
     // A link without its row would pass for one that works.
     assert!(read_health(&good("/healthz"), &[1]).is_none());
     // So would one whose row contradicts itself (`API-19`).
-    for (ok, since) in [(json!(true), json!(NOW)), (json!(false), Value::Null), (Value::Null, Value::Null)] {
+    let odd = [json!("CHOSEN"), json!(1.5), json!(-1)].map(|since| (json!(false), since));
+    let rows = [(json!(true), json!(NOW)), (json!(false), Value::Null), (Value::Null, Value::Null)];
+    for (ok, since) in rows.into_iter().chain(odd) {
         let mut health = good("/healthz");
         health["peers"] = json!([{"member": 1, "ok": ok, "failing_since": since}]);
         assert!(read_health(&health, &[1]).is_none(), "{health}");

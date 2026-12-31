@@ -1573,8 +1573,8 @@ RUST_CONTROLS = [
         "successor-with-a-used-key",
         "policy-operator",
         "policy-operator/src/retire.rs",
-        ".find(|(_, was)| !kept(*was, at))",
-        ".find(|(before, was)| !kept(*was, at) && *before == name)",
+        ".find(|(_, was)| was.is_none() || !stays)",
+        ".find(|(before, was)| (was.is_none() || !stays) && *before == name)",
         "retire::tests::a_plan_states_the_limits_and_a_successor_is_no_weaker_and_shares_no_key",
     ),
     (

@@ -1,5 +1,7 @@
 //! `status` and `pending` with guardians that answer what the test says.
 
+use crate::delivery::Clock;
+use crate::poll::LIMIT;
 use crate::submit::tests::Desk;
 use serde_json::{json, Value};
 use std::os::unix::fs::OpenOptionsExt;
@@ -222,6 +224,23 @@ fn pending_shows_who_holds_what_and_writes_no_strange_id() {
         assert!(out.contains(&format!("node 1: {says}")), "{out}");
         assert_eq!(*asked.lock().unwrap(), asks);
     }
+    // Each endpoint has that time for itself: one that is silent for all of it takes nothing from the next one.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let two = Desk::with(&[], &|spec| {
+        let endpoints = spec["guardians"][1]["endpoints"].as_array_mut().unwrap();
+        endpoints.insert(0, json!(silent.local_addr().unwrap().to_string()));
+    });
+    let clock = two.clock.clone();
+    std::thread::spawn(move || silent.incoming().for_each(|_| clock.sleep(LIMIT)));
+    let turns = Mutex::new(0);
+    two.reads(move |node, _| {
+        *turns.lock().unwrap() += usize::from(node == 1);
+        let busy = node == 1 && *turns.lock().unwrap() < 4;
+        Some(if busy { (429, String::new()) } else { (200, json!({"pending": []}).to_string()) })
+    });
+    let (_, out, _) = two.run(&["pending", "--journal", &journal], "", ("", ""));
+    assert!(out.contains("node 1: pending 0\n"), "{out}");
+    assert_eq!(two.clock.wall(), NOW + LIMIT.as_secs() + 3);
     // A list of more than 512 gives no name and takes none from a shorter one.
     let out = run([Some((100..613).chain([5]).collect()), Some(vec![612]), Some(vec![5])]);
     assert!(out.starts_with(&format!(

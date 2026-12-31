@@ -142,18 +142,26 @@ fn export(stream: &mut dyn Stream, desk: &Desk, link: &OperatorLink, (txid, pare
     Some(session.delivery(post(stream, "/export", &session.export(parent))))
 }
 
-/// A Bitcoin Core with this mempool floor in satoshis for 1,000 vB. Its wallet signs each child, and `bends` can
-/// change each of its answers.
+/// A Bitcoin Core with this mempool floor in satoshis for 1,000 vB, and with an empty mempool. Its wallet signs each
+/// child, and `bends` can change each of its answers.
 fn core(desk: &Desk, floor: u64, bends: impl Fn(&str, &mut Value) + Send + 'static) {
     let calls = Arc::clone(&desk.calls);
     calls.lock().unwrap().clear();
     *desk.fault.lock().unwrap() = Box::new(move |method| {
-        let params = calls.lock().unwrap().last().unwrap().1.clone();
+        let calls = calls.lock().unwrap();
+        let params = calls.last().unwrap().1.clone();
         let id = |raw: &Value| Signed::read(&hex::decode(raw.as_str().unwrap()).unwrap()).unwrap();
         let mut result = match method {
             "getwalletinfo" => json!({}),
             "getmempoolinfo" => json!({"mempoolminfee": floor as f64 / 1e8, "minrelaytxfee": 0.000001}),
             "getnetworkinfo" => json!({"incrementalfee": 0.000001}),
+            "getmempoolentry" => {
+                let mut sent = calls.iter().filter(|(method, _)| method == "submitpackage");
+                if !sent.any(|(_, sent)| id(&sent[0][1]).txid == params[0].as_str().unwrap()) {
+                    return Some(json!({"error": {"code": -5, "message": "Transaction not in mempool"}}));
+                }
+                json!({})
+            }
             "signrawtransactionwithwallet" => {
                 let raw = hex::decode(params[0].as_str().unwrap()).unwrap();
                 let mut tx = BitcoinTx::deserialize_unsigned(&raw).unwrap();
@@ -189,7 +197,7 @@ fn children(desk: &Desk, coins: u64) -> Vec<(Signed, u64)> {
 fn a_child_pays_for_the_escape_and_is_made_once() {
     let desk = desk("127.0.0.1:9100");
     core(&desk, 100, |_, _| ());
-    let (address, lines, running) = serving(&desk, &["--connections", "9"]);
+    let (address, lines, running) = serving(&desk, &["--connections", "11"]);
     let link = link(&desk);
     let script = desk.live.checked.escape.first().unwrap();
     let paid = escape(&[(50_000, script)], 100);
@@ -253,6 +261,12 @@ fn a_child_pays_for_the_escape_and_is_made_once() {
     let [(first, own, parent), (second, ..)] = sent[..] else { panic!("{sent:?}") };
     assert_eq!((first, second), (own + parent - 101, first + own.div_ceil(100)));
     assert_eq!(ask(pays(50_001), 100_000, 0).len(), 3, "the true fee is known, so the child stays");
+    // After a restart of Bitcoin Core the earlier child is gone, and the next one pays for no replacement.
+    core(&desk, 100, |_, _| ());
+    ask(pays(50_002), 101, 0);
+    core(&desk, 100, |_, _| ());
+    let sent = ask(pays(50_002), 100, 0);
+    assert!(matches!(sent[..], [(fee, own, parent)] if fee == own + parent - 100), "{sent:?}");
 
     drop((stalled, looks));
     let mut ends = [event(&lines), event(&lines)];
