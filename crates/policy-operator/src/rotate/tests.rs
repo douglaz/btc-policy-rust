@@ -286,8 +286,10 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     assert!(status == 1 && err.contains("--request names none") && !err.contains("run this again"), "{err}");
     // Recovery can have emptied the vault. No sweep is no moment to delete anything.
     chain(&desk, &[], None, "");
+    std::fs::write(&watched, "kept").unwrap();
     let (status, _, err) = complete("second", &[]);
     assert!(status == 1 && err.contains("nothing was deleted") && err.contains("--request names none"), "{err}");
+    std::fs::remove_file(&watched).unwrap();
     let own = std::fs::read_to_string(&journal).unwrap();
     std::fs::write(&journal, own.replace(&desk.live.manifest.wallet_id, &"0".repeat(64))).unwrap();
     let (status, _, err) = complete("second", &["--request", &id]);

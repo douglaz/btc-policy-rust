@@ -30,8 +30,8 @@ It has no PIN and no Escape. It is two commands with your signer between them.
 first and 24 in a batch, and writes batch-1/refresh.psbt with its request.json and so on into the new
 folder --out. It takes no key and asks no guardian. A batch that no guardian could release, because its fee
 is too large for its coins, is set aside: it gets no file, and its coins stay as they are. If no coin is old
-enough, that is no error, and no folder is made. A warning says when the sealed refresh_max_feerate is below the
-floor of your Bitcoin Core's mempool: that one may take no batch of the plan until the floor falls.
+enough, that is no error, and no folder is made. A plan with a batch warns when the sealed refresh_max_feerate is
+below the floor of your Bitcoin Core's mempool: that one may take no batch of the plan until the floor falls.
 
 `submit` takes the signed batches in the order of their numbers. Each is a request of its own, and the next
 one is sent only when your own Bitcoin Core has shown the one before. The first that it does not show ends

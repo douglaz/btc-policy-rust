@@ -167,7 +167,7 @@ fn a_plan_says_that_there_is_no_estimate_and_takes_no_other_failure_for_that() {
         assert_eq!(status, 0, "{err}");
         let warned = err.contains("refresh_max_feerate 100 sat/vB is below this Bitcoin Core's floor of 101 sat/vB")
             && err.contains("this backend may take no batch of the plan until the floor falls");
-        assert_eq!(warned, warns, "{err}");
+        assert_eq!((warned, err.contains("refresh_max_feerate")), (warns, warns), "{err}");
         std::fs::remove_dir_all(desk.path("out")).unwrap();
     }
     for (reply, taken) in [

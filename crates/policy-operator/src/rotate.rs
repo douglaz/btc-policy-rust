@@ -594,7 +594,8 @@ fn judge<'a>(story: &'a Story, left: &Coins, trace: &Trace) -> Result<Settled<'a
     match waiting {
         0 if trace.found.contains(&sweep.payment_txid) => Err((
             "the chain has the payment of the pair, so nothing was swept. THE VAULT CAN STILL BE OPEN".into(),
-            "Keep the watch running. A sweep of what is left begins with rotate plan",
+            "Keep the watch running. A sweep of what is left begins with rotate plan, unless the vault \
+             is locked down: then only Recovery moves it",
         )),
         // It can be the change of a payment that is still in the mempool, and so can the sweep.
         0 if unseen > 0 => {
