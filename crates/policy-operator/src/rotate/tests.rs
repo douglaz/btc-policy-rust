@@ -11,38 +11,53 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// The chain has these coins from now on, and this is the transaction that made them, if it is a new one. If an
-/// output is named, it is confirmed, its spend waits in the mempool, and Bitcoin Core shows every other one as
-/// unconfirmed. No block since a sweep has any transaction.
+/// output is named, it is confirmed, and Bitcoin Core shows every other one as unconfirmed. No block since a sweep has any transaction.
 fn chain(desk: &Desk, coins: &[Value], raw: Option<String>, shown: &str) {
     mined(desk, coins, raw, shown, vec![(0, vec![])]);
 }
 
 /// The same with the blocks from the tip down, each with its median time past and its transactions. Those below
-/// them are pruned.
+/// them are pruned, and their headers are left. A search asks for blocks only after it found no output.
 fn mined(desk: &Desk, coins: &[Value], raw: Option<String>, shown: &str, blocks: Vec<(u64, Vec<String>)>) {
     let mut scan = scan(desk);
     scan["unspents"] = json!(coins);
     let (calls, shown) = (Arc::clone(&desk.calls), shown.to_owned());
     *desk.fault.lock().unwrap() = Box::new(move |method| match method {
         "scantxoutset" => Some(json!({"result": scan})),
+        "getblockheader" | "getrawtransaction" if searches(&calls.lock().unwrap()) => {
+            let asked = calls.lock().unwrap().last().unwrap().1.clone();
+            let hash = asked[if method == "getblockheader" { 0 } else { 2 }].as_str().unwrap();
+            let height = u64::from_str_radix(hash, 16).unwrap();
+            let found = blocks.get((TIP - height) as usize);
+            if method == "getblockheader" {
+                let time = found.or(blocks.last()).map_or(0, |block| block.0);
+                return Some(json!({"result": {"hash": hash, "height": height, "confirmations": TIP + 1 - height,
+                    "mediantime": time, "previousblockhash": format!("{:064x}", height - 1)}}));
+            }
+            assert_eq!(asked[1], false);
+            let Some((_, held)) = found else {
+                return Some(json!({"error": {"code": -1, "message": "Block not available"}}));
+            };
+            Some(match held.iter().find(|raw| read_txid(&json!(raw)).as_deref() == asked[0].as_str()) {
+                Some(raw) => json!({"result": raw}),
+                None => json!({"error": {"code": -5, "message": "No such transaction found in the provided block"}}),
+            })
+        }
         "getrawtransaction" => raw.as_ref().map(|raw| json!({"result": raw})),
         "gettxout" if !shown.is_empty() => {
             let asked = calls.lock().unwrap().last().unwrap().1.clone();
-            let found = shown == format!("{}:{}", asked[0].as_str().unwrap(), asked[1]) && asked[2] == false;
+            let found = shown == format!("{}:{}", asked[0].as_str().unwrap(), asked[1]) && asked[2] == true;
             Some(json!({"result": {"confirmations": u8::from(found)}}))
-        }
-        "getblock" => {
-            let asked = calls.lock().unwrap().last().unwrap().1.clone();
-            assert_eq!(asked[1], 1);
-            let height = u64::from_str_radix(asked[0].as_str().unwrap(), 16).unwrap();
-            let Some((time, txids)) = blocks.get((TIP - height) as usize) else {
-                return Some(json!({"error": {"code": -1, "message": "Block not available (pruned data)"}}));
-            };
-            Some(json!({"result": {"hash": asked[0], "height": height, "confirmations": TIP + 1 - height,
-                "mediantime": time, "tx": txids, "previousblockhash": format!("{:064x}", height - 1)}}))
         }
         _ => None,
     });
+}
+
+/// Whether the last calls are those of a search: every output of an Escape, and then blocks. A plan looks for fewer.
+fn searches(calls: &[(String, Value)]) -> bool {
+    let own = ["gettxout", "getblockheader", "getrawtransaction"];
+    let last = calls.iter().rev().map(|(method, _)| method).take_while(|method| own.contains(&method.as_str()));
+    last.filter(|method| *method == "gettxout").count() >= OUTPUTS as usize
 }
 
 /// What the scripted Bitcoin Core answers when nothing is changed.
@@ -154,10 +169,11 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     chain(&desk, &[change], Some(hex::encode(paid.serialize_wire())), "");
     stays("that was the first PIN", complete("audit", &[]));
     // So it does when that change is spent. Its block is the last one that the walk has to read.
-    let [paid, escaped] = [&paid, &swept].map(BitcoinTx::txid_display_hex);
+    let [paid, sweeping] = [&paid, &swept].map(|tx| hex::encode(tx.serialize_wire()));
+    let escaped = swept.txid_display_hex();
     let sent = steps(&desk, "audit")[1]["time"].as_u64().unwrap();
     let back = |first: &str, second: &str| {
-        let block = |time, txid: &str| (time, vec!["00".repeat(32), txid.to_owned()]);
+        let block = |time, raw: &str| (time, vec!["00".into(), raw.to_owned()]);
         vec![block(sent + 9, first), block(sent - BEFORE, ""), block(sent - BEFORE - 1, second)]
     };
     mined(&desk, &all[2..], None, "", back("", &paid));
@@ -180,7 +196,7 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     assert_eq!(complete("two", &[]).0, 0);
     assert_eq!(steps(&desk, "two").pop().unwrap()["escape_txid"], json!(escaped));
     // Its output can be spent already, and then a block has it. What a record names once needs no block again.
-    for blocks in [back("", &escaped), vec![]] {
+    for blocks in [back("", &sweeping), vec![]] {
         std::fs::write(&watched, "kept").unwrap();
         mined(&desk, &all[2..], None, "", blocks);
         let (status, out, err) = complete("spent", &[]);
@@ -247,7 +263,7 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     let (status, _, err) = complete("second", &["--request", &id]);
     assert!(status == 1 && watched.exists() && err.contains("Whether the chain has the Escape is unknown"), "{err}");
     assert!(err.contains("still has the blocks") && !err.contains("run this again"), "{err}");
-    mined(&desk, &all[2..], None, "", back(&escaped, ""));
+    mined(&desk, &all[2..], None, "", back(&sweeping, ""));
     assert_eq!(complete("fourth", &["--request", &id]).0, 0);
     std::fs::write(&watched, "kept").unwrap();
     chain(&desk, &all, None, "");

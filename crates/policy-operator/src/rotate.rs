@@ -13,10 +13,10 @@ use crate::spend::{compose_pair, files, review};
 use crate::submit::{approve, deliver, read_psbt, settle, Expiry, Io, Live, Outcome, Reports, Route, ROUTE};
 use crate::terminal;
 use crate::watch::Place;
-use policy_btc::inventory::Inventory;
+use policy_btc::inventory::{Inventory, Signed};
 use policy_btc::rev5::{display_prev, first_script};
 use policy_btc::signer::{heading, Group, Stage};
-use policy_btc::BitcoinRpcClient;
+use policy_btc::{BitcoinRpcClient, BtcError};
 use policy_ffi::dust_threshold;
 use serde_json::{json, Value};
 use serde::{Deserialize, Serialize};
@@ -26,8 +26,6 @@ use std::path::Path;
 
 /// The outputs of an Escape that are looked at one by one. The blocks show the Escape too.
 const OUTPUTS: u32 = 100;
-/// The most bytes of a reply (`OPR-50`). The ids of a block take less.
-const BLOCK: usize = 16 << 20;
 /// How far the median time past of a sweep's block can lie before the time that its record has.
 const BEFORE: u64 = 3 * 3_600;
 
@@ -272,8 +270,8 @@ impl Trace {
                 if shown {
                     break;
                 }
-                // Without the mempool: an unconfirmed spend of the output would hide the Escape.
-                let output = client.call("gettxout", json!([escape_txid, vout, false]));
+                // An unconfirmed spend hides the output here. Its block does not.
+                let output = client.call("gettxout", json!([escape_txid, vout, true]));
                 let output =
                     output.map_err(|error| format!("Bitcoin Core failed at gettxout: {error}. Nothing was deleted"))?;
                 shown = output["confirmations"].as_u64().is_some_and(|deep| deep > 0);
@@ -290,24 +288,40 @@ impl Trace {
         let (mut height, mut hash) = (chain.anchor.height, chain.anchor.hash.clone());
         say(io.err, &format!("reading the confirmed blocks back from height {height} for the transactions of the sweep\n"))?;
         loop {
-            let block = client.call_trimmed("getblock", json!([hash, 1]), BLOCK).unwrap_or_default();
-            let active = block["hash"] == *hash && block["height"] == height && block["confirmations"].as_i64() > Some(0);
-            let txids = block["tx"].as_array().filter(|_| active);
-            let txids = txids.and_then(|txids| txids.iter().map(Value::as_str).collect::<Option<BTreeSet<_>>>());
-            let Some((txids, time)) = txids.zip(block["mediantime"].as_u64()) else {
+            // Only calls of `OPR-32`: whether this block has the transaction, and not what else it has.
+            let header = client.call("getblockheader", json!([hash, true])).unwrap_or_default();
+            let active = header["hash"] == *hash && header["height"] == height;
+            let active = active && header["confirmations"].as_i64() > Some(0);
+            let time = header["mediantime"].as_u64().filter(|_| active);
+            let mut whole = true;
+            for txid in gone.iter().flat_map(|sweep| [&sweep.escape_txid, &sweep.payment_txid]).filter(|_| active) {
+                match client.call("getrawtransaction", json!([txid, false, hash])) {
+                    Ok(raw) if read_txid(&raw).as_ref() == Some(txid) => trace.found.extend([txid.clone()]),
+                    // The block is there and does not have it.
+                    Err(BtcError::Rpc { code: -5, .. }) => {}
+                    _ => whole = false,
+                }
+            }
+            let shown = gone.iter().any(|sweep| trace.found.contains(&sweep.escape_txid));
+            if shown {
+                return Ok(trace);
+            }
+            let Some(time) = time.filter(|_| whole) else {
                 trace.cut = Some(height);
                 return Ok(trace);
             };
-            let wanted = gone.iter().flat_map(|sweep| [&sweep.escape_txid, &sweep.payment_txid]);
-            trace.found.extend(wanted.filter(|txid| txids.contains(txid.as_str())).cloned());
-            let shown = gone.iter().any(|sweep| trace.found.contains(&sweep.escape_txid));
-            if shown || height == 0 || time.saturating_add(BEFORE) < since {
+            if height == 0 || time.saturating_add(BEFORE) < since {
                 return Ok(trace);
             }
             height -= 1;
-            hash = block["previousblockhash"].as_str().unwrap_or_default().to_owned();
+            hash = header["previousblockhash"].as_str().unwrap_or_default().to_owned();
         }
     }
+}
+
+/// The id of a transaction from the bytes that Bitcoin Core gave.
+fn read_txid(raw: &Value) -> Option<String> {
+    Some(Signed::read(&hex::decode(raw.as_str()?).ok()?)?.txid)
 }
 
 fn amounts(inventory: &Inventory) -> Coins {

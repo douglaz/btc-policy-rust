@@ -1645,19 +1645,11 @@ RUST_CONTROLS = [
         "rotate::tests::a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled",
     ),
     (
-        "mempool-hides-a-confirmed-escape",
-        "policy-operator",
-        "policy-operator/src/rotate.rs",
-        "json!([escape_txid, vout, false])",
-        "json!([escape_txid, vout, true])",
-        "rotate::tests::a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled",
-    ),
-    (
         "spent-escape-is-not-looked-for-in-the-blocks",
         "policy-operator",
         "policy-operator/src/rotate.rs",
-        "trace.found.extend(wanted.filter(",
-        "trace.found.extend(wanted.take(0).filter(",
+        "=> trace.found.extend([txid.clone()]),",
+        "=> {}",
         "rotate::tests::a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled",
     ),
     (
