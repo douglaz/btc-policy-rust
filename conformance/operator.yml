@@ -505,7 +505,7 @@ requirements:
       - derivation-field-reaches-the-wire
       - global-extended-key-taken
   - id: OPR-92
-    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
+    spec_commit: 94197a45aae5294743eba5351463162b7f9da6e9
     status: verified
     implementation: crates/policy-operator/src/backup.rs
     tests:

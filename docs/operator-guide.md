@@ -34,7 +34,9 @@ with one difference: `gettxout` must find **nothing** for the one input. If it f
 the holder refuses.
 
 A tool that wants the whole previous transaction of every input cannot sign a challenge, because there is none. Such a
-device can show that it still signs in the rehearsal on a test network (`OPS-76`), with a Recovery of a real coin.
+device can show that it still signs in the rehearsal on a test network (`OPS-76`), with a Recovery of a real coin. That does
+not show that it holds the key of this vault. Its holder can compare the extended key that the device shows with the one in
+`wallet-policy.json`, which `backup verify` does not count: with fewer than two holders who sign, it never ends with 0.
 
 **The escape wallet.** `--escape-wallet` names it in the Bitcoin Core of `--core`. That one is the escape wallet's own, on
 its own machine, and not the coordinator's. The wallet must hold private keys and own the escape address of every index
