@@ -5,7 +5,7 @@ Traceability for the guardian, the operator's program and the verifier. See also
 [ceremony files](revision-five-ceremony.md).
 
 The clause numbers refer to specification commit
-`4874f9fdc192a111b008133ea25958b1633aa8c0`. A clause without an entry here or in
+`94197a45aae5294743eba5351463162b7f9da6e9`. A clause without an entry here or in
 `conformance/` is not claimed.
 
 ## Codec, backup and Recovery
@@ -20,8 +20,7 @@ The clause numbers refer to specification commit
 
 No theorem covers these rows. `recover::tests` runs the commands on a scripted backend. The live
 drill, `policy-operator/tests/recover.rs`, runs the program on Bitcoin Core with no guardian, and Bitcoin
-Core signs for the holders. The clause numbers of these rows refer to specification commit
-`5e128de`.
+Core signs for the holders.
 
 | Requirement | Rust implementation | Test and control | Limits |
 | --- | --- | --- | --- |
@@ -55,8 +54,7 @@ Core signs for the holders. The clause numbers of these rows refer to specificat
 
 No theorem covers these rules, except where one is named. Scripted tests run hours of scanning on a controlled
 clock. `drills` runs whole guardians on a backend that holds and drops calls. Its
-live tests use `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core. The large-network
-rows below refer to specification commit `800692bcf0600bdd55b9a4c27a60c3c0d94c830f`.
+live tests use `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core.
 
 | Requirement | Rust implementation | Test | Limits |
 | --- | --- | --- | --- |
@@ -74,12 +72,10 @@ rows below refer to specification commit `800692bcf0600bdd55b9a4c27a60c3c0d94c83
 | `STO-13`: a shortage during serving is retried | `policy-node::rev5`, `rev5::transport::Trouble` | `drills`; `guardian_start.rs` on a real process; control `failed-accept-ends-the-guardian` | A connection may be dropped during a thread shortage |
 | `SPN-39`, `DUR-31` repeated Escape broadcast | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_only_the_window_ends_an_escape`, `revision5_settled_blocks_hot`; `drills`; controls `settlement-ends-an-escape`, `lost-escape-abandoned`, `non-due-escape-gets-backend-work` | A reorganization can require cache repair before another broadcast |
 | `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | `vault_wallet_serving` is true only while the wallet served the published cache |
-| `OPR-50` Operator backend framing and deadlines | `policy-btc::BitcoinRpcClient`, `policy-btc::scan` | `tests`; live Core `drills`; controls `operator-uses-the-guardians-framing`, `operator-takes-bytes-past-the-declared-length`, `operator-takes-a-reply-without-a-length` | Backend exchanges only, as specification commit `5e128de` has them |
+| `OPR-50` Operator backend framing and deadlines | `policy-btc::BitcoinRpcClient`, `policy-btc::scan` | `tests`; live Core `drills`; controls `operator-uses-the-guardians-framing`, `operator-takes-bytes-past-the-declared-length`, `operator-takes-a-reply-without-a-length` | Backend exchanges only |
 | `OPR-82` Operator inventory and tip bracket | `policy-btc::inventory` | `scripted`; `policy-operator/tests/interrupt.rs`; controls `operator-skips-the-merkle-root`, `third-bracket-refuses-a-new-tip` | |
 
-## Rules read at `68e97d8`
-
-These rows refer to specification commit `68e97d806b66107d5bd81ad0313a81645ca94fbc`.
+## Fees, refusals and digests
 
 | Requirement | Rust implementation | Test and control | Limits |
 | --- | --- | --- | --- |
@@ -89,10 +85,7 @@ These rows refer to specification commit `68e97d806b66107d5bd81ad0313a81645ca94f
 | `WIR-26` to `WIR-32`, `WIR-42` tagged digests | `policy-crypto::rev5`, `policy-fed::rev5`, `policy-btc::rev5` | `rev5::tls::tests` computes nine of the ten published digests with the functions that the guardian signs and verifies with, and `policy-crypto` the tenth, the channel key; controls `manifest-digest-with-a-constant-network`, `channel-key-under-another-tag` | The values are copied from the blocks of the wire contract |
 | `ADR-0023` decision 3: the programs run what the kernel checked | `PolicyAudit.lean`, step 3 of `tools/check-all.sh` | Control `compiled-code-replaced` plants an `implemented_by`, an `extern`, an `init`, an `unsafe`, a `partial`, an `opaque`, a body under another function's compiled name, a `csimp` lemma and a false constructor number, and each must be named | The C bridge, the Lean compiler and the audit itself are trusted |
 
-## Rules read at `9db79d2`
-
-These rows refer to specification commit `9db79d21a6ed20a7954e31de138ac1ab4e13d279`. It adds the derived guardian key, the members'
-share of the connections and the option for hardware signers.
+## Guardian keys, connections, hardware signers and the end of a vault
 
 | Requirement | Implementation | Test and control | Limits |
 | --- | --- | --- | --- |
@@ -109,9 +102,7 @@ share of the connections and the option for hardware signers.
 | `SPN-27` the Escape spends exactly the coins of its Spend, in any order | `PolicyCore/Revision5.lean` (`sameCoins`, `ruleSpend`) | `revision5_accepted_pair_spends_the_same_coins`, `exhibit_an_escape_spends_the_coins_of_its_spend`: another coin, one more, one fewer, and another order; `rev5::tests`; live drill: a guardian that is asked directly refuses a signed Hot spend with the Escape of another pair, and nothing is pending; controls `escape-of-as-many-other-coins`, `escape-of-the-same-coins-and-more` | An exact replay of a retained acceptance is answered before this check. The acceptances live as long as the process, so none is older than the rule |
 | `OPR-49` an attempt is not sent until the TLS handshake has ended with the pinned member's certificate | `policy-operator::{delivery,guardian}` | `guardian::tests` over real TLS, with a peer that never answers; `delivery::tests` | |
 
-## Rules read at `253942b`
-
-These rows refer to specification commit `253942be7e699dc5265d4d6b7cd06a93d1e46e3f`.
+## Arming, history, deposits and coins
 
 | Requirement | Implementation | Theorem and test | Limits |
 | --- | --- | --- | --- |
@@ -130,7 +121,7 @@ These rows refer to specification commit `253942be7e699dc5265d4d6b7cd06a93d1e46e
 
 ### Paying from the vault
 
-These rows also refer to `253942b`. "Drills" are `drills::operator`, in which the program meets five live
+"Drills" are `drills::operator`, in which the program meets five live
 guardians and Bitcoin Core.
 
 | Requirement | Implementation | Test and control | Limits |
