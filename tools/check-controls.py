@@ -1969,8 +1969,10 @@ def plant_faults(crate: str, build: Path) -> list[str]:
             target.write_text(src.replace(old, new))
             suite, _, test = test.rpartition(".rs::")
             place = ["--test", suite] if suite else ["--lib"]
+            # A fault can leave a test waiting for ever, and the limit ends its whole process group.
             res = subprocess.run(
-                ["cargo", "test", "--locked", "-p", crate, *place, "--", "--exact", test],
+                ["timeout", "--kill-after=10", "1200", "cargo", "test", "--locked", "-p", crate, *place]
+                + ["--", "--exact", test],
                 cwd=work,
                 env=env,
                 stdout=subprocess.PIPE,

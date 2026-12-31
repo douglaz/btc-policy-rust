@@ -11,7 +11,7 @@ use policy_crypto::rev5::{random, Key};
 use policy_ffi::TxOut;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) const TIP: u64 = 300;
 pub(crate) const TO: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
@@ -83,7 +83,7 @@ impl Desk {
         }
         let folder = std::env::temp_dir().join(format!("rec-{}", hex::encode(random::<8>().unwrap())));
         std::fs::create_dir(&folder).unwrap();
-        create_file(&folder.join("cookie"), "user:pass").unwrap();
+        create_file(&folder.join("cookie"), login()).unwrap();
         let (deposits, calls) = (Arc::new(deposits), Arc::default());
         let none: Fault = Box::new(|_| None);
         let fault = Arc::new(Mutex::new(none));
@@ -201,6 +201,13 @@ pub(crate) fn unsigned(psbt: &PsbtV0) -> BitcoinTx {
     BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes).unwrap()
 }
 
+/// What the scripted backend asks of a caller, new in each run of the tests. Ports are used again, so a
+/// program that another test process started can call here and must neither count nor get an answer.
+pub(crate) fn login() -> &'static str {
+    static LOGIN: OnceLock<String> = OnceLock::new();
+    LOGIN.get_or_init(|| format!("user:{}", hex::encode(random::<8>().unwrap())))
+}
+
 pub(crate) fn serve(
     deposits: Arc<Vec<Deposit>>,
     script: String,
@@ -209,15 +216,23 @@ pub(crate) fn serve(
 ) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let own = {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        format!("Authorization: Basic {}", STANDARD.encode(login()))
+    };
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let (mut line, mut length) = (String::new(), 0);
-            while reader.read_line(&mut line).unwrap() > 2 {
+            let (mut line, mut length, mut known) = (String::new(), 0, false);
+            while reader.read_line(&mut line).is_ok_and(|size| size > 2) {
+                known |= line.trim_end() == own;
                 if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     length = size.trim().parse().unwrap();
                 }
                 line.clear();
+            }
+            if !known {
+                continue;
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();

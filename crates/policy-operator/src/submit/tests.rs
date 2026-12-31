@@ -7,7 +7,7 @@ use crate::backup::backup;
 use crate::copies::copies;
 use crate::delivery::tests::Held;
 use crate::escape_wallet::escape_wallet;
-use crate::recover::tests::{decode, run_all, serve, unsigned, Deposit, Fault, TIP, TO};
+use crate::recover::tests::{decode, login, run_all, serve, unsigned, Deposit, Fault, TIP, TO};
 use crate::refresh::refresh;
 use crate::retire::retire;
 use crate::rev5::{assemble, seal};
@@ -194,7 +194,7 @@ impl Desk {
         seal(&out, false).unwrap();
         let live = Live::read(&out.join("sealed")).unwrap();
         let secret = |name: &str, text: &str| crate::rev5::create_file(&folder.join(name), text).unwrap();
-        secret("cookie", "user:pass");
+        secret("cookie", login());
         let digits = Zeroizing::new(hex::encode(coordinator.secret_bytes()));
         secret("key", &digits);
 
