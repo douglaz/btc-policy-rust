@@ -27,7 +27,11 @@ use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// A process that a hook starts holds a copy of every open file of this one until its program begins, and so the
+/// lock of every watch. The tests are threads of one process, so no other command runs beside one with a hook.
+static HOOKS: RwLock<()> = RwLock::new(());
 
 /// Only one test types it, because that test counts its copies.
 const PIN: &str = "pin-5f1c-a77e";
@@ -317,6 +321,9 @@ impl Desk {
     }
 
     pub(crate) fn run(&self, args: &[&str], typed: &str, closes: (&str, &str)) -> (u8, String, String) {
+        let hook = args.contains(&"--on-alert");
+        let _alone = hook.then(|| HOOKS.write().unwrap_or_else(|held| held.into_inner()));
+        let _beside = (!hook).then(|| HOOKS.read().unwrap_or_else(|held| held.into_inner()));
         self.calls.lock().unwrap().clear();
         let (cookie, sealed) = (self.path("cookie"), self.live.folder.to_str().unwrap().to_owned());
         let shared = ["--sealed", &sealed, "--core", &self.core, "--core-auth", &cookie];

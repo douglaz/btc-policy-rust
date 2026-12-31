@@ -2575,6 +2575,11 @@ mod tests {
                         return seen;
                     }
                 }
+                // Another test can still call a port that was its own.
+                if seen.is_empty() && !head.starts_with("POST /session ") {
+                    reader = BufReader::new(listener.accept().unwrap().0);
+                    continue;
+                }
                 let (_, size) = head.split_once("Content-Length: ").unwrap();
                 let mut body = vec![0; size.lines().next().unwrap().parse().unwrap()];
                 reader.read_exact(&mut body).unwrap();
