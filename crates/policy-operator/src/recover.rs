@@ -111,6 +111,8 @@ pub enum At {
     Scanning,
     /// The chain is read. From here on a file can exist and a transaction can be sent.
     Writing,
+    /// A request can be sent from here on, and an interrupt says nothing about it (`OPR-51`).
+    Sending,
 }
 
 impl From<Stage> for At {

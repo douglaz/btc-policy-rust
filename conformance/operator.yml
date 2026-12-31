@@ -18,9 +18,9 @@ requirements:
       - operator-takes-bytes-past-the-declared-length
       - unheard-interrupt-is-ignored
   - id: OPR-32
-    spec_commit: 253942be7e699dc5265d4d6b7cd06a93d1e46e3f
+    spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: partial
-    limits: the callers keep to the closed set of methods, and no type of the client does
+    limits: the callers keep to the closed set of methods, except for the two read-only forms that OPR-66 names below, and no type of the client does
     implementation: crates/policy-btc/src/view.rs
     tests:
       - crates/policy-btc/src/amount.rs
@@ -570,7 +570,7 @@ requirements:
   - id: OPR-66
     spec_commit: 9db79d21a6ed20a7954e31de138ac1ab4e13d279
     status: partial
-    limits: the clause gives no grammar, so the three steps are this program's own; the program cannot find a watch that was given another record or none, or a file of --log, and tells the Operator to end and delete them; a rotation after a compromise that ends without a sweep has no moment of deletion; where the chain shows neither the Escape nor the change of the payment, the output says that the first PIN can have been used
+    limits: the clause gives no grammar, so the three steps are this program's own; the program cannot find a watch that was given another record or none, or a file of --log, and tells the Operator to end and delete them; a rotation after a compromise that ends without a sweep has no moment of deletion; the blocks since the sweep are read with getblock at verbosity 1 and the outputs of the Escape with gettxout without the mempool, which OPR-32 does not list; where a block cannot be read, the output says that the end of the sweep is unknown
     implementation: crates/policy-operator/src/rotate.rs
     tests:
       - crates/policy-operator/src/rotate/tests.rs
@@ -580,6 +580,11 @@ requirements:
       - unconfirmed-coin-counts-as-spent
       - escape-named-that-the-chain-does-not-show
       - escape-in-the-mempool-is-confirmed
+      - mempool-hides-a-confirmed-escape
+      - spent-escape-is-not-looked-for-in-the-blocks
+      - block-search-ends-too-early
+      - unread-block-has-no-escape
+      - escape-of-an-earlier-run-is-forgotten
       - earlier-sweep-stands-in-for-the-last
       - sweep-sent-before-its-record
       - part-of-a-sweep-is-the-sweep

@@ -26,8 +26,11 @@ use std::sync::{Arc, Mutex};
 fn exit_on_interrupt(at: Arc<Mutex<At>>, written: &'static str) -> std::io::Result<()> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     std::thread::spawn(move || {
-        if signals.forever().next().is_some() {
+        if let Some(signal) = signals.forever().next() {
             let at = *at.lock().expect("the command's place");
+            if at == At::Sending {
+                let _ = signal_hook::low_level::emulate_default_handler(signal);
+            }
             let left = match at {
                 At::Writing => written,
                 _ => "the command did not finish, nothing was written or sent",
@@ -81,13 +84,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::set_var("LEAN_ABORT_ON_PANIC", "1");
         let at = Arc::new(Mutex::new(At::Reading));
         // Nobody may take the end of a command that submits for a statement about the request, so it has
-        // no handler (`OPR-51`). What the others of these hold is a key or a read credential.
-        let holds = ["freeze", "status", "pending", "watch", "test-sign", "escape-wallet"].contains(&name) || raw.get(1).is_some_and(|arg| arg == "submit" || arg == "sweep");
+        // no handler (`OPR-51`). `rotate sweep` has one until its scan has ended. What the others of these hold is
+        // a key or a read credential.
+        let sweeps = name == "rotate" && raw.get(1).is_some_and(|arg| arg == "sweep");
+        let holds = ["freeze", "status", "pending", "watch", "test-sign", "escape-wallet"].contains(&name)
+            || sweeps
+            || raw.get(1).is_some_and(|arg| arg == "submit");
         if holds {
             // The PIN and the credential stay out of a dump, and out of reach of a debugger.
             use rustix::process::{set_dumpable_behavior, DumpableBehavior};
             set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
-        } else {
+        }
+        if !holds || sweeps {
             let written = match name {
                 "recover" => {
                     "the file of --out may exist, and a broadcast that was asked for may have been sent"

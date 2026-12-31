@@ -2,17 +2,24 @@
 
 use super::*;
 use crate::retire::tests::fresh;
-use crate::recover::tests::{decode, unsigned};
+use crate::recover::tests::{decode, unsigned, TIP};
 use crate::rev5::create_file;
 use crate::submit::tests::{accept, coin, Desk};
 use policy_btc::psbt::Derivations;
 use policy_btc::tx::BitcoinTx;
-use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// The chain has these coins from now on, and this is the transaction that made them, if it is a new one. If an
-/// output is named, it is confirmed, and Bitcoin Core shows every other one as unconfirmed.
+/// output is named, it is confirmed, its spend waits in the mempool, and Bitcoin Core shows every other one as
+/// unconfirmed. No block since a sweep has any transaction.
 fn chain(desk: &Desk, coins: &[Value], raw: Option<String>, shown: &str) {
+    mined(desk, coins, raw, shown, vec![(0, vec![])]);
+}
+
+/// The same with the blocks from the tip down, each with its median time past and its transactions. Those below
+/// them are pruned.
+fn mined(desk: &Desk, coins: &[Value], raw: Option<String>, shown: &str, blocks: Vec<(u64, Vec<String>)>) {
     let mut scan = scan(desk);
     scan["unspents"] = json!(coins);
     let (calls, shown) = (Arc::clone(&desk.calls), shown.to_owned());
@@ -21,8 +28,18 @@ fn chain(desk: &Desk, coins: &[Value], raw: Option<String>, shown: &str) {
         "getrawtransaction" => raw.as_ref().map(|raw| json!({"result": raw})),
         "gettxout" if !shown.is_empty() => {
             let asked = calls.lock().unwrap().last().unwrap().1.clone();
-            let found = shown == format!("{}:{}", asked[0].as_str().unwrap(), asked[1]);
+            let found = shown == format!("{}:{}", asked[0].as_str().unwrap(), asked[1]) && asked[2] == false;
             Some(json!({"result": {"confirmations": u8::from(found)}}))
+        }
+        "getblock" => {
+            let asked = calls.lock().unwrap().last().unwrap().1.clone();
+            assert_eq!(asked[1], 1);
+            let height = u64::from_str_radix(asked[0].as_str().unwrap(), 16).unwrap();
+            let Some((time, txids)) = blocks.get((TIP - height) as usize) else {
+                return Some(json!({"error": {"code": -1, "message": "Block not available (pruned data)"}}));
+            };
+            Some(json!({"result": {"hash": asked[0], "height": height, "confirmations": TIP + 1 - height,
+                "mediantime": time, "tx": txids, "previousblockhash": format!("{:064x}", height - 1)}}))
         }
         _ => None,
     });
@@ -136,6 +153,18 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     change["amount"] = json!(paid.outputs[1].amount as f64 / 1e8);
     chain(&desk, &[change], Some(hex::encode(paid.serialize_wire())), "");
     stays("that was the first PIN", complete("audit", &[]));
+    // So it does when that change is spent. Its block is the last one that the walk has to read.
+    let [paid, escaped] = [&paid, &swept].map(BitcoinTx::txid_display_hex);
+    let sent = steps(&desk, "audit")[1]["time"].as_u64().unwrap();
+    let back = |first: &str, second: &str| {
+        let block = |time, txid: &str| (time, vec!["00".repeat(32), txid.to_owned()]);
+        vec![block(sent + 9, first), block(sent - BEFORE, ""), block(sent - BEFORE - 1, second)]
+    };
+    mined(&desk, &all[2..], None, "", back("", &paid));
+    let open = complete("audit", &[]);
+    assert!(open.2.contains("THE VAULT IS OPEN") && !open.2.contains("run this again"), "{}", open.2);
+    assert!(open.2.contains(&format!("reading the confirmed blocks back from height {TIP} ")), "{}", open.2);
+    stays("that was the first PIN", open);
 
     // An earlier sweep of the record counts only by its Escape.
     let shown = format!("{}:1", swept.txid_display_hex());
@@ -146,17 +175,36 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     record::append(Path::new(&desk.path("two")), &later).unwrap();
     chain(&desk, &all[2..], None, "");
     stays("1 coin(s) of the last sweep are not spent", complete("two", &[]));
+    std::fs::copy(desk.path("two"), desk.path("spent")).unwrap();
     chain(&desk, &all[2..], None, &shown);
     assert_eq!(complete("two", &[]).0, 0);
-    assert_eq!(steps(&desk, "two").pop().unwrap()["escape_txid"], json!(swept.txid_display_hex()));
+    assert_eq!(steps(&desk, "two").pop().unwrap()["escape_txid"], json!(escaped));
+    // Its output can be spent already, and then a block has it. What a record names once needs no block again.
+    for blocks in [back("", &escaped), vec![]] {
+        std::fs::write(&watched, "kept").unwrap();
+        mined(&desk, &all[2..], None, "", blocks);
+        let (status, out, err) = complete("spent", &[]);
+        assert!(status == 0 && out.contains(&format!("Its Escape {escaped} is confirmed")), "{out}{err}");
+    }
     std::fs::write(&watched, "kept").unwrap();
+
+    // `complete` would delete a record with this name. Nobody confirms this sweep, so that it always ends.
+    std::fs::rename(&watched, desk.path("aside")).unwrap();
+    std::fs::copy(&audit, &watched).unwrap();
+    let args = ["sweep", "--hot", &hot, "--escape", &escape, "--key", &key, "--journal", &journal];
+    let unsaid = run(&desk, &watch, &[&args[..], &["--valid-secs", "600", "--watch-grace-secs", "4000"]].concat(), "");
+    for (status, _, err) in [unsaid, complete(&watch, &[])] {
+        assert!(status == 1 && watched.exists() && err.contains("the name of a file of the watch"), "{err}");
+    }
+    std::fs::rename(desk.path("aside"), &watched).unwrap();
 
     let place = Place::new(Path::new(&journal), &desk.live.checked.hash, 3);
     let held = place.lock().unwrap();
     stays("another watch holds it", complete("audit", &[]));
     drop(held);
 
-    // A later deposit holds nothing up, and no watch starts before the end.
+    // A later deposit holds nothing up, and no watch starts before the end. An Escape can have more outputs than coins.
+    chain(&desk, &all[2..], None, &format!("{escaped}:9"));
     let free = Arc::new(Mutex::new(false));
     let tried = Arc::clone(&free);
     *desk.step.lock().unwrap() = Box::new(move || *tried.lock().unwrap() = place.lock().is_ok());
@@ -178,7 +226,7 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     let id = steps(&desk, "journal")[0]["commitment_id"].as_str().unwrap().to_owned();
     assert_eq!(run(&desk, "second", &["plan", "--trigger", "duress"], "").0, 0);
     let (status, _, err) = complete("second", &[]);
-    assert!(status == 1 && err.contains("--request names none"), "{err}");
+    assert!(status == 1 && err.contains("--request names none") && !err.contains("run this again"), "{err}");
     let own = std::fs::read_to_string(&journal).unwrap();
     std::fs::write(&journal, own.replace(&desk.live.manifest.wallet_id, &"0".repeat(64))).unwrap();
     let (status, _, err) = complete("second", &["--request", &id]);
@@ -189,15 +237,30 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     chain(&desk, &all[2..], None, "another");
     let (status, _, err) = complete("second", &["--request", &id]);
     assert!(status == 1 && watched.exists() && err.contains("2 coin(s) of the last sweep were never seen"), "{err}");
-    std::fs::copy(desk.path("second"), desk.path("third")).unwrap();
+    assert!(err.contains("no block since the sweep has the Escape") && err.contains("run this again later"), "{err}");
+    for name in ["third", "fourth"] {
+        std::fs::copy(desk.path("second"), desk.path(name)).unwrap();
+    }
+    // What a pruned block could have is not called missing, and no later run with this Bitcoin Core finds it.
+    let pruned = || vec![(sent, vec![])];
+    mined(&desk, &all[2..], None, "", pruned());
+    let (status, _, err) = complete("second", &["--request", &id]);
+    assert!(status == 1 && watched.exists() && err.contains("Whether the chain has the Escape is unknown"), "{err}");
+    assert!(err.contains("still has the blocks") && !err.contains("run this again"), "{err}");
+    mined(&desk, &all[2..], None, "", back(&escaped, ""));
+    assert_eq!(complete("fourth", &["--request", &id]).0, 0);
+    std::fs::write(&watched, "kept").unwrap();
     chain(&desk, &all, None, "");
     assert_eq!(complete("second", &["--request", &id]).0, 1);
     chain(&desk, &all[2..], None, "");
     let (status, out, err) = complete("second", &["--request", &id]);
     assert!(status == 0 && !watched.exists(), "{err}");
-    assert!(out.contains("THE CHAIN DOES NOT SHOW THE ESCAPE"), "{out}");
+    assert!(out.contains("THE CHAIN DOES NOT SHOW THE ESCAPE") && out.contains("No block since the sweep"), "{out}");
     assert!(out.contains("before you end the watch for good"), "{out}");
     assert_eq!(steps(&desk, "second").pop().unwrap()["escape_txid"], Value::Null);
+    mined(&desk, &all[2..], None, "", pruned());
+    let (status, out, _) = complete("second", &["--request", &id]);
+    assert!(status == 0 && out.contains("IS UNKNOWN") && !out.contains("DOES NOT SHOW"), "{out}");
     chain(&desk, &all[2..], None, &shown);
     assert_eq!(complete("third", &["--request", &id]).0, 0);
 }
@@ -248,6 +311,10 @@ fn a_vault_without_a_hot_wallet_has_a_plan_and_no_sweep() {
     assert!(out.contains(none) && !out.contains("First the sweep"), "{out}");
     assert!(out.contains("One way leads out") && out.contains("Move each coin with recover"), "{out}");
     assert_eq!(steps(&desk, "audit")[0]["coins"].as_object().unwrap().len(), 1);
+    let next = fresh();
+    let later = ["plan", "--trigger", "patch", "--successor", &next.path("vault/sealed")];
+    let (status, out, err) = run(&desk, "audit", &later, "");
+    assert!(status == 0 && out.contains("The next vault is there. Recovery moves each coin once"), "{out}{err}");
 }
 
 /// `OPR-76`. The help of `recover` has its own test.
@@ -258,4 +325,7 @@ fn every_incident_command_cites_the_coercion_order() {
         let (status, out, err) = desk.run(&[command, "--help"], "", ("", ""));
         assert!(status == 0 && out.ends_with(COERCED), "{command}: {err}");
     }
+    let order = ["cut the power of the coordinator", "Do nothing while you may still be captive", "/healthz"];
+    let places = order.map(|step| COERCED.find(step).expect(step));
+    assert!(places.is_sorted(), "{places:?}");
 }

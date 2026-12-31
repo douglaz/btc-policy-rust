@@ -890,10 +890,16 @@ It looks at the confirmed chain alone, and adds what it saw to the record. While
 deletes nothing and ends with status 1. Then, after `duress` or `compromise`, it deletes the watch file beside
 `--journal`. It refuses while a watch still uses that file. Other rotations delete nothing.
 
-- **If it says that the chain does not show the Escape**, the coins are gone and this program cannot tell how. A child of
-  the escape wallet spends the Escape's output at once. Or your PIN was the first one, the payment went out, and the
-  vault is still open. Look in the escape wallet, and ask every guardian for the Lockdown with
-  [`status`](#one-look-status-pending) before you end the watch for good.
+It looks for the Escape too. If the escape wallet has spent the output of the Escape already, it reads the confirmed
+blocks back to three hours before the sweep, and says so.
+
+- **If it says that the chain has the payment of the pair**, your PIN was the first one. The vault is open and not swept,
+  and nothing was deleted. Keep the watch running and begin again with step 1.
+- **If it says that a block was not given**, your Bitcoin Core is pruned, or the chain moved during the search. What
+  became of the sweep is then unknown. Run this step again with a Bitcoin Core that still has the blocks since the sweep.
+- **If it says that the chain does not show the Escape**, another transaction took the coins, and the vault can still be
+  open. Look in the escape wallet, and ask every guardian for the Lockdown with [`status`](#one-look-status-pending)
+  before you end the watch for good.
 - **A coin that no step ever saw confirmed does not count as spent.** It can be the change of a payment that still waits.
   Then only a confirmed Escape settles the sweep.
 - **It cannot find every watch.** End those on other machines, with another `--journal` or with none, and timers that

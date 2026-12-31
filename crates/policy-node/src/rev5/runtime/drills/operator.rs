@@ -534,4 +534,16 @@ fn live_bitcoind_the_operator_retires_a_vault() {
     assert_eq!(steps[4]["left"], json!({format!("{late}:{vout}"): 2_000_000}));
     let arrived = core.call("escape", "getbalances", json!([]))["mine"]["trusted"].as_f64().unwrap();
     assert!((0.149..0.15).contains(&arrived), "{arrived}");
+
+    // The escape wallet spends it on. A record that never saw the coins finds the Escape in its block.
+    core.call("escape", "sendall", json!([[core.call("escape", "getnewaddress", json!([]))]]));
+    core.mine(1);
+    let journal = std::fs::read_to_string(office.path("journal")).unwrap();
+    let sent: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    let late = office.path("late");
+    let run = |args: &[&str]| office.run(&[&["rotate"], args, &["--record", &late]].concat(), "", &over);
+    assert_eq!(run(&["plan", "--trigger", "duress"]).0, 0);
+    let (status, out, err) = run(&["complete", "--request", sent["commitment_id"].as_str().unwrap()]);
+    assert!(status == 0 && out.contains(&format!("Its Escape {escape} is confirmed")), "{out}{err}");
+    assert!(err.contains("reading the confirmed blocks back"), "{err}");
 }
