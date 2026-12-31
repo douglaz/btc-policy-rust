@@ -5,7 +5,7 @@ Traceability for the guardian, the operator's program and the verifier. See also
 [ceremony files](revision-five-ceremony.md).
 
 The clause numbers refer to specification commit
-`94197a45aae5294743eba5351463162b7f9da6e9`. A clause without an entry here or in
+`6cf530f25d2e0459d5bf83e2b0ddb88c871e8561`. A clause without an entry here or in
 `conformance/` is not claimed.
 
 ## Codec, backup and Recovery
