@@ -59,10 +59,10 @@ vault: each leaves change, and the last change leaves only through Recovery, aft
 `complete` looks at the confirmed chain. Once every coin of a sweep is gone from it, a rotation after `duress` or
 `compromise` deletes what the watch kept of the old guardians beside --journal. A coin counts as gone only if an
 earlier step saw it there, or if the chain shows the Escape. It looks for the Escape and for the payment of the pair in
-the blocks since the sweep. A payment there means that the PIN was the first one, and then it refuses. A watch that
-still runs with that file stops it: end the watch first. Other rotations delete nothing. If `freeze` or `spend submit`
-sent the sweep, --request names it by the commitment id that the command printed. --successor checks a vault that was
-made after the sweep.
+the blocks since the sweep. A payment there means that nothing was swept, and then it refuses: the PIN was the first
+one, or a freeze came after guardians had released that payment. A watch that still runs with that file stops it: end
+the watch first. Other rotations delete nothing. If `freeze` or `spend submit` sent the sweep, --request names it by the
+commitment id that the command printed. --successor checks a vault that was made after the sweep.
 
 --record is an audit file that each step adds to. Only you may be able to read it, and it names your coins.
 
@@ -593,8 +593,7 @@ fn judge<'a>(story: &'a Story, left: &Coins, trace: &Trace) -> Result<Settled<'a
     let unseen = sweep.coins.difference(&story.seen).count();
     match waiting {
         0 if trace.found.contains(&sweep.payment_txid) => Err((
-            "the chain has the payment of the pair: that was the first PIN, THE VAULT IS OPEN, and it is not swept"
-                .into(),
+            "the chain has the payment of the pair, so nothing was swept. THE VAULT CAN STILL BE OPEN".into(),
             "Keep the watch running. A sweep of what is left begins with rotate plan",
         )),
         // It can be the change of a payment that is still in the mempool, and so can the sweep.

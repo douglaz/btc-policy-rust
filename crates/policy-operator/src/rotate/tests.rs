@@ -180,7 +180,7 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     change["vout"] = json!(1);
     change["amount"] = json!(paid.outputs[1].amount as f64 / 1e8);
     chain(&desk, &[change], Some(hex::encode(paid.serialize_wire())), "");
-    stays("that was the first PIN", complete("audit", &[]));
+    stays("so nothing was swept. THE VAULT CAN STILL BE OPEN", complete("audit", &[]));
     // So it does when that change is spent. Its block is the last one that the walk has to read.
     let [paid, sweeping] = [&paid, &swept].map(|tx| hex::encode(tx.serialize_wire()));
     let escaped = swept.txid_display_hex();
@@ -191,9 +191,9 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     };
     mined(&desk, &all[2..], None, "", back("", &paid));
     let open = complete("audit", &[]);
-    assert!(open.2.contains("THE VAULT IS OPEN") && !open.2.contains("run this again"), "{}", open.2);
+    assert!(!open.2.contains("run this again"), "{}", open.2);
     assert!(open.2.contains(&format!("reading the confirmed blocks back from height {TIP} ")), "{}", open.2);
-    stays("that was the first PIN", open);
+    stays("so nothing was swept. THE VAULT CAN STILL BE OPEN", open);
 
     // An earlier sweep of the record counts only by its Escape.
     let shown = format!("{}:1", swept.txid_display_hex());
@@ -255,7 +255,7 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     // A reorganisation can undo what an earlier run saw. The payment took its place, or neither of them did.
     mined(&desk, &all[2..], None, "", vec![(sent + 9, vec!["00".into(), paid.clone()])]);
     let (status, _, err) = complete("audit", &[]);
-    assert!(status == 1 && err.contains("that was the first PIN"), "{err}");
+    assert!(status == 1 && err.contains("so nothing was swept. THE VAULT CAN STILL BE OPEN"), "{err}");
     // The payment can be the one of another pair. It undoes what was seen only if the two pairs share a coin.
     let lines = steps(&desk, "audit");
     let (first, end) = (&lines[2], lines.iter().find(|step| step["step"] == "complete").unwrap());
@@ -271,7 +271,7 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
         mined(&desk, &[], None, "", vec![(sent + 9, vec!["00".into(), paid.clone()])]);
         std::fs::write(&watched, "kept").unwrap();
         let (status, out, err) = complete(name, &[]);
-        let told = if code == 1 { err.contains("that was the first PIN") } else { out.contains(&ends[1]) };
+        let told = if code == 1 { err.contains("so nothing was swept") } else { out.contains(&ends[1]) };
         assert!(status == code && told, "{name}: {out}{err}");
         std::fs::remove_file(&watched).ok();
     }
@@ -284,6 +284,10 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
     assert_eq!(run(&desk, "second", &["plan", "--trigger", "duress"], "").0, 0);
     let (status, _, err) = complete("second", &[]);
     assert!(status == 1 && err.contains("--request names none") && !err.contains("run this again"), "{err}");
+    // Recovery can have emptied the vault. No sweep is no moment to delete anything.
+    chain(&desk, &[], None, "");
+    let (status, _, err) = complete("second", &[]);
+    assert!(status == 1 && err.contains("nothing was deleted") && err.contains("--request names none"), "{err}");
     let own = std::fs::read_to_string(&journal).unwrap();
     std::fs::write(&journal, own.replace(&desk.live.manifest.wallet_id, &"0".repeat(64))).unwrap();
     let (status, _, err) = complete("second", &["--request", &id]);

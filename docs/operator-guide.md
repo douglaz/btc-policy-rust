@@ -902,8 +902,10 @@ confirmed blocks back to 24 hours before the sweep, and says so.
 | `1` with a report on standard error | Every coin of the sweep is gone, but the chain does not show the Escape, or a block was not given. **The vault can still be open.** What was deleted stays deleted, and the record has its line |
 | `2` | The arguments are wrong |
 
-- **If it says that the chain has the payment of the pair**, your PIN was the first one. The vault is open and not swept,
-  and nothing was deleted. Keep the watch running and begin again with step 1.
+- **If it says that the chain has the payment of the pair**, nothing was swept and nothing was deleted. Your PIN was the
+  first one, or a freeze came after guardians had released that payment. **The vault can still be open.** Keep the watch
+  running, and ask every guardian for the Lockdown with [`status`](#one-look-status-pending) once you are safe. Begin again
+  with step 1. If the vault is locked down, only [Recovery](#4-recovery-without-guardians) moves what is left.
 - **If it says that a block was not given**, your Bitcoin Core is pruned, or the chain moved during the search. What
   became of the sweep is then unknown. Run this step again with a Bitcoin Core that still has the blocks since the sweep.
 - **If it says that the chain does not show the Escape**, another transaction took the coins, and the vault can still be
