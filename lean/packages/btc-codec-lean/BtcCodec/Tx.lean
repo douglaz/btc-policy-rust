@@ -121,7 +121,7 @@ theorem parseWitness_encode {w : Witness} (h : witnessValid w) (r : Bytes) :
     parseWitness (encodeWitness w ++ r) = some (w, r) :=
   parseCounted_encode h.1 (fun x hx => parseVarBytes_encodeVarBytes (h.2 x hx)) r
 
-private def body (t : Tx) (ws : List Witness) :=
+def body (t : Tx) (ws : List Witness) :=
   t.inputs.flatMap encodeInput ++ counted encodeOutput t.outputs ++
     ws.flatMap encodeWitness ++ encodeLE 4 t.lockTime
 
@@ -132,7 +132,7 @@ def serializeSegwit (t : Tx) :=
   if t.witnesses.isEmpty then serializeLegacy t
   else encodeLE 4 t.version ++ [0, 1] ++ encodeCompactSize t.inputs.length ++ body t t.witnesses
 
-private def parseBody (v n : Nat) (wit : Bool) (bs : Bytes) : Option Tx := do
+def parseBody (v n : Nat) (wit : Bool) (bs : Bytes) : Option Tx := do
   let (ins, bs) ← parseMany parseInput n [] bs
   let (outs, bs) ← parseCounted parseOutput bs
   let (ws, bs) ← if wit then parseMany parseWitness n [] bs else some ([], bs)

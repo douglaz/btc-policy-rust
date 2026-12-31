@@ -11,7 +11,7 @@ def encodeCompactSize (n : Nat) : Bytes :=
   else if n ≤ 0xffffffff then 254 :: encodeLE 4 n
   else 255 :: encodeLE 8 n
 
-private def extended (w low : Nat) : Parser Nat := fun bs =>
+def extended (w low : Nat) : Parser Nat := fun bs =>
   (parseLE w bs).bind fun (n, rest) =>
     if low ≤ n then some (n, rest) else none
 

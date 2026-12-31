@@ -20,6 +20,7 @@ open BtcCodec
 #eval parseCompactSize [0xfd, 0xfd, 0x00, 42]  -- some (253, [42])
 #eval dustThreshold (0 :: 20 :: List.replicate 20 0)  -- 294
 #check parseTx_serializeSegwit
+#check parseTx_canonical
 #check bip143_all_signed_fields
 ```
 
@@ -35,6 +36,13 @@ open BtcCodec
   one nonempty stack. An empty witness list selects legacy framing.
   Legacy serialization strips witnesses, so full equality requires equal
   witness lists. The txid theorem recovers just the four serialized fields.
+- [Canonical parsing](BtcCodec/Canonical.lean) proves the converse of the round
+  trips. `parseTx_canonical` shows that accepted bytes are the `serializeSegwit`
+  bytes of the well-formed result. `parseTx_eq_some_iff` shows that `parseTx`
+  accepts exactly those bytes for transactions with an input, so by
+  `parseTx_injective` no transaction has a second accepted encoding. The same
+  holds for CompactSize, scripts, inputs, outputs and witness stacks.
+  `parseTx_empty_inputs_counterexample` shows why the input condition is needed.
 - [BIP-143](BtcCodec/Bip143.lean) accepts the raw scriptCode after applying the
   executed code separator rule. It supplies the length prefix. Check the input
   index before signing. An invalid index produces an empty preimage.
@@ -61,6 +69,8 @@ elaborator to inspect transitive declaration dependencies.
 It permits only propext, Classical.choice and Quot.sound. The gate compares
 the exported file byte for byte, independently rehashes signing preimages
 with Python and runs [isolated mutation controls](tools/check_controls.py).
+The parser mutants must fail the vectors and also break the canonical parsing
+proof.
 
 ```sh
 lake exe axiom-audit
