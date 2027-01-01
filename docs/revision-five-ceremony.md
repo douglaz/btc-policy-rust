@@ -73,6 +73,11 @@ The option is taken at the ceremony or not at all. Without it, the input, the se
 
 Store each guardian's reply as `ASSEMBLY/endorsement-<id>.txt` before sealing.
 
+No hash and no signature covers the six timing values and the PIN attempt budget. At each endorsement the guardian shows
+them on its own error stream: compare them with the values you chose. It starts only on the values of the template it
+endorsed last, and refuses others with exit 148. To change one, have the guardian endorse a template with the new value,
+then start again.
+
 ## What each step writes
 
 | File | Assembly | Sealed set | Size limit in bytes |

@@ -299,6 +299,36 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         assert_eq!((code, message.contains(reason)), (64, true), "{message}");
     }
 
+    // `MAN-36`: no signature covers these values, so the guardian holds a start to the template it
+    // endorsed last.
+    let unsigned = fs::read_to_string(assembly.join("node-0.unsigned.toml")).unwrap();
+    let said = fs::read_to_string(guardian.folder.join("stderr")).unwrap();
+    let shown = "endorsed with hold_secs 86400, max_commitment_age_secs 172800, combine_slack_secs 3600, \
+        duress_delay_secs 43200, epsilon_secs 60, delivery_horizon_secs 60, max_attempts 5, \
+        window_secs 3600, backoff_schedule [0], lockout_secs 900\n";
+    assert!(said.contains(shown), "{said}");
+    let asked = root.0.join("asked.toml");
+    let endorse = |text: &str| {
+        fs::write(&asked, text).unwrap();
+        let (code, message) = guardian.ask("--endorse", &asked);
+        assert_eq!(code, 0, "{message}");
+    };
+    for name in ["hold_secs = ", "duress_delay_secs = ", "max_attempts = ", "backoff_schedule = ["] {
+        let changed = |text: &str| {
+            let (before, after) = text.split_once(&format!("\n{name}")).expect(name);
+            let digits = after.find(|each: char| !each.is_ascii_digit()).unwrap();
+            let value = after[..digits].parse::<u64>().unwrap() + 1;
+            format!("{before}\n{name}{value}{}", &after[digits..])
+        };
+        let other = changed(&filled);
+        let (code, message) = guardian.start(&other);
+        assert_eq!((code, message.contains("endorsed last")), (148, true), "{name}: {message}");
+        endorse(&changed(&unsigned));
+        assert_eq!(guardian.start(&filled).0, 148, "{name}");
+        assert_eq!(guardian.start(&other).0, 120, "{name}");
+        endorse(&unsigned);
+    }
+
     let padded = |size: usize| format!("{filled}{}", "\n".repeat(size - filled.len()));
     let (code, message) = guardian.start(&padded(262_145));
     assert_eq!(code, 101, "{message}");

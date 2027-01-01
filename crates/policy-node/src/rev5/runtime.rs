@@ -315,6 +315,7 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
     let input = std::str::from_utf8(&text).map_err(|err| fail(101, err))?;
     let config = GuardianConfig::parse(input).map_err(|err| fail(64, err))?;
     let manifest = held.check_local(&config, true, pilot)?;
+    held.check_endorsed(&config)?;
     let checked = manifest.validate(true).map_err(|err| fail(64, err))?;
     let backend = config.backend().map_err(|err| fail(64, err))?;
     if !backend.ip().to_canonical().is_loopback() {

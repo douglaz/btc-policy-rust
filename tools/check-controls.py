@@ -322,6 +322,22 @@ RUST_CONTROLS = [
         "guardian_start.rs::a_guardian_reads_its_two_pin_lines_and_no_byte_more",
     ),
     (
+        "start-with-other-unsealed-values",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "    held.check_endorsed(&config)?;\n",
+        "    let _ = held.check_endorsed(&config);\n",
+        "guardian_start.rs::a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage",
+    ),
+    (
+        "first-endorsed-template-kept",
+        "policy-node",
+        "policy-node/src/rev5.rs",
+        "        self.endorsed = Some(values);\n",
+        "        self.endorsed.get_or_insert(values);\n",
+        "guardian_start.rs::a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage",
+    ),
+    (
         "late-receipt-makes-a-holder",
         "policy-ffi",
         "../lean/PolicyCore/Revision5.lean",

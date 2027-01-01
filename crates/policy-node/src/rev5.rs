@@ -4,7 +4,7 @@ mod runtime;
 mod transport;
 
 use policy_crypto::rev5::{child_mac, Key, Pins};
-use policy_fed::rev5::{read_public_file, GuardianConfig, CONFIG_LIMIT, MAX_BODY};
+use policy_fed::rev5::{read_public_file, GuardianConfig, LocalValues, CONFIG_LIMIT, MAX_BODY};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -24,6 +24,8 @@ struct Held {
     channel: Key,
     pins: Pins,
     allow_durable: bool,
+    /// What the last endorsed template says outside the manifest hash (`MAN-30`).
+    endorsed: Option<LocalValues>,
 }
 
 impl Held {
@@ -75,7 +77,7 @@ impl Held {
         Ok(manifest)
     }
 
-    fn endorse(&self, template: &[u8], pilot: bool) -> Result<String> {
+    fn endorse(&mut self, template: &[u8], pilot: bool) -> Result<String> {
         if template.len() > CONFIG_LIMIT {
             return Err(fail(10, "the endorsement template exceeds its size limit"));
         }
@@ -87,10 +89,22 @@ impl Held {
         let manifest = self.check_local(&cfg, false, pilot)?;
         let own = &manifest.nodes[usize::from(cfg.channel.node_id)];
         let digest = manifest.endorsement_digest(own).map_err(|err| (64, err))?;
-        self.signing
-            .sign(&digest)
-            .map(hex::encode)
-            .map_err(|err| (128, err))
+        let signature = self.signing.sign(&digest).map_err(|err| (128, err))?;
+        // The Operator compares this line with what they chose: no signature covers it.
+        let values = cfg.local_values();
+        log::ERR.say(format!("endorsed with {values}"));
+        self.endorsed = Some(values);
+        Ok(hex::encode(signature))
+    }
+
+    fn check_endorsed(&self, cfg: &GuardianConfig) -> Result<()> {
+        if self.endorsed.as_ref() != Some(&cfg.local_values()) {
+            return Err(fail(
+                148,
+                "a timing value or the PIN attempt budget differs from the template this guardian endorsed last",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -293,11 +307,12 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     }
     let (signing, channel, bundle) = Held::keys(Key::generate)?;
     let pins = read_pins(weak)?;
-    let held = Held {
+    let mut held = Held {
         signing,
         channel,
         pins,
         allow_durable,
+        endorsed: None,
     };
     publish(&folder, &bundle).map_err(|err| fail(128, err))?;
     writeln!(io::stdout(), "{bundle}")
