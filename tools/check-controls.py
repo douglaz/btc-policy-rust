@@ -250,6 +250,14 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::an_escape_is_kept_until_the_last_window_it_can_have",
     ),
     (
+        "ceremony-folder-without-a-lock",
+        "policy-node",
+        "policy-node/src/rev5.rs",
+        "FlockOperation::NonBlockingLockExclusive",
+        "FlockOperation::NonBlockingLockShared",
+        "guardian_start.rs::a_new_guardian_takes_the_folder_of_one_that_ended",
+    ),
+    (
         "ceremony-folder-through-a-link",
         "policy-node",
         "policy-node/src/rev5.rs",

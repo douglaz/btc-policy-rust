@@ -305,6 +305,9 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
             return Err(fail(102, "configuration filesystem must be tmpfs or ramfs"));
         }
     }
+    // One guardian at a time: the lock lasts as long as this process holds the folder open.
+    rustix::fs::flock(&opened, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|err| fail(140, format!("another guardian has the ceremony folder: {err}")))?;
     // From here on the opened folder, whatever its path names later.
     let folder = Path::new("/proc/self/fd").join(opened.as_raw_fd().to_string());
     let path = folder.join("ceremony.sock");

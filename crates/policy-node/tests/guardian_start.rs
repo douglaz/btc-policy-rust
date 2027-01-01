@@ -153,8 +153,17 @@ fn a_new_guardian_takes_the_folder_of_one_that_ended() {
     let root = Root(std::env::temp_dir().join(folder));
     let first = Guardian::enroll(root.0.clone());
     let ended = first.bundle.clone();
-    drop(first);
     fs::remove_file(root.0.join("ceremony.sock")).unwrap();
+    // `MAN-43`: while the first one lives, no other takes its folder, without its socket too.
+    let early = Command::new(BIN)
+        .args(["--v2", "--enroll"])
+        .arg(&root.0)
+        .args(["--allow-weak-kdf", "--allow-durable-config"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(early.status.code(), Some(140), "{early:?}");
+    drop(first);
     let mut second = Command::new(BIN)
         .args(["--v2", "--enroll"])
         .arg(&root.0)

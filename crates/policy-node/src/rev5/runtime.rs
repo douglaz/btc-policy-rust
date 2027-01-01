@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
@@ -211,10 +211,13 @@ fn open_generation(
     .map_err(|_| fail(101, "configuration file open or read failed"))?;
     let mut file = File::from(fd);
     let metadata = file.metadata().map_err(|err| fail(101, err))?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
         return Err(fail(
             101,
-            "configuration must be an owner-only regular file",
+            "configuration must be this user's own regular file, with no permission for others",
         ));
     }
     if !allow_durable {
