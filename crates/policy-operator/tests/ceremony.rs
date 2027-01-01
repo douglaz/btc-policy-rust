@@ -1308,7 +1308,7 @@ fn the_operator_confirms_the_recovery_timelock() {
         }
         let (code, report, _) = ceremony.run_assemble("077", &[], &format!("{answer}\n"), &out);
         assert_eq!(code, Some(0));
-        for part in [lock, "turns duress into theft", "not you alone", "duress_delay_secs 1 is a ceiling", "earlier than 0 s after"] {
+        for part in [lock, "turns duress into theft", "a relative lock of at least 2016 blocks", "duress_delay_secs 1 is a ceiling", "earlier than 0 s after"] {
             assert!(report.contains(part), "{part}: {report}");
         }
         assert_eq!(out.join(record).exists(), answer != "yes");

@@ -181,6 +181,17 @@ impl Key {
         })
     }
 
+    /// The key at this index of the first branch, and the value of its derivation field in a PSBT (`OPR-92`). An
+    /// escape key always has an origin.
+    pub(crate) fn child_at(&self, index: u32) -> Result<([u8; 33], Vec<u8>), String> {
+        let parent = self.prefix(0, &mut BTreeSet::new())?;
+        let point = point_at(self, &parent, index)?.ok_or("the escape wallet has no key at this index")?;
+        let origin = self.origin.ok_or("an escape key has no origin")?;
+        let steps = self.steps.iter().map(|options| options[0]);
+        let steps = self.path.iter().copied().chain(steps).chain(self.ranged.then_some(index));
+        Ok((point, origin.into_iter().chain(steps.flat_map(u32::to_le_bytes)).collect()))
+    }
+
     fn prefix(
         &self,
         branch: usize,
@@ -199,7 +210,7 @@ impl Key {
     }
 }
 
-enum Expr {
+pub(crate) enum Expr {
     Pk(usize),
     Pkh(usize),
     Wpkh(usize),
@@ -347,6 +358,28 @@ impl Expr {
         }
     }
 
+    /// Whether these keys can satisfy this once every lock has passed. `signed` is in the order of the keys.
+    pub(crate) fn satisfied(&self, signed: &[bool]) -> bool {
+        match self {
+            Self::Older(_) | Self::After(_) => true,
+            Self::Pk(key) | Self::Pkh(key) | Self::Wpkh(key) => signed[*key],
+            Self::Multi(threshold, keys, _) => keys.iter().filter(|key| signed[**key]).count() >= *threshold,
+            Self::Verify(body) | Self::Wsh(body) | Self::Sh(body) => body.satisfied(signed),
+            Self::And(left, right) => left.satisfied(signed) && right.satisfied(signed),
+            Self::Or(left, right) => left.satisfied(signed) || right.satisfied(signed),
+        }
+    }
+
+    /// The largest argument of an `older`.
+    pub(crate) fn longest_wait(&self) -> Option<u32> {
+        match self {
+            Self::Older(lock) => Some(*lock),
+            Self::Verify(body) | Self::Wsh(body) | Self::Sh(body) => body.longest_wait(),
+            Self::And(left, right) | Self::Or(left, right) => left.longest_wait().max(right.longest_wait()),
+            Self::Pk(_) | Self::Pkh(_) | Self::Wpkh(_) | Self::Multi(..) | Self::After(_) => None,
+        }
+    }
+
     fn output(&self) -> bool {
         match self {
             Self::Pk(_) | Self::Pkh(_) | Self::Wpkh(_) => true,
@@ -392,7 +425,7 @@ impl Expr {
         }
     }
 
-    fn script(&self, points: &[[u8; 33]]) -> Vec<u8> {
+    pub(crate) fn script(&self, points: &[[u8; 33]]) -> Vec<u8> {
         match self {
             Self::Pk(index) => {
                 let mut script = vec![33];
@@ -471,7 +504,7 @@ impl Expr {
     }
 }
 
-fn parse(text: &str, mainnet: bool) -> Result<(Expr, Vec<Key>, usize, String), String> {
+pub(crate) fn parse(text: &str, mainnet: bool) -> Result<(Expr, Vec<Key>, usize, String), String> {
     let body = text.split_once('#').map_or(text, |(body, _)| body);
     let original = append_descriptor_checksum(body).map_err(|err| err.to_string())?;
     if body != text && original != text {

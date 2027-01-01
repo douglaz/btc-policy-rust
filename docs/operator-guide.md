@@ -8,7 +8,7 @@ Every command takes a vault on mainnet except `test-sign`. All of them are teste
 
 ## 1. The backups (`backup challenge`, `backup verify`)
 
-A backup is good when the copy of the sealed folder, the recovery keys and the escape wallet can all be used. Prove it
+A backup is good when the copy of the sealed folder, the recovery keys and the escape keys can all be used. Prove it
 before the first deposit, and again as often as your custody plan says (`OPS-24`, `OPS-60`).
 
 ```bash
@@ -23,24 +23,33 @@ refused. The exit status is 3 as long as one of the next two proofs is missing.
 **The recovery keys.** Make a challenge, have two holders sign it, each on their own machine, and give it back:
 
 ```bash
-btc-policy-operator-rs backup challenge --sealed sealed --out challenge.psbt
-btc-policy-operator-rs backup verify copy-of-sealed --cold-proof challenge.psbt \
-  --escape-wallet escape --core 127.0.0.1:8332 --core-auth ~/.bitcoin/.cookie
+btc-policy-operator-rs backup challenge --sealed sealed --out challenge.psbt --escape-out escape-challenge.psbt
+btc-policy-operator-rs backup verify copy-of-sealed --cold-proof challenge.psbt --escape-proof escape-challenge.psbt
 ```
 
-The challenge looks like a Recovery and can move nothing: its input is a random number and no coin, and it pays 546 sat
-to the vault. It is good for a day (`--max-age-secs`). A holder signs it as in [step 2 of a Recovery](#step-2-two-holders-sign),
-with one difference: `gettxout` must find **nothing** for the one input. If it finds a coin, the file is no challenge and
-the holder refuses.
+The challenge looks like a Recovery and can move nothing: its input is a random number and no coin, and it pays 546
+sat to the vault. It is good for a day (`--max-age-secs`). A holder signs it as in [step 2 of a
+Recovery](#step-2-two-holders-sign), with two differences. The one input states **1 000 sat** and the one output is
+**546 sat**, read on a machine of the holder's own. And `gettxout TXID 0 false` must find **nothing** for the input.
+The input is output 0 of its transaction and has no `non_witness_utxo`: with one, a signer takes the amount from
+there. If anything else is there, the file is no challenge and the holder refuses. The amounts matter as much as the
+search: a transaction that is not sent yet is not in the chain either, and a signature over 1 000 sat fits no coin of
+another amount.
 
 A tool that wants the whole previous transaction of every input cannot sign a challenge, because there is none. Such a
 device can show that it still signs in the rehearsal on a test network (`OPS-76`), with a Recovery of a real coin. That does
 not show that it holds the key of this vault. Its holder can compare the extended key that the device shows with the one in
 `wallet-policy.json`, which `backup verify` does not count: with fewer than two holders who sign, it never ends with 0.
 
-**The escape wallet.** `--escape-wallet` names it in the Bitcoin Core of `--core`. That one is the escape wallet's own, on
-its own machine, and not the coordinator's. The wallet must hold private keys and own the escape address of every index
-that a guardian admits. The command does not show how many other people hold those keys.
+**The escape keys.** The second file looks like a spend of the escape wallet and can move nothing either. Take it to each
+place where an escape key is kept, look at the same two amounts and ask `gettxout` for its one input, which must find
+nothing, and sign it on that key's own device. Go on until as many keys have signed as it takes to spend: two for a wallet of any two of three keys. The
+signatures may be added to one file, one after the other. No escape key has to leave its device or enter a Bitcoin Core.
+
+`backup verify` names the keys that signed by their fingerprints. Use another pair the next time, so that the third
+key is proved as well. The proof does not show where a key is kept, and it does not wait for the lock of the wallet: after
+a real sweep the same keys can spend only when that lock has passed. It exists for an escape wallet of the form `wsh(...)`, which
+a multisig wallet with a lock has. For another form this part stays unproved and the status is 3.
 
 `backup: verified` and the exit status 0 mean that all three were proved in this one run.
 
@@ -811,7 +820,7 @@ btc-policy-operator-rs escape-wallet serve --sealed sealed \
   --package-feerate 20 --max-child-fee 200000
 ```
 
-- **The wallet** is the one that `backup verify --escape-wallet` checked. It must be unlocked, because it signs the child
+- **The wallet** is the one with the keys of the sealed escape descriptor. It must be unlocked, because it signs the child
   when an Escape comes, and nobody is asked then. Its keys stay in Bitcoin Core.
 - **`--package-feerate`** is what the Escape and its child pay together at least. When Bitcoin Core asks for more at the
   time of an export, the child pays more, up to `--max-child-fee`.

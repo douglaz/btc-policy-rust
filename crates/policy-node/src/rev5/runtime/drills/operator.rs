@@ -49,6 +49,15 @@ impl<F: Fn(u64) + Sync> Clock for Between<F> {
     }
 }
 
+/// The receiving descriptor of a new wallet in Bitcoin Core.
+fn receiving(core: &Core, wallet: &str) -> String {
+    core.call("", "createwallet", json!([wallet]));
+    let held = core.call(wallet, "listdescriptors", json!([]))["descriptors"].take();
+    let own = |row: &&Value| row["internal"] == false && row["desc"].as_str().unwrap().starts_with("wpkh(");
+    let own = held.as_array().unwrap().iter().find(own).unwrap()["desc"].as_str().unwrap();
+    own.split('#').next().unwrap().into()
+}
+
 struct Office {
     core: Core,
     federation: Federation,
@@ -64,13 +73,14 @@ impl Office {
 
     /// The same where Bitcoin Core relays nothing below this fee.
     fn open_at(relay_fee: f64, live: usize, coins: &[f64]) -> Option<Self> {
+        Self::open_for(relay_fee, live, coins, &|core| receiving(core, "escape"))
+    }
+
+    /// The same with the escape wallet of this descriptor.
+    fn open_for(relay_fee: f64, live: usize, coins: &[f64], escape: &dyn Fn(&Core) -> String) -> Option<Self> {
         let core = live_core_at(relay_fee)?;
         core.mine(101);
-        core.call("", "createwallet", json!(["escape"]));
-        let held = core.call("escape", "listdescriptors", json!([]))["descriptors"].take();
-        let own = |row: &&Value| row["internal"] == false && row["desc"].as_str().unwrap().starts_with("wpkh(");
-        let own = held.as_array().unwrap().iter().find(own).unwrap()["desc"].as_str().unwrap();
-        ESCAPE.replace(Some(json!(own.split('#').next().unwrap())));
+        ESCAPE.replace(Some(json!(escape(&core))));
         GUARDIANS.set(5);
         let federation = Federation::prepared(core.address.parse().unwrap(), live, 20);
         // So that one of them can stop listening and start again while its old connections end.
@@ -377,30 +387,34 @@ fn live_bitcoind_the_operator_watches_the_guardians() {
     assert!(locked.iter().all(|line| told(4).contains(line)), "{out}");
 }
 
-/// `OPR-92` and `OPS-24`: two holders sign the challenge, the escape wallet owns its addresses, and the backup is
-/// verified. A broadcast refuses the signed challenge, whose input the chain does not know.
+/// `OPR-92` and `OPS-24`: two holders sign the challenge, two of the three escape keys sign theirs, each in a wallet of
+/// its own, and the backup is verified. A broadcast refuses the signed challenge, whose input the chain does not know.
 #[test]
 fn live_bitcoind_the_operator_proves_a_backup() {
-    let Some(office) = Office::open(1, &[]) else { return };
+    let places = ["escape-0", "escape-1", "escape-2"];
+    let locked = |core: &Core| {
+        let keys = places.map(|place| receiving(core, place).replace("wpkh(", "").replace(')', ""));
+        format!("wsh(and_v(v:multi(2,{}),older(2016)))", keys.join(","))
+    };
+    let Some(office) = Office::open_for(RELAY_FEE, 1, &[], &locked) else { return };
     let run = |args: &[&str]| office.run(args, "", &AtomicBool::new(false));
-    let (sealed, file, cookie) = (office.path("assembly/sealed"), office.path("challenge"), office.path("cookie"));
-    let (status, _, err) = run(&["backup", "challenge", "--out", &file]);
+    let (sealed, file, second) = (office.path("assembly/sealed"), office.path("challenge"), office.path("second"));
+    let (status, _, err) = run(&["backup", "challenge", "--out", &file, "--escape-out", &second]);
     assert_eq!(status, 0, "{err}");
     for key in ["cold-2", "cold-0"] {
         let (status, _, err) = run(&["test-sign", "--key", &office.path(key), "--psbt", &file]);
         assert_eq!(status, 0, "{err}");
     }
     let core = &office.core;
-    let verify = |wallet: &str| {
-        let proofs = ["--cold-proof", &file, "--escape-wallet", wallet, "--core", &core.address, "--core-auth", &cookie];
-        run(&[&["backup", "verify", &sealed], &proofs[..]].concat())
+    let sign_and_verify = |place: &str| {
+        let psbt = std::fs::read_to_string(&second).unwrap();
+        let signed = core.call(place, "walletprocesspsbt", json!([psbt.trim(), true, "ALL", true, false]));
+        std::fs::write(&second, signed["psbt"].as_str().unwrap()).unwrap();
+        run(&["backup", "verify", &sealed, "--cold-proof", &file, "--escape-proof", &second])
     };
-    core.call("", "createwallet", json!(["old and watched", true]));
-    for (wallet, says) in [("miner", "it does not own the escape address"), ("old and watched", "it holds no private keys")] {
-        let (status, _, err) = verify(wallet);
-        assert!(status == 1 && err.contains(says), "{err}");
-    }
-    let (status, out, err) = verify("escape");
+    let (status, _, err) = sign_and_verify(places[2]);
+    assert!(status == 1 && err.contains("that is not enough to spend from it"), "{err}");
+    let (status, out, err) = sign_and_verify(places[0]);
     assert!(status == 0 && out.ends_with("\nbackup: verified\n"), "{out}{err}");
 
     let text = std::fs::read_to_string(&file).unwrap();

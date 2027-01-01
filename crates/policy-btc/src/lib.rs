@@ -8,6 +8,7 @@ pub mod address;
 pub mod amount;
 pub mod chain;
 pub mod compose;
+pub mod escape_proof;
 pub mod inventory;
 pub mod psbt;
 pub mod recovery;

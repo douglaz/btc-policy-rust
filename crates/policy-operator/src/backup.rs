@@ -1,18 +1,16 @@
 //! `backup challenge` and `backup verify` (`OPR-92`): whether the copy of the sealed set, the recovery keys and
-//! the escape wallet can be used, before the vault holds anything and again later.
+//! the escape keys can be used, before the vault holds anything and again later.
 //!
-//! No key enters this program. The holders sign the challenge elsewhere, and the escape wallet is asked and
-//! never told anything.
+//! No key enters this program. The holders sign the challenges elsewhere, each on their own device.
 
 use crate::recover::{refuse_used_path, say, status, Args, At, Stop};
 use crate::rev5::{check_backup, create_file};
 use crate::status::positive;
 use crate::submit::{read_psbt, Io, Live};
-use policy_btc::address::address_of;
+use policy_btc::escape_proof::EscapeWallet;
 use policy_btc::rev5::hex_bytes;
 use policy_crypto::rev5::random;
-use policy_fed::rev5::{CheckedManifest, WALLET_POLICY};
-use serde_json::json;
+use policy_fed::rev5::{CheckedManifest, Manifest, WALLET_POLICY};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -23,10 +21,9 @@ const DAY: u64 = 86_400;
 
 const USAGE: &str = "\
 Usage:
-  btc-policy-operator-rs backup challenge --sealed <DIR> --out <NEW_PATH>
+  btc-policy-operator-rs backup challenge --sealed <DIR> --out <NEW_PATH> [--escape-out <NEW_PATH>]
   btc-policy-operator-rs backup verify <DIR> [--expect-generation <MANIFEST_HASH>]
-    [--cold-proof <PSBT> [--max-age-secs <SECONDS>]]
-    [--escape-wallet <NAME> --core <IP:PORT> --core-auth <PATH>]
+    [--cold-proof <PSBT>] [--escape-proof <PSBT>] [--max-age-secs <SECONDS>]
 ";
 
 const HELP: &str = "
@@ -34,17 +31,24 @@ Proves that the backups of a vault can be used. Do it before the first deposit, 
 says.
 
 `challenge` writes a PSBT that looks like a Recovery and spends nothing: its input is a random number and no
-coin, and its lock time is the time now. Two holders of recovery keys sign it, each on their own machine. Before
-signing, each holder asks their own Bitcoin Core for that input with `gettxout`. The answer must be empty.
+coin, and its lock time is the time now. Two holders of recovery keys sign it, each on their own machine.
+--escape-out writes a second challenge, which looks like a spend of the escape wallet. Escape keys sign it on their
+own devices, as many as it takes to spend.
+
+Before signing either one, each holder sees on a machine of their own that its one input is output 0 of its
+transaction, is worth 1000 sat and has no previous transaction with it (`non_witness_utxo`), and that its one output
+is 546 sat, and asks their own Bitcoin Core for the input: `gettxout TXID 0 false`. The answer must be empty. An
+empty answer alone is not enough: a transaction that is not sent yet is not there either.
 
 `verify` checks a copy of the sealed folder without a network. It names the file and the fix at the first
 failure, and says whether the set has a wallet policy file. Two more proofs are up to you:
 
---cold-proof     the signed challenge. It shows that two recovery keys of this vault can still sign. It may be
-                 --max-age-secs old. Default: 86400
---escape-wallet  the name of the escape wallet in the Bitcoin Core of --core, which is the escape wallet's own
-                 and not the coordinator's. It must hold private keys and own every escape address that a
-                 guardian admits. It does not show who else holds a copy of those keys
+--cold-proof     the signed challenge for the recovery keys. It shows that two recovery keys of this vault can still
+                 sign
+--escape-proof   the signed challenge for the escape wallet. It shows that the keys that signed can together spend
+                 what an Escape pays, once the lock of the escape wallet has passed. It does not show where the keys
+                 are kept, or that the other keys still exist
+--max-age-secs   how old a challenge may be. Default: 86400
 
 --expect-generation  the manifest_hash of the vault that you use. Another vault's backup is refused
 
@@ -77,19 +81,39 @@ fn command(args: &[OsString], io: &mut Io<'_>) -> Result<bool, Stop> {
 }
 
 fn challenge(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
-    let args = Args::read(args, &["--sealed", "--out"], "")?;
+    let args = Args::read(args, &["--sealed", "--out", "--escape-out"], "")?;
     let (sealed, out) = (Path::new(args.need("--sealed")?), Path::new(args.need("--out")?));
     let live = Live::read(sealed)?;
     let signers = live.recovery_signers()?;
     refuse_used_path("--out", out)?;
+    let second = match args.path("--escape-out") {
+        Some(path) => {
+            if path == out {
+                return Err(Stop::Usage("--out and --escape-out name one file".into()));
+            }
+            refuse_used_path("--escape-out", &path)?;
+            let wallet = escape_wallet(&live.manifest)?;
+            Some((path, wallet.ok_or("--escape-out: the escape descriptor is not wsh, and there is no challenge for it")?))
+        }
+        None => None,
+    };
     let now = u32::try_from(io.clock.wall()).map_err(|_| "the clock of this machine is wrong")?;
     let (psbt, tx) = live.checked.vault.challenge(random()?, now, &signers)?;
+    let second = second.map(|(path, wallet)| Ok::<_, String>((path, wallet.challenge(random()?, now)?))).transpose()?;
     (io.at)(At::Writing);
     create_file(out, &(psbt.to_base64() + "\n")).map_err(|error| format!("--out cannot be written: {error}"))?;
+    let escape = match second {
+        Some((path, psbt)) => {
+            let written = create_file(&path, &(psbt.to_base64() + "\n"));
+            written.map_err(|error| format!("--escape-out cannot be written: {error}"))?;
+            "Escape keys sign the other file, as many as it takes to spend. Give that one to --escape-proof.\n"
+        }
+        None => "",
+    };
     say(
         io.out,
         &format!(
-            "challenge {} made at {now}\nTwo recovery-key holders sign it. Then run backup verify with --cold-proof.\n",
+            "challenge {} made at {now}\nTwo recovery-key holders sign it. Then run backup verify with --cold-proof.\n{escape}",
             tx.txid_display_hex()
         ),
     )
@@ -100,7 +124,7 @@ fn verify(args: &[OsString], io: &mut Io<'_>) -> Result<bool, Stop> {
     let folder = args.split_first().filter(|(folder, _)| !folder.as_encoded_bytes().starts_with(b"--"));
     let (folder, rest) = folder.ok_or_else(|| usage("backup verify needs the folder first"))?;
     let own = [
-        "--expect-generation", "--cold-proof", "--max-age-secs", "--escape-wallet", "--core", "--core-auth",
+        "--expect-generation", "--cold-proof", "--escape-proof", "--max-age-secs",
     ];
     let args = Args::read(rest, &own, "")?;
     let generation = args.all("--expect-generation").next().map(|text| {
@@ -109,20 +133,12 @@ fn verify(args: &[OsString], io: &mut Io<'_>) -> Result<bool, Stop> {
     });
     let generation = generation.transpose()?;
     let proof = args.path("--cold-proof");
+    let escape = args.path("--escape-proof");
     let oldest = positive(&args, "--max-age-secs")?;
-    if oldest.is_some() && proof.is_none() {
-        return Err(usage("--max-age-secs goes with --cold-proof"));
+    if oldest.is_some() && proof.is_none() && escape.is_none() {
+        return Err(usage("--max-age-secs goes with --cold-proof or --escape-proof"));
     }
-    let wallet = match args.all("--escape-wallet").next() {
-        Some(name) => {
-            let name = name.to_str().ok_or_else(|| usage("--escape-wallet is not text"))?;
-            Some((name, args.core()?.client().at_wallet(name)))
-        }
-        None if ["--core", "--core-auth"].iter().any(|name| args.all(name).next().is_some()) => {
-            return Err(usage("--core and --core-auth go with --escape-wallet"));
-        }
-        None => None,
-    };
+    let (now, oldest) = (io.clock.wall(), oldest.unwrap_or(DAY));
 
     let folder = Path::new(folder);
     let manifest = check_backup(folder, generation)?;
@@ -144,19 +160,24 @@ fn verify(args: &[OsString], io: &mut Io<'_>) -> Result<bool, Stop> {
         None => "NOT CHECKED: the recovery keys (backup challenge, two signatures, then --cold-proof)\n".into(),
         Some(path) => {
             let named = |reason: String| format!("{}: {reason}", path.display());
-            cold_proof(&checked, path, io.clock.wall(), oldest.unwrap_or(DAY)).map_err(named)?
+            cold_proof(&checked, path, now, oldest).map_err(named)?
         }
     };
     say(io.out, &cold)?;
-    let escape = match &wallet {
-        None => "NOT CHECKED: the escape wallet (--escape-wallet, --core and --core-auth)\n".into(),
-        Some((name, client)) => {
-            let named = |reason: String| format!("escape wallet {name:?}: {reason}");
-            escape_wallet(&checked, network, client).map_err(named)?
+    let wallet = escape_wallet(&manifest)?;
+    let shown = match (&escape, &wallet) {
+        (None, Some(_)) => {
+            "NOT CHECKED: the escape keys (backup challenge --escape-out, enough signatures, then --escape-proof)\n".into()
+        }
+        (None, None) => "NOT CHECKED: the escape keys. The escape descriptor is not wsh, and no challenge exists for it\n".into(),
+        (Some(_), None) => return Err(Stop::Refused("--escape-proof: the escape descriptor is not wsh. Fix: leave it out".into())),
+        (Some(path), Some(wallet)) => {
+            let named = |reason: String| format!("{}: {reason}", path.display());
+            escape_proof(wallet, path, now, oldest).map_err(named)?
         }
     };
-    say(io.out, &escape)?;
-    let whole = proof.is_some() && wallet.is_some();
+    say(io.out, &shown)?;
+    let whole = proof.is_some() && escape.is_some();
     let end = if whole {
         "backup: verified\n"
     } else {
@@ -166,6 +187,10 @@ fn verify(args: &[OsString], io: &mut Io<'_>) -> Result<bool, Stop> {
     Ok(whole)
 }
 
+fn escape_wallet(manifest: &Manifest) -> Result<Option<EscapeWallet>, String> {
+    EscapeWallet::read(&manifest.escape_descriptor, manifest.network == "bitcoin", manifest.max_derivation_index)
+}
+
 /// Whether enough recovery keys signed a challenge of this vault that is not too old.
 fn cold_proof(checked: &CheckedManifest, path: &Path, now: u64, oldest: u64) -> Result<String, String> {
     let again = "Fix: make a new one with backup challenge and have it signed";
@@ -173,14 +198,7 @@ fn cold_proof(checked: &CheckedManifest, path: &Path, now: u64, oldest: u64) -> 
     let (psbt, tx, _) = vault
         .read_challenge(&read_psbt("--cold-proof", path)?)
         .map_err(|reason| format!("{reason}. {again}"))?;
-    let made = u64::from(tx.locktime);
-    if made > now.saturating_add(AHEAD) {
-        return Err(format!("the challenge is from the future. Fix: set the clocks right. {again}"));
-    }
-    let age = now.saturating_sub(made);
-    if age > oldest {
-        return Err(format!("the challenge is {age} s old, and {oldest} s is the most. {again}"));
-    }
+    let age = age(tx.locktime.into(), now, oldest, again)?;
     let places = vault.challenged(&psbt, &tx)?;
     if places.len() < 2 {
         return Err(format!(
@@ -193,28 +211,33 @@ fn cold_proof(checked: &CheckedManifest, path: &Path, now: u64, oldest: u64) -> 
     Ok(format!("ok: the recovery keys {} signed a challenge that is {age} s old\n", places.join(" and ")))
 }
 
-/// Whether this wallet can spend what an Escape pays, at every address that a guardian admits.
-fn escape_wallet(
-    checked: &CheckedManifest,
-    network: &str,
-    wallet: &policy_btc::BitcoinRpcClient,
-) -> Result<String, String> {
-    let ask = |method: &str, params| wallet.call(method, params).map_err(|error| format!("{method}: {error}"));
-    // A wallet without private keys owns the addresses as well.
-    if ask("getwalletinfo", json!([]))?["private_keys_enabled"] != true {
-        return Err("it holds no private keys. Fix: name the wallet that does".into());
+/// Whether the keys that signed an escape challenge of this vault can spend what an Escape pays.
+fn escape_proof(wallet: &EscapeWallet, path: &Path, now: u64, oldest: u64) -> Result<String, String> {
+    let again = "Fix: make a new one with backup challenge --escape-out and have it signed";
+    let proof = wallet.prove(&read_psbt("--escape-proof", path)?).map_err(|reason| format!("{reason}. {again}"))?;
+    let age = age(proof.made, now, oldest, again)?;
+    let names = proof.signers.join(" and ");
+    if !proof.enough {
+        let names = if names.is_empty() { "no key" } else { &names };
+        return Err(format!(
+            "{names} of the escape wallet signed the challenge, and that is not enough to spend from it. Fix: get the \
+             missing signature. If a key did sign, it is not one of the sealed escape descriptor: find the right one \
+             before you rely on it"
+        ));
     }
-    for script in &checked.escape {
-        let address = address_of(script, network).ok_or("an escape script has no address")?;
-        let info = ask("getaddressinfo", json!([address]))?;
-        if info["ismine"] != true || info["scriptPubKey"] != hex::encode(script) {
-            return Err(format!(
-                "it does not own the escape address {address}. Fix: import the private keys of the sealed escape \
-                 descriptor for every index up to max_derivation_index, or name the wallet that has them"
-            ));
-        }
+    Ok(format!("ok: the escape keys {names} signed a challenge that is {age} s old, and together they can spend\n"))
+}
+
+/// How old a challenge is, if it is not too old.
+fn age(made: u64, now: u64, oldest: u64, again: &str) -> Result<u64, String> {
+    if made > now.saturating_add(AHEAD) {
+        return Err(format!("the challenge is from the future. Fix: set the clocks right. {again}"));
     }
-    Ok(format!("ok: the escape wallet holds private keys and owns all {} escape addresses\n", checked.escape.len()))
+    let age = now.saturating_sub(made);
+    if age > oldest {
+        return Err(format!("the challenge is {age} s old, and {oldest} s is the most. {again}"));
+    }
+    Ok(age)
 }
 
 #[cfg(test)]

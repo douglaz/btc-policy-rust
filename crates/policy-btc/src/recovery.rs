@@ -1,6 +1,7 @@
 //! The Recovery spend of a vault (`CHN-10`, `OPR-72`, `OPR-73`): its composition, its signing
 //! artifact, and the checks that turn two recovery signatures an input into a final transaction. Also the
-//! backup challenge, which has the same shape and spends nothing (`OPR-92`).
+//! backup challenge, which has the same shape and spends nothing (`OPR-92`). `escape_proof` has the one for the
+//! escape wallet.
 
 use crate::account::Account;
 use crate::inventory::split_outpoint;
@@ -20,7 +21,7 @@ pub const LARGEST: u64 = 100_000;
 
 /// What the input of a backup challenge states, and what it pays back to the vault. A signature is good for this
 /// amount alone, so it moves no coin that holds another.
-const CHALLENGE: (u64, u64) = (1_000, 546);
+pub(crate) const CHALLENGE: (u64, u64) = (1_000, 546);
 
 /// What the owner pays for a Recovery.
 #[derive(Clone, Copy, Debug)]

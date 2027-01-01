@@ -22,7 +22,7 @@ btc-policy-operator-rs ceremony seal --assembly ASSEMBLY
 btc-policy-operator-rs backup verify ASSEMBLY/sealed
 ```
 
-`backup verify` ends with status 3 here, because the recovery keys and the escape wallet are
+`backup verify` ends with status 3 here, because the recovery keys and the escape keys are
 [proved later](operator-guide.md#1-the-backups-backup-challenge-backup-verify).
 
 `assemble` checks the whole input, then shows the recovery timelock in days, in units of 512 seconds and as the raw
@@ -33,9 +33,10 @@ only brings a warning. A script gives the answer as one line on standard input.
 
 Read the rest of what it prints:
 
-- An escape wallet that shares a seed with another key of the vault turns duress into theft. It has to be a multisig from
-  which you cannot spend alone, even over several days: a coercer who holds you can have whatever you can reach. Keep the
-  keys at separate sites, and write down what stops you at each. The program checks none of this.
+- An escape wallet that shares a seed with another key of the vault turns duress into theft. It has to be a multisig: any
+  two of three keys, each in a different place and none at home. Every way to spend from it has to wait for a relative lock of at least
+  2016 blocks, about fourteen days: a coercer who holds you can have whatever you can reach, and the lock gives help the
+  time to come. Write `wsh(and_v(v:multi(2,A,B,C),older(2016)))` with the three keys. The program checks none of this.
 - `duress_delay_secs` has no default and is at least 1. It is a ceiling and not a guarantee. The report gives the floor of this vault beside it, and the one
   kind of Hot spend that can bring Lockdown forward below that floor.
 

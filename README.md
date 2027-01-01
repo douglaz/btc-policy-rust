@@ -18,8 +18,8 @@ nix develop --no-update-lock-file --command bash tools/check-all.sh
 The vault guardian is `btc-policy-node-rs --v2`. The [ceremony files](docs/revision-five-ceremony.md)
 and the [transport guide](docs/revision-five-transport.md) describe how to set it up.
 
-`btc-policy-operator-rs backup verify` checks a copy of the sealed folder, and with a signed `backup challenge` and the
-escape wallet it proves that [the backups can be used](docs/operator-guide.md#1-the-backups-backup-challenge-backup-verify).
+`btc-policy-operator-rs backup verify` checks a copy of the sealed folder, and with the challenges of `backup challenge`
+signed by the recovery keys and the escape keys it proves that [the backups can be used](docs/operator-guide.md#1-the-backups-backup-challenge-backup-verify).
 
 Before the first deposit, `btc-policy-operator-rs receive` prints the vault's one address. Compare it with
 Bitcoin Core's, as the [operator guide](docs/operator-guide.md#3-the-deposit-address-and-the-coins) shows.
