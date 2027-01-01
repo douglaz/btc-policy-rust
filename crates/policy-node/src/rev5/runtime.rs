@@ -499,12 +499,20 @@ impl Candidate {
 struct Send {
     id: u64,
     kind: &'static str,
-    /// The coordinator nonce of a relayed request.
-    nonce: String,
+    /// The hold of a relayed request on its nonce.
+    hold: u64,
     body: Arc<Zeroizing<Vec<u8>>>,
     peer: u16,
     until: u64,
     due: Instant,
+}
+
+/// The hold of one request on its nonce, until its ruling is final and on its way to a peer.
+struct Hold {
+    id: u64,
+    /// The space that the relay of the request can still take in the outbound queue.
+    relay: usize,
+    until: u64,
 }
 
 /// The delivery report on one peer. Its writers hold the policy state, `/healthz` does not.
@@ -535,9 +543,8 @@ struct State {
     acceptance_keys: BTreeMap<[u8; 32], Vec<AcceptanceKey>>,
     next_acceptance_key: u64,
     sends: VecDeque<Send>,
-    /// Coordinator nonces being ruled on, or ruled on but not yet on their way to any peer. Each
-    /// has the space that its relay can still take in `sends`.
-    unfinished: BTreeMap<String, usize>,
+    /// Coordinator nonces being ruled on, or ruled on but not yet on their way to any peer.
+    unfinished: BTreeMap<String, Hold>,
     serial: u64,
     alerts: Alerts,
     /// The highest clock reading that judged an envelope (`NCH-16`).
@@ -554,7 +561,7 @@ impl State {
             let fresh = last.replace(body) != Some(body);
             OUTBOX_ROW + if fresh { job.body.len() } else { 0 }
         });
-        queued.chain(self.unfinished.values().copied()).sum()
+        queued.chain(self.unfinished.values().map(|hold| hold.relay)).sum()
     }
 
     fn authorize(&mut self, candidate: &Candidate, role: Role) {
@@ -791,7 +798,7 @@ impl Runtime {
         &self,
         state: &mut State,
         kind: &'static str,
-        nonce: &str,
+        hold: u64,
         body: Zeroizing<Vec<u8>>,
         until: u64,
     ) {
@@ -802,7 +809,7 @@ impl Runtime {
                 state.sends.push_back(Send {
                     id: state.serial,
                     kind,
-                    nonce: nonce.into(),
+                    hold,
                     peer: peer.node_id,
                     body: body.clone(),
                     until,
@@ -849,6 +856,40 @@ impl Runtime {
     fn finish(&self, state: &mut State, nonce: &str) {
         if state.unfinished.remove(nonce).is_some() {
             self.changed.notify_all();
+        }
+    }
+
+    /// The same for the relay of one hold. A later request can have the same nonce.
+    fn sent(&self, state: &mut State, hold: u64) {
+        let held = state.unfinished.len();
+        state.unfinished.retain(|_, row| row.id != hold);
+        if state.unfinished.len() < held {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Give back the space of everything whose deadline has passed (`STO-16`).
+    fn expire(&self, state: &mut State) {
+        let now = wall();
+        let mut expired = Vec::new();
+        state.sends.retain(|job| {
+            if now <= job.until {
+                return true;
+            }
+            expired.push(job.hold);
+            let link = &self.links[usize::from(job.peer)];
+            if link.unanswered.load(Ordering::Relaxed)
+                && link.failing_since.load(Ordering::Relaxed) == 0
+            {
+                link.failing_since.store(now, Ordering::Release);
+            }
+            false
+        });
+        for hold in expired {
+            self.sent(state, hold);
+        }
+        for hold in state.unfinished.values_mut().filter(|hold| hold.until < now) {
+            hold.relay = 0;
         }
     }
 
@@ -971,6 +1012,7 @@ impl Runtime {
         if state.unfinished.contains_key(&command.nonce) {
             return Ok(None);
         }
+        self.expire(&mut state);
         let relay = size.map_or(0, |size| self.fan_out(size));
         command.crowded = state.outbox() + relay > OUTBOX;
         self.stamp(command);
@@ -985,7 +1027,13 @@ impl Runtime {
             "ok" | "oversize" | "outbox" | "horizon" | "subordinated"
         ) {
             let relay = if command.crowded { 0 } else { relay };
-            state.unfinished.insert(command.nonce.clone(), relay);
+            state.serial += 1;
+            let hold = Hold {
+                id: state.serial,
+                relay,
+                until: command.expiry,
+            };
+            state.unfinished.insert(command.nonce.clone(), hold);
         }
         Ok(Some(decision.code))
     }
@@ -1076,9 +1124,9 @@ impl Runtime {
                 .retained_key(&index, req)
                 .map_or_else(String::new, |id| id.to_string());
             self.stamp(&mut arm);
-            let decision = state.apply(&arm, true)?;
+            let mut decision = state.apply(&arm, true)?;
             if decision.code != "armed" {
-                self.relay(&mut state, &decision, command, payload);
+                self.relay(&mut state, &mut decision, command, payload);
                 return Ok(Some((decision, None)));
             }
         }
@@ -1107,7 +1155,7 @@ impl Runtime {
         if package.is_some() {
             command.key = token.to_string();
         }
-        let decision = state.apply(command, true)?;
+        let mut decision = state.apply(command, true)?;
         if known.is_none() && matches!(decision.code.as_str(), "accepted" | "repeated") {
             state
                 .acceptance_keys
@@ -1149,24 +1197,29 @@ impl Runtime {
                 state.candidates.insert(command.escape.clone(), escape);
             }
         }
-        self.relay(&mut state, &decision, command, payload);
+        self.relay(&mut state, &mut decision, command, payload);
         Ok(Some((decision, faults)))
     }
 
-    /// Queue the request for every peer, if the core says so, in the space that it reserved.
+    /// Queue the request for every peer, if the core says so, in the space that it reserved. Nothing is
+    /// left of that after its deadline.
     fn relay(
         &self,
         state: &mut State,
-        decision: &Decision,
+        decision: &mut Decision,
         command: &Command,
         payload: Option<Zeroizing<Vec<u8>>>,
     ) {
         if decision.relay {
+            let hold = state.unfinished.get_mut(&command.nonce);
+            let Some(hold) = hold.filter(|hold| hold.relay > 0) else {
+                decision.relay = false;
+                return;
+            };
+            let id = hold.id;
+            hold.relay = 0;
             let payload = payload.expect("an oversize request is never relayed");
-            if let Some(reserved) = state.unfinished.get_mut(&command.nonce) {
-                *reserved = 0;
-            }
-            self.queue(state, "request", &command.nonce, payload, command.expiry);
+            self.queue(state, "request", id, payload, command.expiry);
         }
     }
 
@@ -1617,24 +1670,7 @@ impl Runtime {
     fn send_pass(&self, peer: u16) -> bool {
         let work = {
             let mut state = self.state();
-            let now = wall();
-            let mut expired = Vec::new();
-            state.sends.retain(|job| {
-                if now <= job.until {
-                    return true;
-                }
-                expired.push(job.nonce.clone());
-                let link = &self.links[usize::from(job.peer)];
-                if link.unanswered.load(Ordering::Relaxed)
-                    && link.failing_since.load(Ordering::Relaxed) == 0
-                {
-                    link.failing_since.store(now, Ordering::Release);
-                }
-                false
-            });
-            for nonce in expired {
-                self.finish(&mut state, &nonce);
-            }
+            self.expire(&mut state);
             state
                 .sends
                 .iter()
@@ -1644,14 +1680,14 @@ impl Runtime {
                     (
                         job.id,
                         job.kind,
-                        job.nonce.clone(),
+                        job.hold,
                         job.body.clone(),
                         job.until,
                     )
                 })
                 .collect::<Vec<_>>()
         };
-        for (id, kind, relays, body, deadline) in work {
+        for (id, kind, hold, body, deadline) in work {
             if wall() > deadline || self.poisoned() {
                 break;
             }
@@ -1674,7 +1710,7 @@ impl Runtime {
                 break;
             };
             let answer = self.deliver(peer, &encoded, deadline, &|| {
-                self.finish(&mut self.state(), &relays);
+                self.sent(&mut self.state(), hold);
             });
             let result = answer
                 .as_ref()
@@ -2252,6 +2288,7 @@ impl Runtime {
         };
         let initiate = !candidate.released;
         // `DUR-29`: without room for every partial this pass authorizes none, and a later one can.
+        self.expire(&mut state);
         let partials = spend.digests.len() * self.fan_out(PARTIAL_LENGTH);
         if initiate && state.outbox() + partials > OUTBOX {
             if let Some(candidate) = state.candidates.get_mut(id) {
@@ -2299,7 +2336,7 @@ impl Runtime {
             }
             candidate.released = true;
             for body in bodies {
-                self.queue(&mut state, "partial", "", body, decision.release_until);
+                self.queue(&mut state, "partial", 0, body, decision.release_until);
             }
         }
         let candidate = state

@@ -1838,7 +1838,7 @@ fn leave_room(runtime: &Runtime, room: usize) {
     state.sends.retain(|job| job.kind != "filler");
     let used = state.outbox() + runtime.fan_out(0) + room;
     let body = Zeroizing::new(vec![0; OUTBOX - used]);
-    runtime.queue(&mut state, "filler", "", body, wall() + 1000);
+    runtime.queue(&mut state, "filler", 0, body, wall() + 1000);
     assert_eq!(OUTBOX - state.outbox(), room);
 }
 
@@ -1916,28 +1916,67 @@ fn a_full_outbound_queue_refuses_a_request_before_its_pin() {
     assert_eq!(claim("c"), "ok");
 }
 
-/// `STO-16`: the last row of a payload gives its space back, when it is delivered and when it expires.
+/// `STO-16`: the last row of a payload gives its space back when it is delivered.
 #[test]
-fn the_outbound_queue_empties_on_delivery_and_on_expiry() {
+fn the_outbound_queue_empties_on_the_last_delivery() {
+    for (live, left) in [(3, 0), (2, 1)] {
+        let script = Arc::new(Script::default());
+        script.tip.store(5, Ordering::SeqCst);
+        let fake = Arc::clone(&script);
+        let rpc = backend(Arc::new(move |method, params| fake.answer(method, params)));
+        let federation = Federation::prepared(rpc, live, SLACK);
+        *script.vault.lock().unwrap() = hex::encode(&federation.vault.script_pubkey);
+        federation.serve();
+        federation.until_ready(10);
+        let runtime = &federation.members[0].0;
+        federation.submit(COIN, NORMAL_PIN);
+        until(10, "the deliveries", || {
+            let state = runtime.state();
+            let body = state.sends.front().map_or(0, |job| job.body.len() + OUTBOX_ROW);
+            (state.sends.len() == left && state.unfinished.is_empty())
+                .then(|| assert_eq!(state.outbox(), body))
+        });
+    }
+}
+
+/// `STO-16`: what is past its deadline holds no space, whether it waits in the queue or is still being
+/// ruled on, and the row of an old relay ends no later request of the same nonce.
+#[test]
+fn expired_work_gives_its_space_back_and_ends_no_later_request() {
     let script = Arc::new(Script::default());
-    let federation = script.federation(SLACK);
+    let federation = script.prepared(SLACK);
     let runtime = &federation.members[0].0;
-    federation.submit(COIN, NORMAL_PIN);
-    // The third guardian never answers.
-    until(10, "one delivery", || {
-        let state = runtime.state();
-        let held = state.sends.front()?.body.len() + OUTBOX_ROW;
-        (state.sends.len() == 1).then(|| assert_eq!(state.outbox(), held))
-    });
-    let silent = {
-        let mut state = runtime.state();
-        for job in &mut state.sends {
-            job.until = 0;
-        }
-        state.sends[0].peer
+    let claim = |nonce: &str, size| {
+        let mut command = runtime.command("admit");
+        (command.nonce, command.expiry) = (nonce.into(), wall() + 100);
+        runtime.claim(&mut command, Some(size)).unwrap().unwrap()
     };
-    runtime.send_pass(silent);
-    assert_eq!(runtime.state().outbox(), 0);
+    let whole = OUTBOX - runtime.fan_out(0);
+    assert_eq!([claim("old", whole), claim("a", 1)], ["ok", "outbox"]);
+    let (id, mut decision) = {
+        let mut state = runtime.state();
+        let hold = state.unfinished.get_mut("old").unwrap();
+        hold.until = 0;
+        let id = hold.id;
+        let decision = state.apply(&runtime.command("tick"), false).unwrap();
+        (id, decision)
+    };
+    assert_eq!(claim("b", 1000), "ok", "the expired request holds no space");
+    // Its ruling comes late, and there is no relay any more.
+    decision.relay = true;
+    let mut late = runtime.command("admit");
+    (late.nonce, late.expiry) = ("old".into(), wall() + 100);
+    let mut state = runtime.state();
+    runtime.relay(&mut state, &mut decision, &late, Some(Zeroizing::new(vec![0; whole])));
+    assert!(!decision.relay && state.sends.is_empty());
+    runtime.finish(&mut state, "old");
+    // The row of that hold is still there when the nonce is used again.
+    runtime.queue(&mut state, "request", id, Zeroizing::new(vec![0; 10]), 0);
+    drop(state);
+    assert_eq!(claim("old", 1000), "ok");
+    let state = runtime.state();
+    assert!(state.sends.is_empty() && state.unfinished.contains_key("old"));
+    assert_eq!(state.outbox(), 2 * runtime.fan_out(1000));
 }
 
 /// `CNF-164`, `DUR-29`: a due Escape gets no partial while the queue lacks one byte of room for it,
