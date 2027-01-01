@@ -429,6 +429,13 @@ attacked. The PIN that you type decides which of the two can go out.
 You need the whole sealed folder, your own synchronized Bitcoin Core on this machine, the coordinator's
 key file, and a signer that holds the user key.
 
+**A vault has room for a limited number of payments.** A guardian keeps a record of each Spend whose
+signatures it checked until it dies, also when a later check refuses it, and nothing empties that history.
+It has room for 4,096 of them, and very large transactions can fill its 128 MiB first. A full guardian
+refuses `HISTORY_CAPACITY` with check `retained_history_capacity`. A guardian of the other implementation
+counts three records for each payment and is full after about 1,365. Count the payments, and move to
+another vault (section 10) in good time.
+
 ### Step 1: plan
 
 ```bash
