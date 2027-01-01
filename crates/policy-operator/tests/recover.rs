@@ -83,6 +83,7 @@ fn sealed(folder: &Path, guardians: &[TcpListener], recovery: &[Key]) -> PathBuf
             "hot_window_secs": 3600, "max_derivation_index": 2, "escape_feerate_floor": 1,
             "escape_coverage_pct": 95, "policy_version": 1, "refresh_min_interval_secs": 3600,
             "refresh_max_feerate": 100, "hold_secs": 15, "max_commitment_age_secs": 600,
+            "duress_delay_secs": 1,
         },
     });
     let (input, out) = (folder.join("input.json"), folder.join("vault"));

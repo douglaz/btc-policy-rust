@@ -354,6 +354,22 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::a_spend_without_room_in_the_history_is_refused",
     ),
     (
+        "escape-operator-on-mainnet",
+        "policy-operator",
+        "policy-fed/src/rev5/manifest.rs",
+        "if self.network == \"bitcoin\" {",
+        "if false {",
+        "each_timing_relation_holds_at_both_ceremony_steps",
+    ),
+    (
+        "vault-without-a-duress-delay",
+        "policy-operator",
+        "policy-fed/src/rev5/manifest.rs",
+        "(1..=age).contains(&cfg.duress_delay_secs)",
+        "(0..=age).contains(&cfg.duress_delay_secs)",
+        "each_timing_relation_holds_at_both_ceremony_steps",
+    ),
+    (
         "full-queue-takes-another-relay",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",

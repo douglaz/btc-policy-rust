@@ -33,8 +33,10 @@ only brings a warning. A script gives the answer as one line on standard input.
 
 Read the rest of what it prints:
 
-- An escape wallet that shares a seed with another key of the vault turns duress into theft. Prefer a multisig one.
-- `duress_delay_secs` is a ceiling and not a guarantee. The report gives the floor of this vault beside it, and the one
+- An escape wallet that shares a seed with another key of the vault turns duress into theft. It has to be a multisig from
+  which you cannot spend alone, even over several days: a coercer who holds you can have whatever you can reach. Keep the
+  keys at separate sites, and write down what stops you at each. The program checks none of this.
+- `duress_delay_secs` has no default and is at least 1. It is a ceiling and not a guarantee. The report gives the floor of this vault beside it, and the one
   kind of Hot spend that can bring Lockdown forward below that floor.
 
 ## The option for hardware signers

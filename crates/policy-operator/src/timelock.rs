@@ -104,11 +104,13 @@ impl Timelock {
 
 /// The rest of what `MAN-29` has the assembly say. `config` is any node's, since these values are one.
 pub(crate) fn advice(config: &GuardianConfig) -> String {
-    let (delay, epsilon) = (config.duress_delay(), config.epsilon());
+    let (delay, epsilon) = (config.duress_delay_secs, config.epsilon());
     let floor = delay.min(config.hold_secs.saturating_sub(epsilon));
     format!(
         "WARNING: an escape wallet that shares a seed with another key of this vault turns duress into theft. \
-         Prefer a multisig escape wallet, with its keys made and kept apart from every other key.\n\
+         It has to be a multisig, with its keys made and kept apart from every other key. No single key, and \
+         not you alone, may be able to spend from it, even over several days: a coercer who holds you can have \
+         whatever you can reach. This program does not check that.\n\
          duress_delay_secs {delay} is a ceiling and not a guarantee. A Hot spend that was accepted before the \
          first Duress PIN, was not broadcast, and whose fire window is still open when the guardian arms, brings \
          Lockdown forward to its fire time less epsilon_secs ({epsilon}), or to that moment if this is past. It \

@@ -46,10 +46,7 @@ impl GuardianConfig {
                 "combine_slack_secs",
                 self.combine_slack_secs.map(|value| value.to_string()),
             ),
-            (
-                "duress_delay_secs",
-                self.duress_delay_secs.map(|value| value.to_string()),
-            ),
+            ("duress_delay_secs", number(&self.duress_delay_secs)),
             (
                 "epsilon_secs",
                 self.epsilon_secs.map(|value| value.to_string()),

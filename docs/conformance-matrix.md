@@ -43,7 +43,7 @@ Core signs for the holders.
 | `MAN-32`, `MAN-40` output modes | `policy-operator::rev5` | `ceremony.rs`, under umask 000 and 0777 |
 | `MAN-10` coordinator role separation | `policy-fed::rev5::manifest` | `ceremony.rs` |
 | `WIR-14`, `MAN-8` backend address | `policy-fed::rev5::manifest`, `policy-node::rev5` | `ceremony.rs`, `guardian_start.rs` |
-| `MAN-42` escape operator key | `policy-fed::rev5::{manifest,tls}` | `ceremony.rs`, `guardian_start.rs` |
+| `MAN-42` escape operator key, and no escape operator on mainnet | `policy-fed::rev5::{manifest,tls}` | `ceremony.rs`, `guardian_start.rs`; control `escape-operator-on-mainnet` |
 | `MAN-28`, `MAN-29` independence record | `policy-operator::independence` | `ceremony.rs` |
 | `MAN-39` descriptor nesting | `policy-btc::destination` | `destination` tests |
 | `WIR-38`, `WIR-39`, `WIR-42` certificates | `policy-fed::rev5::tls` | `tls` tests over the published vectors |

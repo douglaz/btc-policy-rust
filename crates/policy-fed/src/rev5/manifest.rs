@@ -484,7 +484,7 @@ pub struct GuardianConfig {
     pub hold_secs: u64,
     pub max_commitment_age_secs: u64,
     pub combine_slack_secs: Option<u64>,
-    pub duress_delay_secs: Option<u64>,
+    pub duress_delay_secs: u64,
     pub epsilon_secs: Option<u64>,
     pub delivery_horizon_secs: Option<u64>,
     pub listen_port: u16,
@@ -602,10 +602,6 @@ impl GuardianConfig {
         self.combine_slack_secs.unwrap_or(180)
     }
 
-    pub fn duress_delay(&self) -> u64 {
-        self.duress_delay_secs.unwrap_or(0)
-    }
-
     pub fn epsilon(&self) -> u64 {
         self.epsilon_secs.unwrap_or(60)
     }
@@ -620,6 +616,10 @@ impl GuardianConfig {
         &self,
         table: &EscapeOperator,
     ) -> Result<Option<[u8; 32]>, &'static str> {
+        // The child of an Escape needs escape keys online, which `DOM-11` forbids for real money.
+        if self.network == "bitcoin" {
+            return Err("escape_operator is for test networks only");
+        }
         let (loopback, _) =
             endpoint(&table.endpoint).ok_or("escape_operator endpoint is not a pinned form")?;
         let key = table
@@ -714,8 +714,8 @@ impl GuardianConfig {
                 "epsilon_secs must not exceed max_commitment_age_secs",
             ),
             (
-                cfg.duress_delay() <= age,
-                "duress_delay_secs must not exceed max_commitment_age_secs",
+                (1..=age).contains(&cfg.duress_delay_secs),
+                "duress_delay_secs must be at least 1 and must not exceed max_commitment_age_secs",
             ),
             (
                 (1..age).contains(&cfg.delivery_horizon()),

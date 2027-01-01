@@ -362,7 +362,7 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
         hot_window: manifest.hot_window_secs,
         hold: config.hold_secs,
         slack: config.combine_slack(),
-        duress_delay: config.duress_delay(),
+        duress_delay: config.duress_delay_secs,
         epsilon: config.epsilon(),
         delivery_horizon: config.delivery_horizon(),
         max_age: config.max_commitment_age_secs,

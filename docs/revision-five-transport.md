@@ -267,7 +267,7 @@ its window.
 
 A guardian can hand an Escape that pays less than the current relay fee to an
 escape operator, who can attach a fee-paying child. The table is optional and
-stays on the guardian. Every guardian signs an Escape that pays the sealed
+stays on the guardian. On mainnet a guardian with the table does not start. Every guardian signs an Escape that pays the sealed
 `escape_feerate_floor`, with the table or without it, so one guardian that holds
 the table can export with the signatures of others that do not.
 

@@ -69,8 +69,7 @@ struct SpecPolicy {
     max_commitment_age_secs: u64,
     #[serde(default, deserialize_with = "present")]
     combine_slack_secs: Option<u64>,
-    #[serde(default, deserialize_with = "present")]
-    duress_delay_secs: Option<u64>,
+    duress_delay_secs: u64,
     #[serde(default, deserialize_with = "present")]
     epsilon_secs: Option<u64>,
     #[serde(default, deserialize_with = "present")]
@@ -699,13 +698,13 @@ mod tests {
             "max_msg_bytes": 1, "hot_max_per_tx": 1, "hot_max_per_window": 1,
             "hot_window_secs": 1, "max_derivation_index": 1, "escape_feerate_floor": 1,
             "escape_coverage_pct": 1, "policy_version": 1, "refresh_min_interval_secs": 1,
-            "refresh_max_feerate": 1, "hold_secs": 1, "max_commitment_age_secs": 1
+            "refresh_max_feerate": 1, "hold_secs": 1, "max_commitment_age_secs": 1,
+            "duress_delay_secs": 1
         });
         rejects::<SpecPolicy>(
             policy.clone(),
             &[
                 "combine_slack_secs",
-                "duress_delay_secs",
                 "epsilon_secs",
                 "delivery_horizon_secs",
             ],
@@ -876,7 +875,8 @@ mod tests {
                 "max_msg_bytes": 1048576, "hot_max_per_tx": 100, "hot_max_per_window": 200,
                 "hot_window_secs": 3600, "max_derivation_index": 2, "escape_feerate_floor": 1,
                 "escape_coverage_pct": 95, "policy_version": 1, "refresh_min_interval_secs": 3600,
-                "refresh_max_feerate": 100, "hold_secs": 15, "max_commitment_age_secs": 600
+                "refresh_max_feerate": 100, "hold_secs": 15, "max_commitment_age_secs": 600,
+                "duress_delay_secs": 1
             }
         });
         let path = root.0.join("spec.json");

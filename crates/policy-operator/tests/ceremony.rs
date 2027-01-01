@@ -103,6 +103,7 @@ impl Ceremony {
                 "hot_window_secs": 3600, "max_derivation_index": 2, "escape_feerate_floor": 1,
                 "escape_coverage_pct": 95, "policy_version": 1, "refresh_min_interval_secs": 3600,
                 "refresh_max_feerate": 100, "hold_secs": 15, "max_commitment_age_secs": 600,
+                "duress_delay_secs": 1,
             },
         });
         Self {
@@ -900,7 +901,12 @@ fn each_timing_relation_holds_at_both_ceremony_steps() {
         (
             set(&[("duress_delay_secs", 600)]),
             set(&[("duress_delay_secs", 601)]),
-            "duress_delay_secs must not",
+            "duress_delay_secs must be",
+        ),
+        (
+            set(&[("duress_delay_secs", 1)]),
+            set(&[("duress_delay_secs", 0)]),
+            "duress_delay_secs must be",
         ),
         (
             set(&[("delivery_horizon_secs", 599)]),
@@ -925,6 +931,12 @@ fn each_timing_relation_holds_at_both_ceremony_steps() {
     };
     ceremony.accepts_change(operator(179));
     ceremony.refuses_change(operator(180), "delivery_horizon_secs below");
+    let mainnet = Ceremony::new().mainnet();
+    mainnet.refuses_change(operator(179), "test networks only");
+    ceremony.refuses_change(
+        |spec| drop(spec["policy"].as_object_mut().unwrap().remove("duress_delay_secs")),
+        "duress_delay_secs",
+    );
     ceremony.refuses_change(
         |spec| spec["pin_attempt_budget"] = json!({"max_attempts": 1025}),
         "pin_attempt_budget",
@@ -1296,7 +1308,7 @@ fn the_operator_confirms_the_recovery_timelock() {
         }
         let (code, report, _) = ceremony.run_assemble("077", &[], &format!("{answer}\n"), &out);
         assert_eq!(code, Some(0));
-        for part in [lock, "turns duress into theft", "duress_delay_secs 0 is a ceiling", "earlier than 0 s after"] {
+        for part in [lock, "turns duress into theft", "not you alone", "duress_delay_secs 1 is a ceiling", "earlier than 0 s after"] {
             assert!(report.contains(part), "{part}: {report}");
         }
         assert_eq!(out.join(record).exists(), answer != "yes");
