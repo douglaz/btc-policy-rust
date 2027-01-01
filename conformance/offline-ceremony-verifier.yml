@@ -1,5 +1,5 @@
 schema_revision: 5
-spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
 target: btc-policy-operator-rs
 requirements:
   - id: WIR-43

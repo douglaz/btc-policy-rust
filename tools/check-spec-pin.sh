@@ -5,9 +5,15 @@
 # head's full commit ID on the first line, then the reason. It covers that head only.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SPEC="${SPEC_REPOSITORY:-https://github.com/douglaz/btc-policy-spec}"
+SPEC=https://github.com/douglaz/btc-policy-spec
 BEHIND="$ROOT/conformance/spec-behind.txt"
 
+for record in "$ROOT"/conformance/*.yml; do
+  if ! grep -Eq '^(spec|specification)_commit: ' "$record"; then
+    echo "${record#"$ROOT"/} names no specification commit" >&2
+    exit 1
+  fi
+done
 mapfile -t pins < <(sed -nE 's/^[[:space:]]*(spec|specification)_commit:[[:space:]]*//p' "$ROOT"/conformance/*.yml | sort -u)
 if [[ ${#pins[@]} -ne 1 || ! "${pins[0]}" =~ ^[0-9a-f]{40}$ ]]; then
   echo "conformance/ must name one specification commit, found: ${pins[*]:-none}" >&2

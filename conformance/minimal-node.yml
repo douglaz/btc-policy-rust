@@ -1,5 +1,5 @@
 schema_revision: 5
-spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
 target: btc-policy-node-rs
 requirements:
   - id: DUR-1
@@ -136,7 +136,7 @@ requirements:
       - settlement-ends-an-escape
       - lost-escape-abandoned
   - id: SPN-26
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     limits: a PSBT with no inputs is refused when it is decoded
     implementation: crates/policy-btc/src/rev5.rs
@@ -147,7 +147,7 @@ requirements:
       - missing-value-verified-as-zero
       - empty-outputs-answered-before-the-signature
   - id: SPN-27
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     implementation: lean/PolicyCore/Revision5.lean
     theorems:
@@ -160,7 +160,7 @@ requirements:
       - escape-of-as-many-other-coins
       - escape-of-the-same-coins-and-more
   - id: POL-12
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     implementation: crates/policy-btc/src/rev5.rs
     tests:
@@ -168,7 +168,7 @@ requirements:
     controls:
       - overspend-passes-the-fee-cap
   - id: CHN-30
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     implementation: crates/policy-btc/src/rev5.rs
     tests:
@@ -176,7 +176,7 @@ requirements:
     controls:
       - fan-out-is-no-fault-of-the-class
   - id: WIR-32
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     implementation: crates/policy-fed/src/rev5/manifest.rs
     tests:
@@ -186,7 +186,7 @@ requirements:
       - manifest-digest-with-a-constant-network
       - channel-key-under-another-tag
   - id: DUR-37
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     limits: no theorem covers the choice of the delivery
     implementation: crates/policy-node/src/rev5/runtime.rs
@@ -197,7 +197,7 @@ requirements:
       - requirement-overrules-an-acceptance
       - escape-export-on-the-verdict-alone
   - id: DUR-38
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     implementation: crates/policy-node/src/rev5/runtime.rs
     theorems:
@@ -209,7 +209,7 @@ requirements:
       - escape-export-on-the-verdict-alone
       - escape-export-keeps-the-pre-session-fee-class
   - id: WTC-15
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     implementation: crates/policy-node/src/rev5/runtime.rs
     tests:
@@ -217,7 +217,7 @@ requirements:
     controls:
       - requirement-rounded-to-whole-satoshis
   - id: SPN-23
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: partial
     limits: the guardian records no refusals to replay; the equal work of the arm hook under the three PINs is not measured
     implementation: lean/PolicyCore/Revision5.lean
@@ -238,7 +238,7 @@ requirements:
       - arm-hook-finds-no-pair
       - backend-asked-before-the-arm-hook
   - id: STO-7
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: partial
     limits: >-
       the five history ceilings and gate 20a only. The candidate registry has no bound in bytes, and
@@ -260,7 +260,7 @@ requirements:
       - request-charged-without-its-own-bytes
       - whole-history-copied-for-one-write
   - id: DUR-22
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: partial
     limits: no record is retired or excluded by a proof, so a selected Escape counts for the life of the process; what it paid back to the vault is left out only if the chain had confirmed all its coins at admission; an Escape that was selected but never due under Lockdown is not counted, which can let an Escape over other coins go although the text refuses it
     implementation: crates/policy-node/src/rev5/runtime/view.rs
@@ -319,7 +319,7 @@ requirements:
       - replaced-refresh-reported-without-its-fee
       - replacement-treats-an-absent-parent-as-confirmed
   - id: NCH-29
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: partial
     limits: the holder count in Lockdown is covered here, not each reply of the table
     implementation: lean/PolicyCore/Revision5.lean
@@ -335,7 +335,7 @@ requirements:
       - lockdown-drops-a-peers-copy
       - repeated-copy-ends-the-escape-view
   - id: DUR-13
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: partial
     limits: the time of a holder decision is not measured
     implementation: lean/PolicyCore/Revision5.lean
@@ -347,7 +347,7 @@ requirements:
     controls:
       - unmarked-record-starts-the-countdown
   - id: DUR-20
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     implementation: lean/PolicyCore/Revision5.lean
     theorems:
@@ -364,7 +364,7 @@ requirements:
       - late-decision-opens-a-closed-window
       - moved-escape-window-forgotten
   - id: MAN-16
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     implementation: crates/policy-crypto/src/rev5.rs
     tests:
@@ -375,7 +375,7 @@ requirements:
       - invalid-child-taken-with-the-same-parent
       - memory-lock-failure-ignored
   - id: MAN-17
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     limits: the wipe is seen in the memory of the program's test, since the kernel lets nobody read that of a guardian
     implementation: crates/policy-node/src/rev5.rs
@@ -387,7 +387,7 @@ requirements:
       - parent-outlives-the-bundle
       - running-keys-in-pages-that-can-be-swapped
   - id: API-26
-    spec_commit: 50c4c39a93ec4d10cec54bc52d41e5f361ba3655
+    spec_commit: 927eed0766820313249f6d6239cfd57b24d79249
     status: verified
     implementation: crates/policy-node/src/rev5/transport.rs
     tests:

@@ -56,7 +56,7 @@ impl Held {
                 "network bitcoin needs the explicit pilot setting --pilot-mainnet".into(),
             ));
         }
-        // MAN-38: both overrides are for tests, and the weak one may come from an inherited variable.
+        // MAN-38: both overrides are for tests.
         if cfg.network == "bitcoin" && (self.pins.weak() || self.allow_durable) {
             return Err(fail(
                 149,
@@ -319,7 +319,7 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
     fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))
         .map_err(|err| fail(140, err))?;
     if weak {
-        log::ERR.say("WARNING: weak PIN digest cost (--allow-weak-kdf or BTC_POLICY_ALLOW_WEAK_KDF=1): test guardians only".into());
+        log::ERR.say("WARNING: weak PIN digest cost (--allow-weak-kdf): test guardians only".into());
     }
     if allow_durable {
         log::ERR.say("WARNING: storage that survives a reboot is allowed (--allow-durable-config): test guardians only".into());
@@ -405,8 +405,7 @@ pub fn main(args: &[String]) -> u8 {
         {
             enroll(
                 Path::new(folder),
-                flags.contains(&"--allow-weak-kdf")
-                    || std::env::var("BTC_POLICY_ALLOW_WEAK_KDF").as_deref() == Ok("1"),
+                flags.contains(&"--allow-weak-kdf"),
                 flags.contains(&"--allow-durable-config"),
             )
         }

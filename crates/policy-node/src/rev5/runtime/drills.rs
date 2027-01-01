@@ -1941,54 +1941,67 @@ fn the_outbound_queue_empties_on_the_last_delivery() {
     }
 }
 
-/// `STO-16`: what is past its deadline holds no space and no nonce, whether it waits in the queue or is
-/// still being ruled on, and the row of an old relay ends no later request of the same nonce.
+/// `STO-16`: a request keeps the space of its relay until its ruling ends, past its deadline too, so a
+/// clock that jumps and comes back costs it no relay.
+#[test]
+fn a_late_ruling_still_has_room_for_its_relay() {
+    let script = Arc::new(Script::default());
+    let federation = script.prepared(SLACK);
+    let runtime = &federation.members[0].0;
+    let command = |nonce: &str, secs| {
+        let mut command = runtime.command("admit");
+        (command.nonce, command.expiry) = (nonce.into(), wall() + secs);
+        command
+    };
+    let claim = |mut command, size| runtime.claim(&mut command, Some(size)).unwrap().unwrap();
+    let whole = RELAYS - runtime.fan_out(0);
+    let late = command("late", 3);
+    let expiry = late.expiry;
+    assert_eq!(claim(late, whole), "ok");
+    assert_eq!(runtime.state().outbox(), RELAYS, "the request fills the queue");
+    until(10, "the deadline", || (wall() > expiry).then_some(()));
+    assert_eq!(claim(command("a", 100), 1), "outbox");
+    let mut state = runtime.state();
+    let mut decision = state.apply(&runtime.command("tick"), false).unwrap();
+    decision.relay = true;
+    let body = Zeroizing::new(vec![0; whole]);
+    runtime.relay(&mut state, &decision, &command("late", 100), Some(body));
+    assert_eq!(state.sends.len(), runtime.manifest.nodes.len() - 1);
+    assert_eq!(state.outbox(), RELAYS, "the relay takes what the request held");
+}
+
+/// `STO-16`: a row past its deadline holds no space and no nonce, it ends no later request of the same
+/// nonce, and a body counts once wherever its rows stand.
 #[test]
 fn expired_work_gives_its_space_back_and_ends_no_later_request() {
     let script = Arc::new(Script::default());
     let federation = script.prepared(SLACK);
     let runtime = &federation.members[0].0;
-    let claim = |nonce: &str, size| {
+    let claim = |nonce: &str| {
         let mut command = runtime.command("admit");
         (command.nonce, command.expiry) = (nonce.into(), wall() + 100);
-        runtime.claim(&mut command, Some(size)).unwrap().unwrap()
+        runtime.claim(&mut command, Some(1000)).unwrap().unwrap()
     };
-    let whole = RELAYS - runtime.fan_out(0);
-    assert_eq!([claim("old", whole), claim("a", 1)], ["ok", "outbox"]);
-    let (id, mut decision) = {
-        let mut state = runtime.state();
-        let hold = state.unfinished.get_mut("old").unwrap();
-        hold.until = 0;
-        let id = hold.id;
-        let decision = state.apply(&runtime.command("tick"), false).unwrap();
-        (id, decision)
-    };
-    assert_eq!(claim("b", 1000), "ok", "the expired request holds no space");
-    // Its ruling comes late, and there is no room for its relay any more.
-    decision.relay = true;
-    let mut late = runtime.command("admit");
-    (late.nonce, late.expiry) = ("old".into(), wall() + 100);
+    let body = || Zeroizing::new(vec![0; 1000]);
+    assert_eq!(claim("old"), "ok");
     let mut state = runtime.state();
-    runtime.relay(&mut state, &mut decision, &late, Some(Zeroizing::new(vec![0; whole])));
-    assert!(!decision.relay && state.sends.is_empty());
-    runtime.finish(&mut state, "old");
+    let id = state.unfinished["old"].id;
+    runtime.queue(&mut state, "request", id, body(), 0);
+    state.unfinished.get_mut("old").unwrap().relay = 0;
     drop(state);
-    assert_eq!(claim("old", 1000), "ok");
+    assert_eq!(claim("old"), "ok", "an expired relay holds no nonce");
     // A row of the first hold expires only now, when the nonce is in use again.
     let mut state = runtime.state();
-    runtime.queue(&mut state, "request", id, Zeroizing::new(vec![0; 10]), 0);
+    runtime.queue(&mut state, "request", id, Zeroizing::new(vec![0; 1001]), 0);
     runtime.expire(&mut state);
+    assert_eq!(state.outbox(), runtime.fan_out(1000), "an expired row holds no space");
     assert!(state.sends.is_empty() && state.unfinished.contains_key("old"));
-    assert_eq!(state.outbox(), 2 * runtime.fan_out(1000));
-    // A relay whose space was given back is queued if there is room, and its end frees the nonce.
-    state.unfinished.get_mut("old").unwrap().relay = 0;
-    decision.relay = true;
-    runtime.relay(&mut state, &mut decision, &late, Some(Zeroizing::new(vec![0; 1000])));
-    assert!(decision.relay && state.sends.len() == runtime.manifest.nodes.len() - 1);
-    assert_eq!(state.outbox(), 2 * runtime.fan_out(1000));
-    state.sends.iter_mut().for_each(|job| job.until = 0);
-    drop(state);
-    assert_eq!(claim("old", 1000), "ok", "an expired relay holds no nonce");
+    for _ in 0..2 {
+        runtime.queue(&mut state, "request", 0, body(), wall() + 100);
+    }
+    let rows = state.sends.make_contiguous();
+    rows.sort_by_key(|job| job.peer);
+    assert_eq!(state.outbox(), 3 * runtime.fan_out(1000));
 }
 
 /// `CNF-164`, `DUR-29`: a due Escape gets no partial while the queue lacks one byte of room for it,
