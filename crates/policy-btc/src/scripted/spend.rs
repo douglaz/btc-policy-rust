@@ -258,7 +258,7 @@ fn a_signed_group_is_taken_only_as_the_sealed_vault_allows() {
         (|psbt| psbt.inputs[1].sighash_type = Some(3), "do not cover"),
         (|psbt| psbt.inputs[0].witness_utxo = None, "stated amount"),
         (
-            |psbt| psbt.inputs[0].partial_sigs.values_mut().for_each(|signature| signature[71 - 1] ^= 1),
+            |psbt| psbt.inputs[0].partial_sigs.values_mut().for_each(|signature| *signature.last_mut().unwrap() ^= 1),
             "signature",
         ),
     ];
