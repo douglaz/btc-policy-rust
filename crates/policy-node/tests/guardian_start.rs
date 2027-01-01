@@ -341,7 +341,14 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         let (code, message) = durable.ask_with(mode, file, &["--pilot-mainnet"]);
         assert_eq!(code, 149, "{message}");
     }
-    for name in ["hold_secs = ", "duress_delay_secs = ", "max_attempts = ", "backoff_schedule = [", "rpc_addr = \"127.0.0.1:"] {
+    for name in [
+        "hold_secs = ",
+        "duress_delay_secs = ",
+        "max_attempts = ",
+        "backoff_schedule = [",
+        "rpc_addr = \"127.0.0.1:",
+        "endpoint = \"127.0.0.1:",
+    ] {
         let changed = |text: &str| {
             let (before, after) = text.split_once(&format!("\n{name}")).expect(name);
             let digits = after.find(|each: char| !each.is_ascii_digit()).unwrap();
