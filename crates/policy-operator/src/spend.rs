@@ -193,6 +193,7 @@ pub(crate) fn compose_pair(
     let network = &live.manifest.network;
     let (signer, policy) = (live.signer()?, live.policy());
     let payment = Payment {
+        network,
         policy: &policy,
         destination,
         amount,

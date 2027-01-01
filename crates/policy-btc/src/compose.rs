@@ -36,6 +36,8 @@ pub enum Form {
 
 /// One Spend before its coins are chosen.
 pub struct Payment<'a> {
+    /// The sealed network.
+    pub network: &'a str,
     pub policy: &'a Policy<'a>,
     pub destination: &'a [u8],
     pub amount: u64,
@@ -382,8 +384,12 @@ pub fn spend(view: &View, fees: Fees, payment: &Payment<'_>) -> Result<Pair, Ref
     };
     // `OPR-38` fixes no criterion. An Escape goes out by itself, unless no set passes in that form and
     // one does in the other.
-    let forms = [Form::Standalone, Form::Cpfp].into_iter();
-    let found = forms.filter_map(|form| Some((form, search.best(form)?))).next();
+    // On mainnet nobody pays for a child (`MAN-42`), so there it goes out by itself or not at all.
+    let forms: &[Form] = match payment.network {
+        "bitcoin" => &[Form::Standalone],
+        _ => &[Form::Standalone, Form::Cpfp],
+    };
+    let found = forms.iter().copied().filter_map(|form| Some((form, search.best(form)?))).next();
     let (form, pick) = found.ok_or_else(|| search.refusal(view))?;
 
     let inputs = pick.coins.len();

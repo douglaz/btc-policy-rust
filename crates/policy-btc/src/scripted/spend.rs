@@ -29,6 +29,7 @@ struct Desk {
     escape: BTreeSet<Vec<u8>>,
     /// `escape_feerate_floor` and `escape_coverage_pct`.
     sealed: (u64, u8),
+    network: &'static str,
 }
 
 impl Desk {
@@ -49,6 +50,7 @@ impl Desk {
             hot: [HOT.to_vec()].into(),
             escape: [ESCAPE.to_vec()].into(),
             sealed: (1, 80),
+            network: "regtest",
         }
     }
 
@@ -125,6 +127,7 @@ impl Desk {
         fits: &dyn Fn(usize, usize) -> bool,
     ) -> Result<Pair, Refusal> {
         let payment = Payment {
+            network: self.network,
             policy: &self.policy(),
             destination: &HOT,
             amount,
@@ -587,6 +590,10 @@ fn a_cpfp_escape_is_composed_only_where_no_standalone_one_passes() {
     assert_eq!(pair.facts.child_fee, 20 * (size + 122) - 2 * size);
     // Not where the sealed floor already enters the mempool by itself.
     let refusal = why(desk.spend(20_000, Fees { alone: 2_000, ..dear }));
+    assert!(refusal.starts_with("this search found no covering set"), "{refusal}");
+    // And not on mainnet, where no guardian can hand it to a wallet that pays for the child.
+    desk.network = "bitcoin";
+    let refusal = why(desk.spend(20_000, dear));
     assert!(refusal.starts_with("this search found no covering set"), "{refusal}");
 }
 

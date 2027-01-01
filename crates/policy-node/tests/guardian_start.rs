@@ -288,6 +288,17 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
     assert_eq!(code, 64, "{message}");
     assert!(message.contains("2^53 - 1"), "{message}");
 
+    // `MAN-9`: the delay has no default, and the start checks it as the ceremony does.
+    let delay = filled.lines().find(|line| line.starts_with("duress_delay_secs = ")).unwrap();
+    let delay = format!("{delay}\n");
+    for (without, reason) in [
+        ("duress_delay_secs = 0\n", "duress_delay_secs must be at least 1"),
+        ("", "invalid guardian TOML"),
+    ] {
+        let (code, message) = guardian.start(&edit(&delay, without));
+        assert_eq!((code, message.contains(reason)), (64, true), "{message}");
+    }
+
     let padded = |size: usize| format!("{filled}{}", "\n".repeat(size - filled.len()));
     let (code, message) = guardian.start(&padded(262_145));
     assert_eq!(code, 101, "{message}");

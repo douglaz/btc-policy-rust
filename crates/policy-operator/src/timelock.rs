@@ -116,7 +116,7 @@ pub(crate) fn advice(config: &GuardianConfig) -> String {
          Lockdown forward to its fire time less epsilon_secs ({epsilon}), or to that moment if this is past. It \
          does so whether or not it can still be sent.\n\
          Without such a spend, and unless the guardian's clock is set back, Lockdown is due no earlier than \
-         {floor} s after the first Duress PIN takes effect: the smaller of duress_delay_secs and hold_secs less \
+         {floor} s after the first Duress PIN arrives: the smaller of duress_delay_secs and hold_secs less \
          epsilon_secs.\n"
     )
 }

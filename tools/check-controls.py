@@ -362,6 +362,14 @@ RUST_CONTROLS = [
         "each_timing_relation_holds_at_both_ceremony_steps",
     ),
     (
+        "cpfp-escape-on-mainnet",
+        "policy-btc",
+        "policy-btc/src/compose.rs",
+        "\"bitcoin\" => &[Form::Standalone],",
+        "\"bitcoin\" => &[Form::Standalone, Form::Cpfp],",
+        "a_cpfp_escape_is_composed_only_where_no_standalone_one_passes",
+    ),
+    (
         "vault-without-a-duress-delay",
         "policy-operator",
         "policy-fed/src/rev5/manifest.rs",
