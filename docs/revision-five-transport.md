@@ -83,12 +83,14 @@ a request that it had passed on before: the last one can complete the quorum of 
 Escape. The answer is the same under both PINs. A request refused by policy is not relayed. An over-cap spend and
 refusals that depend on one guardian's own state, such as its clock, are.
 
-What a guardian still has to send to the others waits in a queue of 64 MiB at most. A request
-whose relay does not fit there is refused `HISTORY_CAPACITY` with the check
-`relay_outbox_capacity`, before its PIN is read and with the same answer under both PINs. Send it
-again later with a new nonce. While the queue is full, the guardian signs nothing new, and no Escape
-either. An entry leaves when the other guardian has it, or when its request expires. So a
-guardian that is down keeps its entries in the queues of all the others.
+What a guardian still has to send to the others waits in a queue of 64 MiB at most. Requests may
+bring it to 56 MiB, and the rest is for signatures alone. A request whose relay does not fit is
+refused `HISTORY_CAPACITY` with the check `relay_outbox_capacity`, before its PIN is read and with
+the same answer under both PINs. Send it again later with a new nonce. So requests that wait for a
+guardian that is down leave room for the signatures of an Escape. A guardian sends its signatures
+for a transaction only when all of them fit in the 64 MiB. Until then it tries again on each pass,
+for as long as it may still send them. An entry leaves when the other guardian has it, or when its
+request expires. So a guardian that is down keeps its entries in the queues of all the others.
 
 A guardian keeps every transaction that it accepted for as long as it runs, because a
 later check of an Escape needs them. That history has fixed ceilings: 4,096 Escapes,

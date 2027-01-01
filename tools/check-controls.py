@@ -381,8 +381,8 @@ RUST_CONTROLS = [
         "full-queue-takes-another-relay",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
+        "command.crowded = state.outbox() + relay > RELAYS;",
         "command.crowded = state.outbox() + relay > OUTBOX;",
-        "command.crowded = false;",
         "rev5::runtime::drills::a_full_outbound_queue_refuses_a_request_before_its_pin",
     ),
     (

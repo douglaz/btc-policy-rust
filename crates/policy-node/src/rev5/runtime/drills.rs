@@ -1833,13 +1833,13 @@ fn a_spend_without_room_in_the_history_is_refused() {
 }
 
 /// Leave exactly so many bytes of room in the outbound queue.
-fn leave_room(runtime: &Runtime, room: usize) {
+fn leave_room(runtime: &Runtime, limit: usize, room: usize) {
     let mut state = runtime.state();
     state.sends.retain(|job| job.kind != "filler");
     let used = state.outbox() + runtime.fan_out(0) + room;
-    let body = Zeroizing::new(vec![0; OUTBOX - used]);
+    let body = Zeroizing::new(vec![0; limit - used]);
     runtime.queue(&mut state, "filler", 0, body, wall() + 1000);
-    assert_eq!(OUTBOX - state.outbox(), room);
+    assert_eq!(limit - state.outbox(), room);
 }
 
 /// `CNF-164`: a request whose relay lacks one byte of room is refused alike under every PIN, uses up
@@ -1869,13 +1869,14 @@ fn a_full_outbound_queue_refuses_a_request_before_its_pin() {
         let body = request.padded(runtime.manifest.max_msg_bytes).unwrap();
         runtime.fan_out(body.len())
     };
+    assert_eq!(RELAYS, 58_720_256);
     // More wrong PINs than the budget allows.
     let mut pins = vec!["3333"; 6];
     pins.extend([DURESS_PIN, NORMAL_PIN]);
     let mut requests: Vec<_> = pins.iter().map(|pin| spend(pin, &federation.hot)).collect();
     requests.push(refresh());
     for request in &requests {
-        leave_room(runtime, size(request) - 1);
+        leave_room(runtime, RELAYS, size(request) - 1);
         let rows = runtime.state().sends.len();
         let refused = json!({"refusal": {"code": "HISTORY_CAPACITY",
             "check": "relay_outbox_capacity", "detail": "relay outbox reservation unavailable"}});
@@ -1888,24 +1889,24 @@ fn a_full_outbound_queue_refuses_a_request_before_its_pin() {
 
     // A refusal that is not relayed gives its space back.
     let foreign = spend(NORMAL_PIN, &[0x51]);
-    leave_room(runtime, size(&foreign));
+    leave_room(runtime, RELAYS, size(&foreign));
     let refused = ask(&foreign).1;
     assert!(refused.contains("destination_allowlist"), "{refused}");
-    assert_eq!(OUTBOX - runtime.state().outbox(), size(&foreign));
+    assert_eq!(RELAYS - runtime.state().outbox(), size(&foreign));
 
     for (request, answer) in [
         (spend(NORMAL_PIN, &federation.hot), "accepted"),
         (refresh(), "REFRESH_SUBORDINATED"),
     ] {
-        leave_room(runtime, size(&request));
+        leave_room(runtime, RELAYS, size(&request));
         let reply = ask(&request).1;
         assert!(reply.contains(answer), "{reply}");
-        assert_eq!(runtime.state().outbox(), OUTBOX, "the relay fills the queue");
+        assert_eq!(runtime.state().outbox(), RELAYS, "the relay fills its part");
     }
 
     // The requests that are being ruled on hold their space already.
     runtime.state().sends.clear();
-    leave_room(runtime, runtime.fan_out(1000));
+    leave_room(runtime, RELAYS, runtime.fan_out(1000));
     let claim = |nonce: &str| {
         let mut command = runtime.command("admit");
         (command.nonce, command.expiry) = (nonce.into(), wall() + 100);
@@ -1951,7 +1952,7 @@ fn expired_work_gives_its_space_back_and_ends_no_later_request() {
         (command.nonce, command.expiry) = (nonce.into(), wall() + 100);
         runtime.claim(&mut command, Some(size)).unwrap().unwrap()
     };
-    let whole = OUTBOX - runtime.fan_out(0);
+    let whole = RELAYS - runtime.fan_out(0);
     assert_eq!([claim("old", whole), claim("a", 1)], ["ok", "outbox"]);
     let (id, mut decision) = {
         let mut state = runtime.state();
@@ -1990,25 +1991,29 @@ fn expired_work_gives_its_space_back_and_ends_no_later_request() {
 }
 
 /// `CNF-164`, `DUR-29`: a due Escape gets no partial while the queue lacks one byte of room for it,
-/// and gets it on a later pass.
+/// and gets it on a later pass, when there is exactly that room or relays alone fill their part.
 #[test]
 fn a_full_outbound_queue_authorizes_no_partial() {
-    let script = Arc::new(Script::default());
-    script.tip.store(5, Ordering::SeqCst);
-    let opinion = Arc::new(Mutex::new((None, None)));
-    let federation = Federation::prepared(opinionated(&script, &opinion), 2, SLACK);
-    let runtime = &federation.members[0].0;
-    let spend = due_escape(&federation, &script);
-    let room = runtime.fan_out(PARTIAL_LENGTH);
-    for (room, released) in [(room - 1, false), (room, true)] {
-        leave_room(runtime, room);
-        runtime.release_one("escape", &spend, true).unwrap();
-        let state = runtime.state();
-        let row = &state.candidates["escape"];
-        assert_eq!((row.released, row.partials[0].len()), (released, 1 + usize::from(released)));
-        assert_eq!(OUTBOX - state.outbox(), if released { 0 } else { room });
-        let sent = script.count("sendrawtransaction");
-        assert_eq!(sent, u64::from(released), "the other partial alone sends nothing");
+    for relays_alone in [false, true] {
+        let script = Arc::new(Script::default());
+        script.tip.store(5, Ordering::SeqCst);
+        let opinion = Arc::new(Mutex::new((None, None)));
+        let federation = Federation::prepared(opinionated(&script, &opinion), 2, SLACK);
+        let runtime = &federation.members[0].0;
+        let spend = due_escape(&federation, &script);
+        let room = runtime.fan_out(PARTIAL_LENGTH);
+        let enough = if relays_alone { (RELAYS, 0) } else { (OUTBOX, room) };
+        for ((limit, left), released) in [((OUTBOX, room - 1), false), (enough, true)] {
+            leave_room(runtime, limit, left);
+            let before = runtime.state().outbox();
+            runtime.release_one("escape", &spend, true).unwrap();
+            let state = runtime.state();
+            let row = &state.candidates["escape"];
+            assert_eq!((row.released, row.partials[0].len()), (released, 1 + usize::from(released)));
+            assert_eq!(state.outbox() - before, if released { room } else { 0 });
+            let sent = script.count("sendrawtransaction");
+            assert_eq!(sent, u64::from(released), "the other partial alone sends nothing");
+        }
     }
 }
 

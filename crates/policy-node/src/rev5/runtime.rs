@@ -52,6 +52,9 @@ type Result<T> = std::result::Result<T, String>;
 const RETRY: Duration = Duration::from_millis(300);
 /// The bound of the outbound queue, and what one queued recipient takes beside its body (`STO-16`).
 const OUTBOX: usize = 64 * 1024 * 1024;
+/// What the queue may hold after a relay. The rest is for partials, which must reach an Escape's quorum even
+/// while relays wait for a peer that is down.
+const RELAYS: usize = 56 * 1024 * 1024;
 const OUTBOX_ROW: usize = 128;
 /// How long a peer's copy may wait for its ruling. The peer allows its whole exchange 5 seconds.
 const RECEIPT: Duration = Duration::from_secs(4);
@@ -1014,7 +1017,7 @@ impl Runtime {
             return Ok(None);
         }
         let relay = size.map_or(0, |size| self.fan_out(size));
-        command.crowded = state.outbox() + relay > OUTBOX;
+        command.crowded = state.outbox() + relay > RELAYS;
         self.stamp(command);
         let ingress = Command {
             kind: "ingress".into(),
@@ -1217,7 +1220,7 @@ impl Runtime {
                 decision.relay = false;
                 return;
             };
-            if held == 0 && state.outbox() + self.fan_out(payload.len()) > OUTBOX {
+            if held == 0 && state.outbox() + self.fan_out(payload.len()) > RELAYS {
                 decision.relay = false;
                 return;
             }
