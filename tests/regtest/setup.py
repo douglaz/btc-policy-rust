@@ -26,7 +26,7 @@ SAMPLE = REPO / "crates/policy-operator/tests/data/setup.json"
 NORMAL = "normal-regtest-only"
 DURESS = "duress-regtest-only"
 urlopen = build_opener(ProxyHandler({})).open
-CHECK = re.compile(r"check code ([A-Z2-7]{4}(?:-[A-Z2-7]{4}){3})")
+CHECK = re.compile(r"[Cc]heck code ([A-Z2-7]{4}(?:-[A-Z2-7]{4}){3})")
 
 
 def free_port(host="127.0.0.1"):
@@ -82,16 +82,17 @@ def seen(queue, predicate, timeout=60):
 
 
 def guardian(stack, binary, endpoint, backend, login, index, *, rust):
-    args = ["--v2"] if rust else []
+    args = ["--v2", "--chain-backend", backend] if rust else ["--backend", backend]
     proc = stack.enter_context(child(
-        [binary, *args, "--endpoint", endpoint, "--chain-backend", backend, "--allow-weak-kdf"],
+        [binary, *args, "--endpoint", endpoint, "--allow-weak-kdf"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     ))
     screen, output = lines(proc.stderr), lines(proc.stdout)
     proc.stdin.write(login + "\n")
     proc.stdin.close()
     code = seen(output, lambda line: line.startswith("btcpolicy1/"))
-    return SimpleNamespace(process=proc, code=code, screen=screen, spawn_index=index, endpoint=endpoint)
+    # The other implementation shows the configuration on standard output, after its pairing code.
+    return SimpleNamespace(process=proc, code=code, screen=screen if rust else output, spawn_index=index, endpoint=endpoint)
 
 
 def coordinator_key(binary, path):
@@ -125,7 +126,7 @@ def configure(binary, key, out, spec, guardians, *, accept=True, read_out=None, 
         if "older(65536)" in spec["escape_descriptor"]:
             assert "escape descriptor older(65536) enforces no wait" in shown
         for member in guardians:
-            assert seen(member.screen, CHECK.fullmatch) == f"check code {code}"
+            assert CHECK.fullmatch(seen(member.screen, CHECK.fullmatch))[1] == code
         seen(screen, lambda line: "compare this check code" in line)
         proc.stdin.write("yes\n" if accept else "no\n")
         proc.stdin.flush()

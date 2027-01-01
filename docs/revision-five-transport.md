@@ -293,7 +293,7 @@ endpoint it takes only a guardian whose certificate is bound to a channel key of
 ## Mixed federation test
 
 The mixed regtest exercises two Rust and three pure-Lean guardians in each
-endpoint form. The routable run checks TLS negotiation, certificate bindings,
+endpoint form, set up once by each implementation's coordinator. The routable run checks TLS negotiation, certificate bindings,
 route admission, and a confirmed spend relayed through the mixed federation.
 
 Use a build of the other implementation that supports coordinator setup. The

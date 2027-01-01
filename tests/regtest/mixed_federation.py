@@ -2,8 +2,6 @@
 
 from contextlib import ExitStack, closing, contextmanager
 import base64
-import hashlib
-import hmac
 import json
 import os
 from pathlib import Path
@@ -30,7 +28,7 @@ import lifecycle as node
 import tls
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from setup import DURESS as DURESS_PIN, NORMAL, configure, coordinator_key, guardian
+from setup import CHECK, DURESS as DURESS_PIN, NORMAL, configure, coordinator_key, guardian, seen
 
 
 # These ports are private to the network namespace created by the launcher.
@@ -99,39 +97,26 @@ def point(secret):
     )
 
 
-def base58check(payload):
-    payload += hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
-    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-    value, result = int.from_bytes(payload, "big"), ""
-    while value:
-        value, digit = divmod(value, 58)
-        result = alphabet[digit] + result
-    return "1" * (len(payload) - len(payload.lstrip(b"\0"))) + result
+def configure_lean(operator, key, out, spec, guardians, *, read_out=None):
+    """The same setup by the other coordinator, which takes its answers in advance."""
+    spec = spec | {"guardians": [member.code for member in guardians]}
+    typed = f"yes\nyes\n{NORMAL}\n{NORMAL}\n{DURESS_PIN}\n{DURESS_PIN}\n".encode()
+    done = kit.setup_run(operator, out.parent, key, out, spec, typed, bearer_file=read_out, timeout=320)
+    assert done.returncode == 0, done.stderr.decode()[-900:]
+    codes = {match[1] for line in done.stdout.decode().splitlines() if (match := CHECK.fullmatch(line))}
+    shown = {CHECK.fullmatch(seen(member.screen, CHECK.fullmatch))[1] for member in guardians}
+    assert len(codes) == 1 and shown == codes, (codes, shown)
+    return out / "sealed", json.loads((out / "sealed/manifest.json").read_text())
 
 
-def destination(inventory):
-    """A ranged test cosigner and the secret of its first child, for the regtest witness oracle."""
-    root = ceremony.secret(inventory)
-    chain = os.urandom(32)
-    public = point(root)
-    order = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-    child = hmac.new(chain, public + bytes(4), hashlib.sha512).digest()[:32]
-    assert int.from_bytes(child, "big") < order
-    scalar = (int.from_bytes(root, "big") + int.from_bytes(child, "big")) % order
-    assert scalar
-    fingerprint = hashlib.new("ripemd160", hashlib.sha256(public).digest()).hexdigest()[:8]
-    xpub = base58check(bytes.fromhex("043587cf") + bytes(9) + chain + public)
-    return f"wpkh([{fingerprint}]{xpub}/*)", scalar.to_bytes(32, "big")
-
-
-def live_setup(stack, folder, core, inventory, ports, host=None):
-    operator = RUST / "btc-policy-operator-rs"
+def live_setup(stack, folder, core, inventory, ports, host=None, *, lean=False):
+    operator = LEAN / "btc-policy-operator" if lean else RUST / "btc-policy-operator-rs"
     key_path = folder / "coordinator.key"
     public = coordinator_key(operator, key_path)
     coordinator = bytes.fromhex(key_path.read_text().strip())
     user = ceremony.secret(inventory)
     recovery = [ceremony.secret(inventory) for _ in range(3)]
-    (escape, escape_key), (hot, hot_key) = (destination(inventory) for _ in range(2))
+    escape, hot = (ceremony.destination(inventory, kit.POLICY["max_derivation_index"]) for _ in range(2))
     nodes = [
         guardian(
             stack, (RUST / "btc-policy-node-rs") if index in RUST_SPAWN else (LEAN / "btc-policy-node"),
@@ -143,11 +128,12 @@ def live_setup(stack, folder, core, inventory, ports, host=None):
     spec = {
         "network": "regtest", "coordinator_auth_pubkey": public, "user_pubkey": point(user).hex(),
         "recovery_pubkeys": [point(key).hex() for key in recovery], "recovery_timelock": RECOVERY_LOCK,
-        "escape_descriptor": escape, "hot_allowlist": [hot], "policy": kit.POLICY | TIMING,
+        "escape_descriptor": escape.descriptor, "hot_allowlist": [hot.descriptor], "policy": kit.POLICY | TIMING,
         "read_auth": host is not None,
     }
     read_path = folder / "read-credentials" if host is not None else None
-    sealed, manifest = configure(operator, key_path, folder / "vault", spec, nodes, read_out=read_path)
+    run_setup = configure_lean if lean else configure
+    sealed, manifest = run_setup(operator, key_path, folder / "vault", spec, nodes, read_out=read_path)
     by_endpoint = {member.endpoint: member for member in nodes}
     ordered = [by_endpoint[member["transport_endpoints"][0]] for member in manifest["nodes"]]
     bearers = {
@@ -156,7 +142,7 @@ def live_setup(stack, folder, core, inventory, ports, host=None):
     } if read_path is not None else {}
     return SimpleNamespace(
         manifest=manifest, sealed=sealed, guardians=ordered, user=user, recovery=recovery,
-        coordinator=coordinator, destinations=(escape_key, hot_key), pins=(NORMAL, DURESS_PIN),
+        coordinator=coordinator, destinations=(escape, hot), pins=(NORMAL.encode(), DURESS_PIN.encode()),
         bearers=bearers,
     )
 
@@ -327,6 +313,23 @@ def route_checks(port):
     assert status == 400 and json.loads(body) == {"status": "REJECTED", "reason": "MALFORMED_JSON"}
 
 
+def other_coordinator(core, inventory):
+    """The other coordinator sets up the same mix, and both verifiers accept the set it sealed."""
+    with ExitStack() as stack:
+        folder = ROOT / "other-coordinator"
+        folder.mkdir(mode=0o700)
+        ports = [node.port() for _ in range(5)]
+        vault = live_setup(stack, folder, core, inventory, ports, lean=True)
+        kit.run([LEAN / "btc-policy-verify", "verify", vault.sealed])
+        subprocess.run([RUST / "btc-policy-verify-rs", "ceremony-v2", vault.sealed], check=True,
+                       env=os.environ | {"LEAN_ABORT_ON_PANIC": "1"}, stdout=subprocess.DEVNULL, timeout=15)
+        journey.health([ports[g.spawn_index] for g in vault.guardians], False)
+        journey.log(f"The other coordinator set up one 3-of-5 vault {vault.manifest['manifest_hash']}")
+        children = [member.process for member in vault.guardians]
+    assert all(child.poll() is not None for child in children)
+    return children
+
+
 def loopback(core, inventory):
     with ExitStack() as stack:
         folder = ROOT / "loopback"
@@ -370,15 +373,15 @@ def loopback(core, inventory):
     return children
 
 
-def routable(core, inventory):
+def routable(core, inventory, *, lean=False):
     """Check F74 on live mixed guardians and prove a signed request relays over TLS."""
     host = "192.0.2.1"
-    subprocess.run(["ip", "address", "add", f"{host}/32", "dev", "lo"], check=True, timeout=10)
-    folder = ROOT / "routable"
+    subprocess.run(["ip", "address", "replace", f"{host}/32", "dev", "lo"], check=True, timeout=10)
+    folder = ROOT / f"routable-{'other' if lean else 'own'}"
     folder.mkdir(mode=0o700)
     ports = [node.port() for _ in range(5)]
     with ExitStack() as stack:
-        vault = live_setup(stack, folder, core, inventory, ports, host)
+        vault = live_setup(stack, folder, core, inventory, ports, host, lean=lean)
         ports = [ports[g.spawn_index] for g in vault.guardians]
         initiator = next(index for index, g in enumerate(vault.guardians) if g.spawn_index in RUST_SPAWN)
         mh = vault.manifest["manifest_hash"]
@@ -443,8 +446,10 @@ def run():
     with core.running():
         children = [core.child]
         children.extend(loopback(core, inventory))
+        children.extend(other_coordinator(core, inventory))
         if not loopback_only:
             children.extend(routable(core, inventory))
+            children.extend(routable(core, inventory, lean=True))
     assert all(child.poll() is not None for child in children)
     journey.log(f"All {len(children) - 1} guardians and bitcoind reaped")
 

@@ -54,7 +54,7 @@ protected no vault, was last in commit `ae51c71`.
 
 The regtest drill sets up three Rust guardians through the coordinator. The
 mixed harness uses two Rust guardians and three guardians from the other
-implementation in a 3-of-5 vault. It requires a build of that implementation
+implementation in a 3-of-5 vault, set up by each coordinator in turn. It requires a build of that implementation
 with coordinator setup support. See the [transport guide](docs/revision-five-transport.md).
 
 ## Architecture
