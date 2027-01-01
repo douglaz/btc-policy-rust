@@ -24,8 +24,13 @@ pub fn tagged_hash(tag: &str, message: &[u8]) -> [u8; 32] {
 
 pub fn random<const N: usize>() -> Result<[u8; N], String> {
     let mut bytes = [0; N];
-    getrandom::getrandom(&mut bytes).map_err(|err| err.to_string())?;
+    random_into(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Fill the caller's secret buffer in place.
+pub fn random_into(bytes: &mut [u8]) -> Result<(), String> {
+    getrandom::getrandom(bytes).map_err(|err| err.to_string())
 }
 
 /// `MAN-16`'s guardian chain code: the SHA-256 of the text `btc-policy/guardian-chain-code/v0`.
@@ -64,7 +69,7 @@ impl Key {
     pub fn generate() -> Result<Self, String> {
         let mut secret = Locked::<[u8; 32]>::new()?;
         loop {
-            getrandom::getrandom(&mut *secret).map_err(|err| err.to_string())?;
+            random_into(&mut *secret)?;
             if let Some(public) = public_of(&secret) {
                 return Ok(Self { secret, public });
             }
@@ -270,21 +275,25 @@ impl Pins {
         if [normal, duress]
             .iter()
             .any(|pin| pin.is_empty() || pin.len() > 64)
-            || bool::from(normal.ct_eq(duress))
         {
             return Err("invalid PIN enrollment".into());
         }
+        let mut left = Zeroizing::new([0u8; 65]);
+        let mut right = Zeroizing::new([0u8; 65]);
+        for (pin, padded) in [(normal, &mut left), (duress, &mut right)] {
+            padded[0] = pin.len() as u8;
+            padded[1..=pin.len()].copy_from_slice(pin);
+        }
+        if bool::from(left.ct_eq(&*right)) {
+            return Err("invalid PIN enrollment".into());
+        }
+        drop((left, right));
         let mut slots = Locked::<[Slot; 2]>::new()?;
         let first = random::<1>()?[0] & 1;
         for (role, pin) in [(0, normal), (1, duress)] {
             slots[usize::from(role ^ first)].enroll(pin, role, weak, salts[usize::from(role)])?;
         }
         Ok(Self { slots, weak })
-    }
-
-    /// Whether the slots have the test cost (`MAN-38`).
-    pub fn weak(&self) -> bool {
-        self.weak
     }
 
     pub fn classify(&self, pin: &[u8]) -> Result<PinVerdict, String> {

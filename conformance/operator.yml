@@ -1,9 +1,9 @@
 schema_revision: 5
-spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
 target: btc-policy-operator-rs
 requirements:
   - id: OPR-50
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: backend exchanges only; the full UTXO-set scan is the only long call
     implementation: crates/policy-btc/src/lib.rs
@@ -18,7 +18,7 @@ requirements:
       - operator-takes-bytes-past-the-declared-length
       - unheard-interrupt-is-ignored
   - id: OPR-32
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: the callers keep to the closed set of methods, and no type of the client does
     implementation: crates/policy-btc/src/view.rs
@@ -30,7 +30,7 @@ requirements:
       - amount-read-as-a-binary-fraction
       - spender-lookup-with-a-field-twice
   - id: OPR-39
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-btc/src/view.rs
     tests:
@@ -42,7 +42,7 @@ requirements:
       - plan-over-a-coin-that-is-gone
       - any-failure-is-no-fee-estimate
   - id: OPR-82
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-btc/src/inventory.rs
     tests:
@@ -75,7 +75,7 @@ requirements:
       - recovery-fee-is-not-the-rate-times-the-size
       - recovery-pays-an-address-of-another-network
   - id: OPR-73
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: the artifact only; the checks of a holder have no command and are steps of the operator guide
     implementation: crates/policy-btc/src/recovery.rs
@@ -85,7 +85,7 @@ requirements:
     controls:
       - recovery-trusts-the-previous-transaction
   - id: OPR-74
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: recover and balance; there is no other maturity report
     implementation: crates/policy-operator/src/recover.rs
@@ -106,11 +106,11 @@ requirements:
       - recovery-sent-without-a-mempool-test
       - recovery-sent-already-by-another-payment
   - id: OPR-56
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/funding.rs
     tests:
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
       - crates/policy-operator/tests/recover.rs
     controls:
       - deposit-address-of-another-network
@@ -118,15 +118,15 @@ requirements:
       - lost-output-is-a-success
       - manifest-fields-judged-before-the-revision
   - id: OPR-57
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: steps of the operator guide, with its table of oracles and the comparison on each registered device; no program asks whether they were done
     implementation: docs/operator-guide.md
     tests:
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
       - crates/policy-operator/tests/recover.rs
   - id: OPR-58
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: no test evicts a spend from the mempool
     implementation: crates/policy-operator/src/funding.rs
@@ -136,10 +136,10 @@ requirements:
     controls:
       - balance-leaves-a-coin-out
   - id: OPR-59
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: not_implemented
   - id: OPR-19
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/submit.rs
     tests:
@@ -147,7 +147,7 @@ requirements:
     controls:
       - credential-kept-during-the-offer
   - id: OPR-20
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: test-sign reads the PSBTs that OPR-30 gives it, and not request.json. No program opens a device, so the order of validator and device is a step of the guide
     implementation: crates/policy-fed/src/rev5/validate.rs
@@ -158,7 +158,7 @@ requirements:
     controls:
       - validator-without-the-policy-core
   - id: OPR-24
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-btc/src/signer.rs
     tests:
@@ -169,13 +169,13 @@ requirements:
       - global-extended-key-taken
       - uncompressed-derivation-key-taken
   - id: OPR-25
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-btc/src/signer.rs
     tests:
       - crates/policy-btc/src/scripted/spend.rs
   - id: OPR-29
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-btc/src/signer.rs
     tests:
@@ -185,7 +185,7 @@ requirements:
     controls:
       - sent-pair-is-not-the-one-that-was-shown
   - id: OPR-34
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-btc/src/view.rs
     tests:
@@ -195,20 +195,20 @@ requirements:
       - plan-over-the-change-of-an-unproved-parent
       - plan-over-a-coin-that-is-gone
   - id: OPR-37
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/spend.rs
     tests:
       - crates/policy-btc/src/scripted/spend.rs
       - crates/policy-operator/src/submit/tests.rs
   - id: OPR-83
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-btc/src/compose.rs
     tests:
       - crates/policy-btc/src/scripted/spend.rs
   - id: OPR-84
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: >-
       no test reaches the 512 MiB of live memory. The build checks them as a sum of the other limits, and
@@ -219,7 +219,7 @@ requirements:
     controls:
       - decoded-data-charged-after-decoding
   - id: OPR-85
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/notice.rs
     tests:
@@ -227,14 +227,14 @@ requirements:
       - crates/policy-operator/src/submit/tests.rs
       - crates/policy-btc/src/scripted/spend.rs
   - id: OPR-42
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/spend.rs
     tests:
       - crates/policy-operator/src/submit/tests.rs
       - crates/policy-node/src/rev5/runtime/drills/operator.rs
   - id: OPR-43
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/submit.rs
     tests:
@@ -244,14 +244,14 @@ requirements:
       - sent-pair-is-not-the-one-that-was-shown
       - lost-warning-before-the-offer-ignored
   - id: OPR-44
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/terminal.rs
     tests:
       - crates/policy-operator/src/terminal.rs
       - crates/policy-operator/src/submit/tests.rs
   - id: OPR-46
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/submit.rs
     tests:
@@ -259,7 +259,7 @@ requirements:
     controls:
       - derivation-field-reaches-the-wire
   - id: OPR-47
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: the request body and the buffers of the TLS library are wiped, not locked
     implementation: crates/policy-operator/src/submit.rs
@@ -269,7 +269,7 @@ requirements:
     controls:
       - credential-kept-during-the-offer
   - id: OPR-48
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/delivery.rs
     tests:
@@ -277,7 +277,7 @@ requirements:
       - crates/policy-operator/src/guardian.rs
       - crates/policy-node/src/rev5/runtime/drills/operator.rs
   - id: OPR-49
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/delivery.rs
     tests:
@@ -289,7 +289,7 @@ requirements:
       - first-replay-taken-as-delivery
       - acceptance-of-another-commitment
   - id: OPR-51
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/delivery.rs
     tests:
@@ -297,7 +297,7 @@ requirements:
       - crates/policy-operator/src/submit/tests.rs
       - crates/policy-node/src/rev5/runtime/drills/operator.rs
   - id: OPR-54
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/record.rs
     tests:
@@ -305,7 +305,7 @@ requirements:
       - crates/policy-operator/src/submit/tests.rs
       - crates/policy-operator/src/status/tests.rs
   - id: OPR-52
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: without --journal every pending id counts as unknown; a pending list that stays refused with 429 is asked for again within the time of one read and is unread after it
     implementation: crates/policy-operator/src/poll.rs
@@ -318,7 +318,7 @@ requirements:
       - first-health-answer-decides
       - read-credential-without-tls
   - id: OPR-53
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/status.rs
     tests:
@@ -328,13 +328,13 @@ requirements:
       - pending-writes-an-id-that-a-guardian-chose
       - unread-list-agrees
   - id: OPR-55
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/status.rs
     tests:
       - crates/policy-operator/src/status/tests.rs
   - id: OPR-60
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/watch.rs
     tests:
@@ -346,14 +346,14 @@ requirements:
       - lost-events-are-not-told
       - record-explains-a-recovery-spend
   - id: OPR-61
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: stated in the help and the guide
     implementation: docs/operator-guide.md
     tests:
       - crates/policy-operator/src/watch/tests.rs
   - id: OPR-62
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: balance and recover report it; watch has no chain view
     implementation: crates/policy-operator/src/recover.rs
@@ -363,7 +363,7 @@ requirements:
     controls:
       - recovery-lock-counted-from-the-coins-own-block
   - id: OPR-63
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: balance warns at both thresholds and refresh plan at the second for a batch that it leaves out; nothing warns by itself
     implementation: crates/policy-operator/src/recover.rs
@@ -372,14 +372,14 @@ requirements:
     controls:
       - nag-by-days
   - id: OPR-64
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: stated in the help of balance and the guide
     implementation: docs/operator-guide.md
     tests:
       - crates/policy-operator/src/recover/tests.rs
   - id: OPR-87
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: when the record cannot be read during a run, the watch says so and goes on with what it read of it before; a run without alarms whose last summary line was lost exits 1
     implementation: crates/policy-operator/src/watch.rs
@@ -398,7 +398,7 @@ requirements:
       - hook-outlives-its-time
       - hook-inherits-an-open-file
   - id: OPS-2
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: the Operator's side; watch keeps the cursor of each guardian
     implementation: crates/policy-operator/src/poll.rs
@@ -409,7 +409,7 @@ requirements:
     controls:
       - event-consumed-before-it-was-told
   - id: OPS-3
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: the Operator's duty, stated in the guide; watch raises the alarm also for a transaction of the record
     implementation: docs/operator-guide.md
@@ -418,7 +418,7 @@ requirements:
     controls:
       - record-explains-a-recovery-spend
   - id: OPS-75
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: the Operator's side; a loopback guardian reports no links
     implementation: crates/policy-operator/src/watch.rs
@@ -427,14 +427,14 @@ requirements:
     controls:
       - read-credential-without-tls
   - id: OPR-90
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/spend.rs
     tests:
       - crates/policy-operator/src/submit/tests.rs
       - crates/policy-node/src/rev5/runtime/drills/operator.rs
   - id: OPR-33
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-btc/src/view.rs
     tests:
@@ -443,7 +443,7 @@ requirements:
     controls:
       - refresh-over-a-coin-with-a-spend-in-the-mempool
   - id: OPR-65
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: the optional fault list is not read
     implementation: crates/policy-operator/src/refresh.rs
@@ -456,61 +456,61 @@ requirements:
       - next-batch-sent-after-an-unseen-one
       - second-read-bound-by-the-id-alone
   - id: OPR-30
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/sign.rs
     tests:
       - crates/policy-operator/src/backup/tests.rs
       - crates/policy-operator/src/sign/tests.rs
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
     controls:
       - test-signer-takes-a-mainnet-vault
       - test-key-read-before-the-display
   - id: MAN-47
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: the accounts of the published seeds are read and not derived
     implementation: crates/policy-btc/src/account.rs
     tests:
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
     controls:
       - half-given-option-taken
       - pasted-text-of-the-input-repeated
   - id: MAN-48
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-fed/src/rev5/wallet_policy.rs
     tests:
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
     controls:
       - wallet-policy-in-another-key-order
       - lost-wallet-policy-read-as-none
   - id: WIR-44
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: the accounts of the published seeds are read and not derived
     implementation: crates/policy-fed/src/rev5/wallet_policy.rs
     tests:
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
   - id: OPR-94
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: the fields' values for the published accounts are checked in the ceremony's test
     implementation: crates/policy-btc/src/account.rs
     tests:
       - crates/policy-operator/src/backup/tests.rs
       - crates/policy-operator/src/submit/tests.rs
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
     controls:
       - derivation-field-reaches-the-wire
       - global-extended-key-taken
   - id: OPR-92
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/backup.rs
     tests:
       - crates/policy-operator/src/backup/tests.rs
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
       - crates/policy-node/src/rev5/runtime/drills/operator.rs
     controls:
       - challenge-that-a-broadcast-would-accept
@@ -526,14 +526,14 @@ requirements:
       - escape-challenge-of-one-address
       - backup-of-another-generation
   - id: OPS-76
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: the program's part only, which is the challenge and its check; the rehearsal with real devices is a step of people
     implementation: crates/policy-operator/src/backup.rs
     tests:
       - crates/policy-operator/src/backup/tests.rs
   - id: OPR-86
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: the optional confirmed inputs of step 1 are not used; the true fee of the parent is known only where Bitcoin Core tells it in the reply of submitpackage
     implementation: crates/policy-operator/src/escape_wallet.rs
@@ -549,7 +549,7 @@ requirements:
       - known-child-whatever-it-pays
       - stated-fee-is-believed
   - id: OPR-91
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     limits: no place is kept for the guardians, so strangers on a network can hold all 512 places before the handshake
     implementation: crates/policy-operator/src/escape_wallet.rs
@@ -562,7 +562,7 @@ requirements:
       - export-without-a-proof
       - locked-escape-wallet-is-served
   - id: OPR-93
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/retire.rs
     tests:
@@ -573,7 +573,7 @@ requirements:
       - successor-with-a-shorter-lock
       - hot-spend-offered-without-a-hot-wallet
   - id: OPR-66
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: the program cannot find a watch that was given another record or none, or a file of --log, and tells the Operator to end and delete them; a rotation after a compromise that ends without a sweep has no moment of deletion; where a block cannot be read, the output says that the end of the sweep is unknown and the exit status is 1, unless an earlier run saw the Escape confirmed and no block that was given has the payment of a pair with the same coins
     implementation: crates/policy-operator/src/rotate.rs
@@ -599,7 +599,7 @@ requirements:
       - rotation-takes-the-request-of-another-vault
       - routine-rotation-without-a-successor
   - id: OPS-59
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: the old address is not marked as dead (OPR-59), and a successor can have the same Hot wallet or escape wallet, whose keys are then not compared
     implementation: crates/policy-operator/src/rotate.rs
@@ -613,7 +613,7 @@ requirements:
       - deposit-after-the-plan-is-not-told
       - plan-needs-a-hot-wallet
   - id: OPR-76
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/recover.rs
     tests:
@@ -622,28 +622,48 @@ requirements:
     controls:
       - incident-help-without-the-order
   - id: OPR-78
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/timelock.rs
     tests:
       - crates/policy-operator/src/timelock.rs
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
     controls:
       - short-lock-takes-a-fixed-word
-      - written-before-the-timelock-is-confirmed
+      - timelock-confirmation-ignored
   - id: OPR-79
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: verified
     implementation: crates/policy-operator/src/timelock.rs
     tests:
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
     controls:
-      - written-before-the-timelock-is-confirmed
+      - timelock-confirmation-ignored
   - id: OPR-89
-    spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+    spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
     status: partial
     limits: no test writes to a medium without modes
-    implementation: crates/policy-operator/src/rev5.rs
+    implementation: crates/policy-operator/src/setup.rs
     tests:
       - crates/policy-operator/src/rev5.rs
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs
+      - tests/regtest/setup.py
+  - id: MAN-20
+    status: verified
+    implementation: crates/policy-operator/src/setup.rs
+    tests:
+      - crates/policy-operator/src/terminal.rs
+      - crates/policy-node/tests/guardian_start.rs
+      - tests/regtest/setup.py
+  - id: MAN-35
+    status: verified
+    implementation: crates/policy-fed/src/rev5/configuration.rs
+    tests:
+      - crates/policy-operator/tests/setup.rs
+      - crates/policy-node/tests/guardian_start.rs
+  - id: WIR-47
+    status: verified
+    implementation: crates/policy-fed/src/rev5/setup.rs
+    tests:
+      - crates/policy-fed/src/rev5/setup.rs
+      - crates/policy-operator/tests/setup.rs

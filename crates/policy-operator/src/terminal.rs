@@ -7,6 +7,7 @@ use rustix::io::Errno;
 use rustix::termios::{isatty, tcgetattr, tcsetattr, LocalModes, OptionalActions, Termios};
 use std::io::Write;
 use std::os::fd::BorrowedFd;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
 /// The longest PIN in bytes (`WIR-16`).
@@ -41,6 +42,11 @@ impl Pin {
     pub(crate) fn text(&self) -> &str {
         std::str::from_utf8(&self.0.bytes[..self.0.size]).expect("a PIN that was read as text")
     }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        bool::from(self.0.bytes.ct_eq(&other.0.bytes) & (self.0.size as u8).ct_eq(&(other.0.size as u8)))
+    }
+
 }
 
 #[derive(PartialEq, Eq)]
@@ -91,13 +97,13 @@ pub(crate) fn confirm(input: BorrowedFd<'_>, err: &mut dyn Write) -> Result<(), 
 }
 
 /// A terminal whose echo is off until this goes.
-struct Quiet<'a> {
+pub(crate) struct Quiet<'a> {
     input: BorrowedFd<'a>,
     before: Option<Termios>,
 }
 
 impl<'a> Quiet<'a> {
-    fn new(input: BorrowedFd<'a>) -> Result<Self, String> {
+    pub(crate) fn new(input: BorrowedFd<'a>) -> Result<Self, String> {
         if !isatty(input) {
             return Ok(Self {
                 input,
@@ -118,7 +124,7 @@ impl<'a> Quiet<'a> {
     }
 
     /// What is left of a line that was too long goes too, or the next program would read it.
-    fn restore(&mut self) -> Result<bool, String> {
+    pub(crate) fn restore(&mut self) -> Result<bool, String> {
         let Some(before) = self.before.take() else {
             return Ok(false);
         };
@@ -137,13 +143,24 @@ impl Drop for Quiet<'_> {
 /// Ask for the PIN with the echo off. It is the last thing that the command reads, so it can end with
 /// the input.
 pub(crate) fn pin(input: BorrowedFd<'_>, err: &mut dyn Write) -> Result<Pin, Stop> {
+    read_pin(input, err, "PIN: ", LONGEST, false)
+}
+
+pub(crate) fn setup_pin(input: BorrowedFd<'_>, err: &mut dyn Write, prompt: &str) -> Result<Pin, Stop> {
+    read_pin(input, err, prompt, 63, true)
+}
+
+fn read_pin(input: BorrowedFd<'_>, err: &mut dyn Write, prompt: &str, cap: usize, newline: bool) -> Result<Pin, Stop> {
     let mut quiet = Quiet::new(input)?;
-    say(err, "PIN: ")?;
-    let read = line(input, LONGEST);
+    say(err, prompt)?;
+    let read = line(input, cap);
     if quiet.restore()? {
         say(err, "\n")?;
     }
-    let (line, _) = read?;
+    let (line, end) = read?;
+    if newline && end != End::Newline {
+        return Err("the PIN line is incomplete".into());
+    }
     if line.size == 0 {
         return Err("the PIN is empty. Nothing was sent".into());
     }

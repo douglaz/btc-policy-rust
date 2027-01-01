@@ -416,7 +416,7 @@ fn an_escape_wallet_that_cannot_serve_does_not_start() {
     refuses(&network, &["--tls-seed", &network.path("other")], 1, "does not give the key");
     let bare = Desk::new(&[]);
     create_secret(&bare.folder.join("credential"), &CREDENTIAL).unwrap();
-    refuses(&bare, &[], 1, "node-0.toml: it provisions no escape operator");
+    refuses(&bare, &[], 1, "configuration.toml provisions no escape operator");
     let key = hex::encode(policy_crypto::rev5::Key::generate().unwrap().public_key());
     for (script, locked) in [
         ("and_v(v:pk(K),older(5))", true),

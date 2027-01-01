@@ -8,7 +8,13 @@ use policy_btc::tx::TxInput;
 use policy_btc::vault_script::VaultScript;
 use policy_crypto::rev5::{child_mac, Pins, GUARDIAN_CHAIN_CODE};
 use policy_ffi::TxOut;
-use policy_operator::rev5::{assemble, seal};
+use super::super::Keys;
+use std::fs::File;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+#[path = "../../../../policy-operator/tests/support/mod.rs"]
+mod fixture;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -211,8 +217,8 @@ impl Federation {
 
     /// Run a regtest ceremony, 2-of-3 by default, and prepare the first `live` guardians.
     fn prepared(rpc: SocketAddr, live: usize, slack: u64) -> Self {
-        Self::prepared_with(rpc, live, slack, |held, _, config| {
-            prepare(held, config, false).unwrap()
+        Self::prepared_with(rpc, live, slack, |key, prepared| {
+            prepare(prepared(), key, Instant::now() + Duration::from_secs(10)).unwrap()
         })
     }
 
@@ -220,7 +226,7 @@ impl Federation {
         rpc: SocketAddr,
         live: usize,
         slack: u64,
-        mut setup: impl FnMut(&Held, &Path, &Path) -> Ready,
+        mut setup: impl FnMut(&Key, &dyn Fn() -> Prepared) -> Ready,
     ) -> Self {
         let folder = Folder::new("federation");
         let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
@@ -230,34 +236,21 @@ impl Federation {
                 let parent = Key::generate().unwrap();
                 parents.push(Key::from_hex(hex::encode(parent.secret_bytes()).as_bytes()).unwrap());
                 let mut drawn = Some(parent);
-                let (signing, channel, _) = Held::keys(|| Ok(drawn.take().unwrap())).unwrap();
+                let (Keys { signing, channel }, _) = Keys::generate(|| Ok(drawn.take().unwrap())).unwrap();
                 Held {
                     channel,
                     signing,
                     pins: Pins::enroll(NORMAL_PIN.as_bytes(), DURESS_PIN.as_bytes(), true).unwrap(),
-                    allow_durable: true,
-                    endorsed: None,
                 }
             })
             .collect();
         held.sort_by_key(|held| held.signing.public_key());
         let ports = free_ports(GUARDIANS.get());
         let cold = [(); 3].map(|()| Key::generate().unwrap());
-        let sample = include_str!("../../../../policy-operator/tests/data/ceremony.json");
-        let mut spec: Value = serde_json::from_str(sample).unwrap();
-        spec["network"] = json!("regtest");
-        spec["guardians"] = held
-            .iter()
-            .zip(&ports)
-            .map(|(held, port)| {
-                json!({
-                    "signing_pubkey": hex::encode(held.signing.public_key()),
-                    "channel_pubkey": hex::encode(held.channel.public_key()),
-                    "endpoints": [format!("127.0.0.1:{port}")],
-                    "chain_backend": rpc.to_string(),
-                })
-            })
-            .collect();
+        let mut spec = fixture::sample();
+        let guardians = || held.iter().zip(&ports).map(|(held, port)| {
+            (fixture::bundle(&held.signing, None), vec![format!("127.0.0.1:{port}")])
+        }).collect();
         spec["user_pubkey"] = json!(hex::encode(user.public_key()));
         spec["coordinator_auth_pubkey"] = json!(hex::encode(coordinator.public_key()));
         spec["recovery_pubkeys"] = json!(cold.each_ref().map(|key| hex::encode(key.public_key())));
@@ -281,32 +274,29 @@ impl Federation {
         ] {
             spec["policy"][name] = json!(value);
         }
-        let (input, assembly) = (folder.0.join("ceremony.json"), folder.0.join("assembly"));
-        std::fs::write(&input, spec.to_string()).unwrap();
-        assemble(&input, &assembly, false, |_| Ok(())).unwrap();
-        for (id, held) in held.iter_mut().enumerate() {
-            let template =
-                std::fs::read(assembly.join(format!("node-{id}.unsigned.toml"))).unwrap();
-            let signature = held.endorse(&template, false).unwrap();
-            std::fs::write(assembly.join(format!("endorsement-{id}.txt")), signature).unwrap();
-        }
-        seal(&assembly, false).unwrap();
+        let (mut manifest, mut config) = fixture::unsigned(&spec, guardians()).unwrap();
+        let keys: Vec<_> = held.iter().map(|member| &member.signing).collect();
+        fixture::endorse(&mut manifest, &mut config, &keys);
+        let text = config.render();
+        fixture::sealed(&folder.0.join("vault/sealed"), &spec, guardians(), &keys).unwrap();
 
         let (mut facts, mut members) = (None, Vec::new());
         for (id, held) in held.into_iter().enumerate().take(live) {
-            let own = folder.0.join(format!("guardian-{id}"));
-            std::fs::create_dir(&own).unwrap();
-            let sealed = std::fs::read_to_string(assembly.join(format!("sealed/node-{id}.toml")));
-            let config = own.join("node.toml");
-            let hole = "REPLACE-ON-THE-GUARDIAN:base64-of-rpcuser:rpcpassword";
-            let auth = STANDARD.encode(format!("{CORE_USER}:{CORE_PASSWORD}"));
-            let text = sealed.unwrap().replace(hole, &auth);
-            let text = text.replace(policy_fed::rev5::OPERATOR_PLACEHOLDER, &hex::encode([0x5a; 32]));
-            std::fs::write(&config, text).unwrap();
-            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let mut ready = setup(&held, &own, &config);
-            ready.claim().unwrap();
-            ready.finish_claim().unwrap();
+            let addr: SocketAddr = (Ipv4Addr::LOCALHOST, ports[id]).into();
+            let listener = transport::bind(addr).unwrap();
+            let prepared = || {
+                let config = GuardianConfig::parse(&text).unwrap();
+                let (manifest, checked) = config.validate(true).unwrap();
+                let link = config.operator_link(Zeroizing::new([0x5a; 32])).unwrap();
+                Prepared {
+                    config, manifest, checked: Arc::new(checked),
+                    local: id as u16,
+                    rpc: BitcoinRpcClient::with_credentials(rpc.to_string(), CORE_USER, CORE_PASSWORD, None),
+                    arrivals: BTreeSet::from([addr]), link, bearer: None,
+                    setup_attempt: policy_fed::rev5::setup::attempt_digest(&[42; 32]),
+                }
+            };
+            let mut ready = setup(&held.channel, &prepared);
             ready.limits = LIMITS;
             facts.get_or_insert_with(|| {
                 let checked = &ready.checked;
@@ -318,7 +308,8 @@ impl Federation {
                     first(&checked.escape),
                 )
             });
-            members.push(assembled(held, ready));
+            let (runtime, workers) = assembled(held, ready);
+            members.push((runtime, listener, workers));
         }
         let (wallet, vault, hot, escape) = facts.unwrap();
         Self {
@@ -803,87 +794,6 @@ fn a_share_of_the_connections_is_kept_for_the_other_members() {
     assert_eq!(relayed(1, &unbound), None);
 }
 
-thread_local! {
-    static BEFORE_LATCH_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
-}
-
-pub(super) fn before_latch_write() {
-    BEFORE_LATCH_WRITE.with(|hook| {
-        if let Some(check) = hook.take() {
-            check();
-        }
-    });
-}
-
-#[test]
-fn lockdown_is_visible_before_its_attribute_is_written() {
-    let script = Arc::new(Script::default());
-    let fake = Arc::clone(&script);
-    let federation =
-        Federation::prepared(backend(Arc::new(move |m, p| fake.answer(m, p))), 3, SLACK);
-    for (index, (runtime, ..)) in federation.members.iter().enumerate() {
-        let now = wall();
-        let admit = Command {
-            nonce: "lockdown".into(),
-            id: "hot".into(),
-            escape: "escape".into(),
-            key: "pair".into(),
-            pin: 2,
-            seen: now,
-            expiry: now + 300,
-            present: true,
-            ..runtime.command("admit")
-        };
-        let mut state = runtime.state();
-        accept(&mut state, &admit);
-        let at = now + DURESS;
-        let receipt = Command {
-            kind: "receipt".into(),
-            peer: Some((index as u16 + 1) % 3),
-            now: if index == 1 { at } else { now },
-            ..admit
-        };
-        let check = Arc::clone(runtime);
-        let marker = state.generation.try_clone().unwrap();
-        let before_write = move || {
-            assert!(check.health().locked_down, "the latch must come first");
-            let written = rustix::fs::fgetxattr_query(&marker, LOCKDOWN);
-            assert_ne!(written, Ok(1), "latch must precede its attribute");
-        };
-        if index != 1 {
-            assert!(!state.apply(&receipt, true).unwrap().locked_down);
-            BEFORE_LATCH_WRITE.with(|hook| hook.replace(Some(Box::new(before_write))));
-            let command = if index == 0 { "tick" } else { "release" };
-            let command = Command {
-                now: at,
-                ..runtime.command(command)
-            };
-            let reply = state.apply(&command, true).unwrap();
-            assert!(reply.locked_down);
-            assert_eq!(reply.code, if index == 0 { "ok" } else { "unknown" });
-            assert_eq!(
-                rustix::fs::fgetxattr_query(&state.generation, LOCKDOWN),
-                Ok(1)
-            );
-            assert!(
-                state
-                    .engine
-                    .step(&runtime.command("tick"), false)
-                    .unwrap()
-                    .locked_down
-            );
-        } else {
-            // The immediate Duress receipt latches and stays usable when its attribute fails.
-            rustix::fs::fremovexattr(&state.generation, LOCKDOWN).unwrap();
-            BEFORE_LATCH_WRITE.with(|hook| hook.replace(Some(Box::new(before_write))));
-            assert!(state.apply(&receipt, true).unwrap().locked_down);
-            assert!(state.unstored.is_some() && !runtime.poisoned());
-        }
-        assert!(runtime.health().locked_down);
-        assert!(BEFORE_LATCH_WRITE.with(|hook| hook.take().is_none()));
-    }
-}
-
 /// A panic elsewhere leaves the policy state unusable, so no deadline could latch any more.
 #[test]
 fn a_broken_policy_state_fails_closed() {
@@ -902,10 +812,6 @@ fn a_broken_policy_state_fails_closed() {
     assert!(panicked.join().is_err());
     assert!(runtime.deadline_tick() && runtime.health().locked_down);
     assert!(!runtime.deadline_tick(), "the heartbeat stops");
-    let broken = runtime.state.lock().err().unwrap().into_inner();
-    let stored = rustix::fs::fgetxattr_query(&broken.generation, LOCKDOWN);
-    assert_eq!(stored, Ok(1));
-    drop(broken);
     // No number of requests that meet the broken state uses up the places of the health report.
     federation.serve();
     for _ in 0..130 {
@@ -917,7 +823,6 @@ fn a_broken_policy_state_fails_closed() {
 thread_local! {
     static FAIL_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static IN_PREFLIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static LOSE_CLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) fn before_thread(name: &str) -> Result<()> {
@@ -933,60 +838,17 @@ pub(super) fn in_preflight() {
     assert!(!IN_PREFLIGHT.replace(false), "planted");
 }
 
-pub(super) fn before_claim(generation: &File) {
-    if LOSE_CLAIM.replace(false) {
-        use rustix::fs::{fsetxattr, XattrFlags};
-        fsetxattr(generation, GENERATION, b"competitor", XattrFlags::CREATE).unwrap();
-    }
-}
-
-#[test]
-fn a_start_writes_nothing_beside_its_configuration() {
-    let script = Script::default();
-    let rpc = backend(Arc::new(move |m, p| script.answer(m, p)));
-    Federation::prepared_with(rpc, 1, SLACK, |held, own, config| {
-        LOSE_CLAIM.set(true);
-        let ready = prepare(held, config, false).unwrap();
-        assert_eq!(ready.claim().unwrap_err().0, 123);
-        drop(ready);
-        rustix::fs::removexattr(config, GENERATION).unwrap();
-        rustix::fs::setxattr(config, LOCKDOWN, b"1", rustix::fs::XattrFlags::REPLACE).unwrap();
-        let ready = prepare(held, config, false).unwrap();
-        assert!(ready.state.locked.load(Ordering::Acquire));
-        assert!(
-            ready
-                .state
-                .engine
-                .step(
-                    &Command {
-                        kind: "tick".into(),
-                        ..Command::default()
-                    },
-                    false
-                )
-                .unwrap()
-                .locked_down
-        );
-        assert_eq!(std::fs::read_dir(own).unwrap().count(), 1);
-        ready
-    });
-}
-
 #[test]
 fn a_start_short_of_threads_can_be_repeated() {
     let script = Arc::new(Script::default());
     let fake = Arc::clone(&script);
     let rpc = backend(Arc::new(move |m, p| fake.answer(m, p)));
-    let federation = Federation::prepared_with(rpc, 1, SLACK, |held, _, config| {
+    let federation = Federation::prepared_with(rpc, 1, SLACK, |key, prepared| {
+        let deadline = Instant::now() + Duration::from_secs(10);
         FAIL_THREAD.set(true);
-        let (status, reason) = prepare(held, config, false).err().unwrap();
-        assert_eq!((status, reason.as_str()), (143, "scripted thread shortage"));
-        assert_eq!(
-            rustix::fs::getxattr_query(config, GENERATION),
-            Err(rustix::io::Errno::NODATA),
-            "the generation was used before all required threads existed"
-        );
-        let ready = prepare(held, config, false).unwrap();
+        let reason = prepare(prepared(), key, deadline).err().unwrap();
+        assert_eq!(reason, "scripted thread shortage");
+        let ready = prepare(prepared(), key, deadline).unwrap();
         assert_eq!(
             script.count("getblockchaininfo"),
             1,
@@ -1155,30 +1017,6 @@ fn lockdown_ends_the_ordinary_release_work() {
     }
     let _ = runtime.release_pass(&mut MempoolRead::default());
     assert_eq!(asked.load(Ordering::SeqCst), 1);
-}
-
-/// `DUR-7` and `STO-4`: a guardian that cannot store its Lockdown attribute is locked down in
-/// memory, refuses new spends and still sends the Escape.
-#[test]
-fn a_lockdown_whose_attribute_cannot_be_stored_still_sends_the_escape() {
-    let script = Arc::new(Script::default());
-    let federation = script.federation(20);
-    for (runtime, ..) in &federation.members {
-        rustix::fs::fremovexattr(&runtime.state().generation, LOCKDOWN).unwrap();
-    }
-    *script.next.lock().unwrap() = federation.psbt(COIN, &federation.escape, ESCAPE_FEE).1;
-    federation.submit(COIN, DURESS_PIN);
-    until(DURESS + 2, "Lockdown", || {
-        federation.health(0).locked_down.then_some(())
-    });
-    script.until_sent_after(0);
-    let folder = std::fs::read_dir(federation._folder.0.join("guardian-0")).unwrap();
-    assert_eq!(folder.count(), 1, "a decision was written to storage");
-    let refused = federation.ask((&"11".repeat(32), 0, COIN.2), NORMAL_PIN).0;
-    assert_eq!(refused["refusal"]["code"], "FRAUD_SUSPECTED", "{refused}");
-    for (runtime, ..) in &federation.members {
-        assert!(!runtime.poisoned() && runtime.health().locked_down);
-    }
 }
 
 /// `DUR-20` and `DUR-31`: a clock that ran ahead can latch Lockdown before `T`. Until `T` nothing of

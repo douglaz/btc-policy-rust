@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 
 use super::transport::{DeadlineSocket, Permit, NET_TIMEOUT};
 
-use policy_fed::rev5::{tls::Caller, MAX_BODY};
+use policy_fed::rev5::{setup, tls::Caller, MAX_BODY};
 use rustls::{ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const HEADER_LIMIT: usize = 16 * 1024;
 
@@ -61,7 +61,9 @@ impl Reply {
             408 => "Request Timeout",
             409 => "Conflict",
             413 => "Content Too Large",
+            422 => "Unprocessable Content",
             429 => "Too Many Requests",
+            503 => "Service Unavailable",
             _ => "Internal Server Error",
         };
         format!(
@@ -169,11 +171,7 @@ fn read_request(
             break;
         }
         let (name, value) = field.split_once(':').ok_or_else(bad)?;
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
-        {
+        if !header_name(name) {
             return Err(bad());
         }
         let value = value.trim_matches([' ', '\t']);
@@ -222,7 +220,13 @@ fn read_request(
 
 /// Reads through a buffer that is wiped at the end. It takes in the start of a body, and so a PIN
 /// (`STO-11`).
-struct Wiped<R>(R, io::Cursor<Zeroizing<Vec<u8>>>);
+struct Wiped<R>(R, io::Cursor<Zeroizing<Vec<u8>>>, usize);
+
+impl<R> Wiped<R> {
+    fn new(read: R) -> Self {
+        Self(read, io::Cursor::default(), 8192)
+    }
+}
 
 impl<R: Read> Read for Wiped<R> {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
@@ -237,7 +241,7 @@ impl<R: Read> BufRead for Wiped<R> {
         if self.1.fill_buf()?.is_empty() {
             self.1.set_position(0);
             let buffer = self.1.get_mut();
-            buffer.resize(8192, 0);
+            buffer.resize(self.2, 0);
             let read = self.0.read(buffer);
             buffer.truncate(*read.as_ref().unwrap_or(&0));
             read?;
@@ -298,7 +302,7 @@ pub fn serve_plain(
     service: &impl Service,
 ) -> io::Result<()> {
     let mut stream = DeadlineSocket::new(stream, arrived + NET_TIMEOUT)?;
-    let mut reader = Wiped(&mut stream, io::Cursor::default());
+    let mut reader = Wiped::new(&mut stream);
     if let Some(reply) = exchange(&mut reader, None, service, |stream| stream.renew()) {
         stream.renew();
         stream.write_all(reply.header().as_bytes())?;
@@ -321,23 +325,135 @@ pub fn serve_tls<'a>(
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     let access = authenticate(&tls);
-    let mut reader = Wiped(StreamOwned::new(tls, socket), io::Cursor::default());
+    let mut reader = Wiped::new(StreamOwned::new(tls, socket));
     let reply = exchange(&mut reader, Some(access), service, |stream| {
         stream.sock.renew();
     });
     if let Some(reply) = reply {
-        let mut stream = reader.0;
-        stream.sock.renew();
-        stream.conn.writer().write_all(reply.header().as_bytes())?;
-        stream.conn.writer().write_all(&reply.body)?;
-        stream.conn.send_close_notify();
-        stream.sock.cork(true)?;
-        let written = stream.conn.complete_io(&mut stream.sock);
-        let uncorked = stream.sock.cork(false);
-        written?;
-        uncorked?;
+        write_tls(reader.0, reply)?;
     }
     Ok(())
+}
+
+/// WIR-46 uses the same bounded header reader and wiping buffer as the serving routes.
+fn setup_headers(
+    reader: &mut impl BufRead,
+    bound: impl FnOnce(&str) -> bool,
+) -> Result<(String, usize), Option<Reply>> {
+    let bad = || Some(Reply::error(400, "malformed"));
+    let unread = |error: io::Error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            Some(Reply::error(408, "timeout"))
+        } else {
+            bad()
+        }
+    };
+    let mut remaining = HEADER_LIMIT;
+    let first = Zeroizing::new(line(reader, &mut remaining).map_err(unread)?);
+    let mut fields = first.split(' ');
+    let (Some(method), Some(path), Some(version), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(bad());
+    };
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") || method.is_empty() || path.is_empty() {
+        return Err(bad());
+    }
+    let mut length = None;
+    let mut content = None;
+    let mut wrong_framing = false;
+    loop {
+        let field = Zeroizing::new(line(reader, &mut remaining).map_err(unread)?);
+        if field.is_empty() {
+            break;
+        }
+        let (name, value) = field.split_once(':').filter(|(name, _)| header_name(name)).ok_or_else(bad)?;
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("content-type") {
+            wrong_framing |= content.replace(value == "application/json").is_some();
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            wrong_framing |= length.is_some() || value.is_empty()
+                || !value.bytes().all(|byte| byte.is_ascii_digit());
+            length = Some(value.parse::<usize>().unwrap_or(usize::MAX));
+        }
+        wrong_framing |= name.eq_ignore_ascii_case("transfer-encoding");
+    }
+    let limit = setup::body_limit(path).ok_or_else(|| Some(Reply::empty(404)))?;
+    if method != "POST" {
+        return Err(Some(Reply::empty(405)));
+    }
+    if path != setup::PAIR_PATH && !bound(path) {
+        return Err(None);
+    }
+    let length = length.filter(|_| !wrong_framing && content == Some(true) && version == "HTTP/1.1")
+        .ok_or_else(bad)?;
+    if length > limit {
+        return Err(Some(Reply::error(413, "too-large")));
+    }
+    Ok((path.to_owned(), length))
+}
+
+fn header_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+    })
+}
+
+pub(super) fn serve_setup(
+    stream: TcpStream,
+    arrived: Instant,
+    mut tls: ServerConnection,
+    bound: impl FnOnce(Option<&[u8]>) -> bool,
+    handle: impl FnOnce(Option<&[u8]>, setup::Request) -> Option<Reply>,
+) -> io::Result<()> {
+    let mut socket = DeadlineSocket::new(stream, arrived + NET_TIMEOUT)?;
+    tls.complete_io(&mut socket)?;
+    if tls.is_handshaking() {
+        return Ok(());
+    }
+    let peer = tls.peer_certificates().and_then(|chain| chain.first()).map(|leaf| leaf.to_vec());
+    let mut reader = Wiped::new(StreamOwned::new(tls, socket));
+    // Do not pull body bytes into the HTTP reader before authorization.
+    reader.2 = 1;
+    let reply = match setup_headers(&mut reader, |_| bound(peer.as_deref())) {
+        Ok((path, length)) => {
+            reader.2 = 8192;
+            reader.0.sock.set_deadline(arrived + setup::BODY_WAIT);
+            let mut body = Zeroizing::new(vec![0; length]);
+            match reader.read_exact(&mut body) {
+                Ok(()) => {
+                    let decoded = setup::Request::decode(&path, &body);
+                    drop(body);
+                    reader.1.get_mut().zeroize();
+                    if let Some(request) = decoded {
+                        handle(peer.as_deref(), request)
+                    } else {
+                        Some(Reply::error(400, "malformed"))
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => Some(Reply::error(408, "timeout")),
+                Err(_) => Some(Reply::error(400, "malformed")),
+            }
+        }
+        Err(reply) => reply,
+    };
+    if let Some(reply) = reply {
+        write_tls(reader.0, reply)?;
+    }
+    Ok(())
+}
+
+fn write_tls(mut stream: StreamOwned<ServerConnection, DeadlineSocket>, reply: Reply) -> io::Result<()> {
+    stream.sock.renew();
+    stream.conn.writer().write_all(reply.header().as_bytes())?;
+    stream.conn.writer().write_all(&reply.body)?;
+    stream.conn.send_close_notify();
+    stream.sock.cork(true)?;
+    let written = stream.conn.complete_io(&mut stream.sock);
+    let uncorked = stream.sock.cork(false);
+    written?;
+    uncorked
 }
 
 /// Send one envelope over loopback. A peer may hold its answer while it relays the Carrier, so
@@ -441,7 +557,7 @@ mod tests {
     }
 
     fn answer(source: impl Read) -> (u16, String) {
-        let mut reader = Wiped(source, io::Cursor::default());
+        let mut reader = Wiped::new(source);
         let reply = exchange(&mut reader, None, &Stub, |_| {}).unwrap();
         (reply.status, String::from_utf8(reply.body).unwrap())
     }

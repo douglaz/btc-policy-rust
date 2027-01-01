@@ -35,6 +35,10 @@ pub struct VaultScript {
 }
 
 impl VaultScript {
+    pub fn valid_recovery_lock(sequence: u32) -> bool {
+        (0x0040_0001..=0x0040_ffff).contains(&sequence)
+    }
+
     /// Compile the revision-five time-based recovery branch in descriptor order.
     pub fn compile_time_recovery(
         user_pubkey: [u8; 33],
@@ -43,7 +47,7 @@ impl VaultScript {
         sequence: u32,
         cold_pubkeys: Vec<[u8; 33]>,
     ) -> Result<Self, BtcError> {
-        if sequence == 0x0040_0000 {
+        if !Self::valid_recovery_lock(sequence) {
             return Err(BtcError::Protocol(
                 "invalid time-based recovery branch".into(),
             ));

@@ -7,10 +7,11 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
+use zeroize::Zeroizing;
 
 /// The largest manifest, trailing newline included.
 pub const MANIFEST_LIMIT: usize = 131_072;
-/// The largest ceremony input or configuration template, trailing newline included.
+/// The largest configuration, trailing newline included.
 pub const CONFIG_LIMIT: usize = 262_144;
 /// The largest integer that every JSON reader keeps exact.
 pub const MAX_INTEGER: u64 = (1 << 53) - 1;
@@ -19,11 +20,9 @@ pub const MAX_INTEGER: u64 = (1 << 53) - 1;
 pub fn size_limit(name: &str) -> Option<usize> {
     match name {
         "manifest.json" => Some(MANIFEST_LIMIT),
-        "ceremony.json" => Some(CONFIG_LIMIT),
+        "configuration.toml" => Some(CONFIG_LIMIT),
         "descriptor.txt" | "descriptor-backup.json" | WALLET_POLICY | "backup-index.json" => Some(16_384),
         "wallet-id.txt" | "manifest-hash.txt" | "coordinator-auth.pubkey" => Some(256),
-        _ if name.starts_with("node-") && name.ends_with(".toml") => Some(CONFIG_LIMIT),
-        _ if name.starts_with("endorsement-") && name.ends_with(".txt") => Some(256),
         _ => None,
     }
 }
@@ -81,6 +80,15 @@ pub fn artifact_json<T: DeserializeOwned>(text: &str) -> Result<T, String> {
     serde_json::from_str::<Strict>(&text)
         .and_then(|Strict| serde_json::from_str(&text))
         .map_err(|err| err.to_string())
+}
+
+/// Check numbers in a schema whose decoder already refuses unknown and repeated fields.
+pub fn closed_json<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+    let decode = |text: &str| serde_json::from_str(text).map_err(|_| "invalid closed JSON object".into());
+    match exact_numbers(text)? {
+        Cow::Borrowed(text) => decode(text),
+        Cow::Owned(text) => decode(&Zeroizing::new(text)),
+    }
 }
 
 /// Check the number tokens before serde_json can round them. In particular, serde_json would
@@ -243,16 +251,13 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let limits = [
             ("manifest.json", 131_072),
-            ("ceremony.json", 262_144),
-            ("node-0.unsigned.toml", 262_144),
-            ("node-14.toml", 262_144),
+            ("configuration.toml", 262_144),
             ("descriptor.txt", 16_384),
             ("descriptor-backup.json", 16_384),
             ("backup-index.json", 16_384),
             ("wallet-id.txt", 256),
             ("manifest-hash.txt", 256),
             ("coordinator-auth.pubkey", 256),
-            ("endorsement-0.txt", 256),
         ];
         for (name, limit) in limits {
             std::fs::write(folder.join(name), vec![b' '; limit]).unwrap();

@@ -15,9 +15,8 @@ use policy_btc::psbt::PsbtV0;
 use policy_btc::tx::{BitcoinTx, TxInput, SIGHASH_ALL};
 use policy_btc::BitcoinRpcClient;
 use policy_crypto::rev5::{random, Key};
-use policy_fed::rev5::Manifest;
 use policy_ffi::TxOut;
-use policy_operator::rev5::{assemble, seal};
+mod support;
 use serde_json::{json, Value};
 use std::fs::{self, Permissions};
 use std::io::ErrorKind;
@@ -67,17 +66,15 @@ fn sealed(folder: &Path, guardians: &[TcpListener], recovery: &[Key]) -> PathBuf
     let mut members: Vec<_> = (0..3).map(|_| Key::generate().unwrap()).collect();
     members.sort_by_key(hex_key);
     let nodes = members.iter().zip(guardians).map(|(key, listener)| {
-        json!({"signing_pubkey": hex_key(key), "channel_pubkey": hex_key(&key.channel_key().unwrap()),
-            "endpoints": [listener.local_addr().unwrap().to_string()],
-            "chain_backend": "127.0.0.1:18443"})
-    });
+        (support::bundle(key, None), vec![listener.local_addr().unwrap().to_string()])
+    }).collect();
     let spec = json!({
         "network": "regtest", "user_pubkey": stranger(), "coordinator_auth_pubkey": stranger(),
         "recovery_pubkeys": recovery.iter().map(hex_key).collect::<Vec<_>>(),
         "recovery_timelock": LOCK,
         "escape_descriptor": format!("wsh(multi(2,[11111111]{}/*,[22222222]{}/*))", extended(), extended()),
         "hot_allowlist": [format!("wpkh([33333333]{}/*)", extended())],
-        "guardians": nodes.collect::<Vec<_>>(),
+        "guardians": [],
         "policy": {
             "max_msg_bytes": 1_048_576, "hot_max_per_tx": 100, "hot_max_per_window": 200,
             "hot_window_secs": 3600, "max_derivation_index": 2, "escape_feerate_floor": 1,
@@ -86,18 +83,9 @@ fn sealed(folder: &Path, guardians: &[TcpListener], recovery: &[Key]) -> PathBuf
             "duress_delay_secs": 1,
         },
     });
-    let (input, out) = (folder.join("input.json"), folder.join("vault"));
-    fs::write(&input, spec.to_string()).unwrap();
-    assemble(&input, &out, false, |_| Ok(())).unwrap();
-    let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
-    let manifest: Manifest = serde_json::from_str(&manifest).unwrap();
-    for (node, key) in manifest.nodes.iter().zip(&members) {
-        let digest = manifest.endorsement_digest(node).unwrap();
-        let signature = hex::encode(key.sign(&digest).unwrap());
-        fs::write(out.join(format!("endorsement-{}.txt", node.node_id)), signature + "\n").unwrap();
-    }
-    seal(&out, false).unwrap();
-    out.join("sealed")
+    let out = folder.join("vault/sealed");
+    support::sealed(&out, &spec, nodes, &members.iter().collect::<Vec<_>>()).unwrap();
+    out
 }
 
 impl Desk {

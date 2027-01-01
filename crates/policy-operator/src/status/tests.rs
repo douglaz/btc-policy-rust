@@ -14,7 +14,7 @@ const NOW: u64 = 1_800_000_000;
 pub(crate) fn good(path: &str) -> Value {
     match path {
         "/healthz" => json!({"serving": true, "locked_down": false, "last_deadline_tick": NOW - 7,
-            "generation_claimed": true, "vault_wallet_serving": true, "vault_chain_sync": chain("ready", None)}),
+            "setup_attempt": "ea0092a24c0a9e9940082122aa2bd91b1b46d683838fbaea3d8c230b5c56a34b", "vault_wallet_serving": true, "vault_chain_sync": chain("ready", None)}),
         "/pending" => json!({"pending": []}),
         _ => json!({"alerts": [], "cursor": 0}),
     }
@@ -226,9 +226,8 @@ fn pending_shows_who_holds_what_and_writes_no_strange_id() {
     }
     // Each endpoint has that time for itself: one that is silent for all of it takes nothing from the next one.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let two = Desk::with(&[], &|spec| {
-        let endpoints = spec["guardians"][1]["endpoints"].as_array_mut().unwrap();
-        endpoints.insert(0, json!(silent.local_addr().unwrap().to_string()));
+    let two = Desk::with_endpoints(|endpoints| {
+        endpoints[1].insert(0, silent.local_addr().unwrap().to_string());
     });
     let clock = two.clock.clone();
     std::thread::spawn(move || silent.incoming().for_each(|_| clock.sleep(LIMIT)));

@@ -1,0 +1,73 @@
+# btc-policy vault configuration. It holds no secret.
+protocol_version = 5
+network = "signet"
+policy_version = 1
+descriptor = "wsh(or_i(and_v(v:pk(03fc5e2fff5b575098ed1cceaced54879c37e1c34e9b32ac8fe47dbba044c1d255),multi(3,023c7dbf77631cf250ed5fae3113a5ee3a79e95507d736a3ccb1c2194d2ec75830,02cb1ba3ff4915265d2ed6b27f332e75a172b92255e7bd46ccd8c80787640b9080,02ce998299cb69f66f255d0c3dcb3e16b3404cc7c5a3d9b551b5bf0c9ba981e2c2,02e80b7ac9ea5010f077850165a3feefc519d6655523cef85a99807dfba4d21841,030f869f944861cb3cc98c849f08874409fed142e559cfb14ac9fec14495877984)),and_v(v:older(4224679),multi(2,039fc64f0580c29f0d71d350d1cb845b1478af03184d14b35c14f8e1c125e17b14,02ad8a0509ed7b295d649a607650bff9791e45c8a9be0d2848f648dac2ff844003,02c54ca1b4cefe53acff165b3885cf0fdca6874d82cd99a3e0622c56d7b2cac377))))#78wylxyj"
+escape_descriptor = "wsh(sortedmulti(2,[e8b5f0dc]tpubD6NzVbkrYhZ4XJYvY7znb2ZM7E5sLwXakaaFuk978bpKv1mvo9CNy8Bbe4tuZZ7GY3pe1kYzaqm3U8yZG6r4Fo8VSWzdKHZHdapvakz6nka/*,[02e62151]tpubD6NzVbkrYhZ4WX2qCbbbsgAGXBpEUERfD7MchX3d5cRfaMkhAP9iLUpUjmd3tGypNgMAz47Zuxs2cpSere9yGCNFBwKWvwBfPyjRdQp6X2y/*,[2bd696e5]tpubD6NzVbkrYhZ4XMnY1ZSrrq16wjStWngtVQ1nbqv6nc2TmahuUts5n18tCwrJyGf8m8F6syY6ypWbAJwgbNLeS9KiN9G2YGhd1sCYtqHszd7/*))#jhatdms6"
+allowlist = ["wpkh([1a2b3c4d]tpubD8THQQqNN2prHGuUY7SvJNtYhe4tpvS4ugBTMhnatHWJxod8MVTnPqnAX7xvFZdzKUkzxXLxVbNqgTj2TnmL8uiXi7DBnt8FNqtxzeYmeaR/*)#40h8d79h", "wsh(sortedmulti(2,[e8b5f0dc]tpubD6NzVbkrYhZ4XJYvY7znb2ZM7E5sLwXakaaFuk978bpKv1mvo9CNy8Bbe4tuZZ7GY3pe1kYzaqm3U8yZG6r4Fo8VSWzdKHZHdapvakz6nka/*,[02e62151]tpubD6NzVbkrYhZ4WX2qCbbbsgAGXBpEUERfD7MchX3d5cRfaMkhAP9iLUpUjmd3tGypNgMAz47Zuxs2cpSere9yGCNFBwKWvwBfPyjRdQp6X2y/*,[2bd696e5]tpubD6NzVbkrYhZ4XMnY1ZSrrq16wjStWngtVQ1nbqv6nc2TmahuUts5n18tCwrJyGf8m8F6syY6ypWbAJwgbNLeS9KiN9G2YGhd1sCYtqHszd7/*))#jhatdms6"]
+coordinator_auth_pubkey = "036039ccc1a8f9196c5d43d8459d6a51cdaf0a2b9ddf0e8654d4f47241d47c9f1a"
+max_derivation_index = 1000
+hot_max_per_tx = 50000000
+hot_max_per_window = 100000000
+hot_window_secs = 172800
+refresh_min_interval_secs = 2592000
+refresh_max_feerate = 100
+escape_coverage_pct = 95
+escape_feerate_floor = 20
+hold_secs = 86400
+max_commitment_age_secs = 172800
+combine_slack_secs = 3600
+duress_delay_secs = 43200
+epsilon_secs = 60
+delivery_horizon_secs = 60
+read_auth = true
+
+[pin_attempt_budget]
+max_attempts = 5
+window_secs = 3600
+backoff_schedule = [0]
+lockout_secs = 900
+
+[escape_operator]
+recipient = 7
+endpoint = "escape-wallet.example:9100"
+tls_pubkey_hex = "86c329d533c54843354039bb4806ed65d9ba29b4378b2601758e34ea61c634f9"
+
+[channel]
+expected_manifest_hash = "efd63542a807a0abfd1279cb6f9702cfb9d6d4546f4f8a40fdfbafa80a72f4a4"
+max_msg_bytes = 1048576
+
+[[channel.nodes]]
+node_id = 0
+signing_pubkey = "023c7dbf77631cf250ed5fae3113a5ee3a79e95507d736a3ccb1c2194d2ec75830"
+channel_pubkey = "02d5ca1dd015e2378894f6259d7a9798b3aff8baa96eb9b5232b6d8d6df580c8e8"
+channel_endorsement = ""
+endpoints = ["guardian-3.example:9000"]
+
+[[channel.nodes]]
+node_id = 1
+signing_pubkey = "02cb1ba3ff4915265d2ed6b27f332e75a172b92255e7bd46ccd8c80787640b9080"
+channel_pubkey = "02a36b5bd33d56925d3911bad0f7bb38bf363f135c648f0835f16a0e263a68c10a"
+channel_endorsement = ""
+endpoints = ["guardian-2.example:9000"]
+
+[[channel.nodes]]
+node_id = 2
+signing_pubkey = "02ce998299cb69f66f255d0c3dcb3e16b3404cc7c5a3d9b551b5bf0c9ba981e2c2"
+channel_pubkey = "02ed1874d203e1c201cd1b32769a9d2a82ca828c60fb7a52a3645307d9b5634b96"
+channel_endorsement = ""
+endpoints = ["guardian-0.example:9000"]
+
+[[channel.nodes]]
+node_id = 3
+signing_pubkey = "02e80b7ac9ea5010f077850165a3feefc519d6655523cef85a99807dfba4d21841"
+channel_pubkey = "035b9e7746eb8e4cb6fac193aac40d007767b10da69ba901562f961cdbc7a8a7c3"
+channel_endorsement = ""
+endpoints = ["guardian-4.example:9000"]
+
+[[channel.nodes]]
+node_id = 4
+signing_pubkey = "030f869f944861cb3cc98c849f08874409fed142e559cfb14ac9fec14495877984"
+channel_pubkey = "03bc498186e5a3f0ac2462b205320083c917f98db24aef2bf9342fa18fe38ef4cb"
+channel_endorsement = ""
+endpoints = ["guardian-1.example:9000"]

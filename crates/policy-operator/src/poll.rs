@@ -314,7 +314,7 @@ fn read_bearers(path: &Path, nodes: usize) -> Result<Vec<Option<Bearer>>, String
 /// one that works, so an answer without one is not read at all.
 pub(crate) fn read_health(answer: &Value, peers: &[usize]) -> Option<Health> {
     let flag = |name: &str| answer.get(name)?.as_bool();
-    flag("generation_claimed")?;
+    policy_btc::rev5::hex_bytes::<32>(answer.get("setup_attempt")?.as_str()?).ok()?;
     let mut links = BTreeMap::new();
     if !peers.is_empty() {
         let rows = answer.get("peers")?.as_array().filter(|rows| rows.len() == peers.len())?;

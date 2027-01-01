@@ -10,7 +10,7 @@ use crate::escape_wallet::escape_wallet;
 use crate::recover::tests::{decode, login, run_all, serve, unsigned, Deposit, Fault, TIP, TO};
 use crate::refresh::refresh;
 use crate::retire::retire;
-use crate::rev5::{assemble, seal};
+use crate::fixture;
 use crate::rotate::rotate;
 use crate::sign::test_sign;
 use crate::spend::{freeze, spend};
@@ -141,6 +141,14 @@ impl Desk {
 
     /// With accounts, those of the user and of the recovery keys, the ceremony takes the option of `MAN-47`.
     pub(crate) fn build(coins: &[(u64, u64)], accounts: Option<[(String, Key); 4]>, change: &dyn Fn(&mut Value)) -> Self {
+        Self::bound(coins, accounts, |spec, _| change(spec))
+    }
+
+    pub(crate) fn with_endpoints(change: impl FnOnce(&mut [Vec<String>])) -> Self {
+        Self::bound(&[], None, |_, endpoints| change(endpoints))
+    }
+
+    fn bound(coins: &[(u64, u64)], accounts: Option<[(String, Key); 4]>, change: impl FnOnce(&mut Value, &mut [Vec<String>])) -> Self {
         let folder = std::env::temp_dir().join(format!("sub-{}", hex::encode(random::<8>().unwrap())));
         std::fs::create_dir(&folder).unwrap();
         let coordinator = Key::generate().unwrap();
@@ -148,19 +156,10 @@ impl Desk {
         members.sort_by_key(|(key, _)| key.public_key());
         let point = |key: &Key| hex::encode(key.public_key());
         let listeners: Vec<_> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
-        let guardians = members.iter().zip(&listeners).map(|((key, _), listener)| {
-            json!({"signing_pubkey": point(key), "channel_pubkey": point(&key.channel_key().unwrap()),
-                "endpoints": [listener.local_addr().unwrap().to_string()], "chain_backend": "127.0.0.1:18443"})
-        });
-        let guardians: Vec<_> = guardians.collect();
-        let mut spec: Value = serde_json::from_str(include_str!("../../tests/data/ceremony.json")).unwrap();
-        spec["network"] = json!("regtest");
+        let mut endpoints: Vec<_> = listeners.iter().map(|listener| vec![listener.local_addr().unwrap().to_string()]).collect();
+        let mut spec = fixture::sample();
         spec["coordinator_auth_pubkey"] = json!(point(&coordinator));
-        spec["guardians"] = json!(guardians);
-        spec["read_auth"] = json!(false);
-        spec["policy"]["max_derivation_index"] = json!(1);
         spec["policy"]["escape_feerate_floor"] = json!(1);
-        spec.as_object_mut().unwrap().remove("escape_operator");
         let (user, cold) = match accounts {
             None => (Key::generate().unwrap(), vec![]),
             Some(accounts) => {
@@ -169,9 +168,6 @@ impl Desk {
                 spec["user_xpub"] = json!(texts[0]);
                 spec["recovery_xpubs"] = json!(texts[1..]);
                 spec.as_object_mut().unwrap().remove("recovery_pubkeys");
-                for (entry, (_, parent)) in spec["guardians"].as_array_mut().unwrap().iter_mut().zip(&members) {
-                    entry["parent_pubkey"] = json!(hex::encode(parent));
-                }
                 let mut keys = keys.into_iter();
                 (keys.next().unwrap(), keys.collect())
             }
@@ -180,18 +176,13 @@ impl Desk {
             0 => spec["user_pubkey"] = json!(point(&user)),
             _ => drop(spec.as_object_mut().unwrap().remove("user_pubkey")),
         }
-        change(&mut spec);
-        let (input, out) = (folder.join("input.json"), folder.join("vault"));
-        std::fs::write(&input, spec.to_string()).unwrap();
-        assemble(&input, &out, false, |_| Ok(())).unwrap();
-        let manifest = std::fs::read_to_string(out.join("manifest.json")).unwrap();
-        let manifest: Manifest = serde_json::from_str(&manifest).unwrap();
-        for (node, (key, _)) in manifest.nodes.iter().zip(&members) {
-            let digest = manifest.endorsement_digest(node).unwrap();
-            let signature = hex::encode(key.sign(&digest).unwrap());
-            std::fs::write(out.join(format!("endorsement-{}.txt", node.node_id)), signature).unwrap();
-        }
-        seal(&out, false).unwrap();
+        change(&mut spec, &mut endpoints);
+        let out = folder.join("vault");
+        let guardians = members.iter().zip(endpoints).map(|((key, parent), addresses)| {
+            (fixture::bundle(key, Some(*parent)), addresses)
+        }).collect();
+        let keys: Vec<_> = members.iter().map(|(key, _)| key).collect();
+        fixture::sealed(&out.join("sealed"), &spec, guardians, &keys).unwrap();
         let live = Live::read(&out.join("sealed")).unwrap();
         let secret = |name: &str, text: &str| crate::rev5::create_file(&folder.join(name), text).unwrap();
         secret("cookie", login());

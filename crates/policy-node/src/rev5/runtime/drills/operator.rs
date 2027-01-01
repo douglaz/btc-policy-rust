@@ -117,7 +117,7 @@ impl Office {
 
     fn run_at(&self, args: &[&str], typed: &str, clock: &dyn Clock) -> (u8, String, String) {
         let [sealed, cookie, key, journal] =
-            ["assembly/sealed", "cookie", "key", "journal"].map(|name| self.path(name));
+            ["vault/sealed", "cookie", "key", "journal"].map(|name| self.path(name));
         let mut args = args.to_vec();
         if args[1..].first() != Some(&"verify") {
             args.extend(["--sealed", &sealed]);
@@ -398,7 +398,7 @@ fn live_bitcoind_the_operator_proves_a_backup() {
     };
     let Some(office) = Office::open_for(RELAY_FEE, 1, &[], &locked) else { return };
     let run = |args: &[&str]| office.run(args, "", &AtomicBool::new(false));
-    let (sealed, file, second) = (office.path("assembly/sealed"), office.path("challenge"), office.path("second"));
+    let (sealed, file, second) = (office.path("vault/sealed"), office.path("challenge"), office.path("second"));
     let (status, _, err) = run(&["backup", "challenge", "--out", &file, "--escape-out", &second]);
     assert_eq!(status, 0, "{err}");
     for key in ["cold-2", "cold-0"] {
@@ -452,7 +452,7 @@ fn live_bitcoind_an_escape_below_the_floor_gets_a_child() {
     let endpoint = format!("127.0.0.1:{}", free_ports(1)[0]);
     OPERATOR.replace(Some(json!({"recipient": 7, "endpoint": endpoint})));
     let Some(office) = Office::open_at(0.0002, 5, &[0.1]) else { return };
-    let [sealed, cookie, credential] = ["assembly/sealed", "cookie", "credential"].map(|name| office.path(name));
+    let [sealed, cookie, credential] = ["vault/sealed", "cookie", "credential"].map(|name| office.path(name));
     let args = [
         "serve", "--sealed", &sealed, "--credential", &credential, "--core", &office.core.address, "--core-auth",
         &cookie, "--wallet", "escape", "--package-feerate", "5", "--max-child-fee", "50000",

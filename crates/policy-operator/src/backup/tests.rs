@@ -1,4 +1,4 @@
-//! `backup challenge` and the two proofs of `backup verify`. `tests/ceremony.rs` damages the files of the set.
+//! `backup challenge` and the two proofs of `backup verify`. `tests/setup.rs` damages the files of the set.
 
 use super::*;
 use crate::delivery::Clock;
@@ -66,7 +66,9 @@ fn escape_challenge(desk: &Desk, name: &str) -> PsbtV0 {
     let (out, second) = (desk.path(&format!("{name}-cold")), desk.path(name));
     let (status, out, err) = desk.run(&["backup", "challenge", "--out", &out, "--escape-out", &second], "", ("", ""));
     assert!(status == 0 && err.is_empty() && out.contains("--escape-proof"), "{out}{err}");
-    decode(&second)
+    let challenge = decode(&second);
+    assert!(out.contains(&unsigned(&challenge).txid_display_hex()));
+    challenge
 }
 
 fn save(desk: &Desk, name: &str, psbt: &PsbtV0) {
@@ -76,7 +78,9 @@ fn save(desk: &Desk, name: &str, psbt: &PsbtV0) {
 fn challenge(desk: &Desk, name: &str) -> PsbtV0 {
     let (status, out, err) = desk.run(&["backup", "challenge", "--out", &desk.path(name)], "", ("", ""));
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
-    decode(&desk.path(name))
+    let challenge = decode(&desk.path(name));
+    assert!(out.contains(&unsigned(&challenge).txid_display_hex()));
+    challenge
 }
 
 fn sign(desk: &Desk, key: usize, file: &str) -> (u8, String, String) {
@@ -134,7 +138,16 @@ fn a_backup_is_verified_only_when_every_part_was_proved() {
     save(&desk, "escape", &signed);
     passes(&escape, false);
     passes(&both, true);
-    assert!(verify(&desk, &both).1.contains("the escape keys e1e1e1e1 and e3e3e3e3 signed"));
+    let mut cold = decode(&path);
+    cold.inputs[0].witness_script = None;
+    signed.inputs[0].witness_script = None;
+    save(&desk, "proof", &cold);
+    save(&desk, "escape", &signed);
+    let (status, verified) = verify(&desk, &both);
+    assert_eq!(status, 0, "{verified}");
+    assert!(verified.contains("the escape keys e1e1e1e1 and e3e3e3e3 signed"));
+    assert!(verified.contains(&format!("cold proof {}", unsigned(&cold).txid_display_hex())));
+    assert!(verified.contains(&format!("escape proof {}", unsigned(&signed).txid_display_hex())));
 
     // A day old, and older. Then from a clock that is ahead.
     desk.clock.sleep(Duration::from_secs(DAY));

@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[global_allocator]
+static ALLOCATOR: policy_ffi::setup_memory::SetupAllocator = policy_ffi::setup_memory::SetupAllocator;
+
+
 fn main() {
     let mut invocation = std::env::args().skip(1);
     if invocation.next().as_deref() == Some("--v2") {

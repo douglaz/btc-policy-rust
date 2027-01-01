@@ -1,11 +1,11 @@
 use super::http::{self, Reply, Route};
 use super::transport::{self, DeadlineSocket, Permit, Permits, Places, Trouble, NET_TIMEOUT};
-use super::{fail, log, Held, Result as StartResult};
+use super::{log, Held};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use policy_btc::chain::{Anchor, Cache, ChainSync, VaultSpend};
 use policy_btc::rev5::{
-    acceptance, display_prev, hex_bytes, incremental_rate, index_synced, refresh_coins,
-    rpc_from_auth, spend_coins, standalone_rate, Acceptance, Item, Role, Rules, Spend,
+    acceptance, display_prev, incremental_rate, index_synced, refresh_coins,
+    spend_coins, standalone_rate, Acceptance, Item, Role, Rules, Spend,
 };
 use policy_btc::scan::{Limits, Pending};
 use policy_btc::wallet::VaultWallet;
@@ -14,13 +14,12 @@ use policy_btc::{
 };
 use policy_crypto::rev5::{random, tagged_hash, verify, Key};
 use policy_fed::rev5::{
-    canonical_der, endpoint,
+    canonical_der,
     operator::{Delivery, Parent, Session},
-    routable_listen_addr,
     tls::{self, Caller},
     wire::{carrier_signature, stale_claim, Envelope, Partial, Request, PARTIAL_LENGTH},
     CheckedManifest, GuardianConfig, Health, Manifest, OperatorLink, PeerRow, VaultChainSync,
-    CONFIG_LIMIT, REVISION,
+    REVISION,
 };
 use policy_ffi::rev5::{Command, Config, Engine, Reply as Decision, Resident, Violation};
 use policy_ffi::PinVerdict;
@@ -28,16 +27,14 @@ use rustls::{ClientConfig, ClientConnection, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use socket2::{Domain, Socket, Type};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(test)]
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -60,18 +57,15 @@ const OUTBOX_ROW: usize = 128;
 const RECEIPT: Duration = Duration::from_secs(4);
 /// Total time allowed to start all required workers.
 const START_PATIENCE: Duration = Duration::from_secs(60);
-/// The longest `prepare`: its workers, then three calls for the backend and three for the wallet.
-pub(super) const PREPARE_PATIENCE: Duration =
-    START_PATIENCE.saturating_add(policy_btc::QUICK_CALL.saturating_mul(6));
 /// The highest incremental relay fee of a usable backend, in sat/kvB (`WTC-3`).
 const INCREMENTAL_RATE: u64 = 1000;
 
 pub(super) struct Ready {
-    listener: TcpListener,
+    setup_attempt: String,
     rpc: BitcoinRpcClient,
     startup_height: u64,
     manifest: Manifest,
-    checked: CheckedManifest,
+    checked: Arc<CheckedManifest>,
     wallet: Arc<VaultWallet>,
     network: Network,
     operator: Option<Operator>,
@@ -103,185 +97,16 @@ enum Network {
     },
 }
 
-fn network(
-    config: &GuardianConfig,
-    manifest: &Manifest,
-    checked: &CheckedManifest,
-    held: &Held,
-    tls: Option<tls::Transport>,
-) -> StartResult<(Network, SocketAddr)> {
-    let own = &manifest.nodes[usize::from(config.channel.node_id)].transport_endpoints;
-    if endpoint(&own[0]).map(|(_, port)| port) != Some(config.listen_port) {
-        return Err(fail(
-            115,
-            "listen port differs from the first pinned endpoint",
-        ));
-    }
-    if checked.loopback {
-        if config.read_auth.is_some() || config.listen_addr.is_some() {
-            return Err(fail(
-                128,
-                "listen_addr and read_auth need routable endpoints",
-            ));
-        }
-        let peers = manifest
-            .nodes
-            .iter()
-            .map(|node| {
-                node.transport_endpoints
-                    .iter()
-                    .map(|addr| addr.parse().expect("checked loopback endpoint"))
-                    .collect()
-            })
-            .collect();
-        return Ok((
-            Network::Loopback(peers),
-            (Ipv4Addr::LOCALHOST, config.listen_port).into(),
-        ));
-    }
-
-    let mut arrivals = BTreeSet::new();
-    let mut first = None;
-    for pinned in own {
-        let addresses = transport::resolve(pinned, Instant::now() + NET_TIMEOUT, || false)
-            .map_err(|err| fail(130, err))?;
-        let address = addresses
-            .first()
-            .copied()
-            .ok_or_else(|| fail(130, "pinned endpoint has no address"))?;
-        first.get_or_insert(address);
-        arrivals.extend(addresses.into_iter().map(transport::canonical));
-    }
-    let bind = match config.listen_addr.as_deref() {
-        Some(text) => routable_listen_addr(text, config.listen_port).ok_or_else(|| {
-            fail(
-                125,
-                "listen_addr must name a permitted bind address with the listen port",
-            )
-        })?,
-        None => first.expect("checked local endpoints"),
-    };
-    let bearer = config
-        .read_auth
-        .as_ref()
-        .map(|auth| {
-            let value =
-                Zeroizing::new(hex_bytes::<32>(&auth.bearer_hex).map_err(|err| fail(126, err))?);
-            let is_pin = held
-                .pins
-                .classify(auth.bearer_hex.as_bytes())
-                .map_err(|err| fail(127, err))?;
-            if bool::from(value.as_slice().ct_eq(&checked.coordinator[1..]))
-                || Key::matches_public_key(&value, &checked.coordinator)
-                || held.pins.matches_verifier(&value)
-                || is_pin != PinVerdict::Invalid
-            {
-                return Err(fail(
-                    127,
-                    "read credential shares another authentication role",
-                ));
-            }
-            Ok(Zeroizing::new(format!("Bearer {}", auth.bearer_hex)))
-        })
-        .transpose()?;
-    Ok((
-        Network::Routable {
-            tls: tls.expect("a routable federation has a TLS identity"),
-            arrivals,
-            bearer,
-        },
-        bind,
-    ))
-}
-
-const LOCKDOWN: &str = "user.btc-policy.lockdown.v1";
-const GENERATION: &str = "user.btc-policy.generation.v1";
-
-fn open_generation(
-    path: &Path,
-    allow_durable: bool,
-) -> StartResult<(File, Zeroizing<Vec<u8>>, bool)> {
-    use rustix::fs::{self, Mode, OFlags, XattrFlags};
-    use rustix::io::Errno;
-    let fd = fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map_err(|_| fail(101, "configuration file open or read failed"))?;
-    let mut file = File::from(fd);
-    let metadata = file.metadata().map_err(|err| fail(101, err))?;
-    if !metadata.is_file()
-        || metadata.permissions().mode() & 0o077 != 0
-        || metadata.uid() != rustix::process::geteuid().as_raw()
-    {
-        return Err(fail(
-            101,
-            "configuration must be this user's own regular file, with no permission for others",
-        ));
-    }
-    if !allow_durable {
-        let facts = fs::fstatfs(&file).map_err(|err| fail(101, err))?;
-        if !super::volatile(facts.f_type as u64) {
-            return Err(fail(102, "configuration filesystem must be tmpfs or ramfs"));
-        }
-    }
-    let attrs = |err| fail(122, err);
-    match fs::fgetxattr_query(&file, GENERATION) {
-        Ok(_) => return Err(fail(123, "configuration generation has already run")),
-        Err(Errno::NODATA) => {}
-        Err(err) => return Err(attrs(err)),
-    }
-    match fs::fsetxattr(&file, LOCKDOWN, &[], XattrFlags::CREATE) {
-        Ok(()) | Err(Errno::EXIST) => {}
-        Err(err) => return Err(attrs(err)),
-    }
-    let locked = match fs::fgetxattr_query(&file, LOCKDOWN).map_err(attrs)? {
-        0 => false,
-        1 => true,
-        _ => return Err(fail(122, "invalid configuration Lockdown attribute")),
-    };
-    let mut text = Zeroizing::new(Vec::with_capacity(CONFIG_LIMIT + 1));
-    (&mut file)
-        .take(CONFIG_LIMIT as u64 + 1)
-        .read_to_end(&mut text)
-        .map_err(|err| fail(101, err))?;
-    if text.len() > CONFIG_LIMIT {
-        return Err(fail(101, "configuration exceeds its size limit"));
-    }
-    Ok((file, text, locked))
-}
-
-impl Ready {
-    pub(super) fn claim(&self) -> StartResult<()> {
-        use rustix::fs::{fsetxattr, XattrFlags};
-        #[cfg(test)]
-        drills::before_claim(&self.state.generation);
-        match fsetxattr(&self.state.generation, GENERATION, b"1", XattrFlags::CREATE) {
-            Ok(()) => Ok(()),
-            Err(rustix::io::Errno::EXIST) => {
-                Err(fail(123, "configuration generation has already run"))
-            }
-            Err(err) => Err(fail(122, err)),
-        }
-    }
-
-    /// Once the create-only claim succeeds, this generation cannot try another start.
-    pub(super) fn finish_claim(&self) -> StartResult<()> {
-        self.state
-            .generation
-            .sync_all()
-            .map_err(|err| fail(122, err))
-    }
-}
-
 /// `WTC-3`'s refusals in its order. A backend that gives no usable answer is refused without a cause.
-fn check_backend(rpc: &BitcoinRpcClient, network: &str) -> StartResult<BlockchainInfo> {
-    let refuse = |cause: &str| Err(fail(120, format!("backend check failed: {cause}")));
-    let unread = || fail(120, "backend check failed");
+pub(super) fn check_backend(rpc: &BitcoinRpcClient, network: Option<&str>) -> Result<BlockchainInfo> {
+    let refuse = |cause: &str| Err(format!("backend check failed: {cause}"));
+    let unread = || "backend check failed".to_owned();
     let info = rpc.get_blockchain_info().map_err(|_| unread())?;
-    if !info.follows(network) {
-        return refuse("wrong network");
+    if network.is_some_and(|network| !info.follows(network)) {
+        let reported = match info.chain.as_str() {
+            "main" => "main", "signet" => "signet", "regtest" => "regtest", _ => "another chain",
+        };
+        return refuse(&format!("wrong network or signet challenge: reported {reported}"));
     }
     if info.initialblockdownload {
         return refuse(
@@ -310,51 +135,68 @@ fn check_backend(rpc: &BitcoinRpcClient, network: &str) -> StartResult<Blockchai
     Ok(info)
 }
 
-pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Ready> {
-    if !path.is_absolute() {
-        return Err(fail(101, "configuration requires an absolute path"));
+pub(super) fn probe_backend_wallet(rpc: &BitcoinRpcClient) {
+    let available = rpc.call("listwalletdir", json!([]))
+        .is_ok_and(|result| result["wallets"].is_array());
+    if !available {
+        wallet_boot_warning();
     }
-    let (generation, text, locked) = open_generation(path, held.allow_durable)?;
-    let input = std::str::from_utf8(&text).map_err(|err| fail(101, err))?;
-    let config = GuardianConfig::parse(input).map_err(|err| fail(64, err))?;
-    let manifest = held.check_local(&config, true, pilot)?;
-    let checked = manifest.validate(true).map_err(|err| fail(64, err))?;
-    let backend = config.backend().map_err(|err| fail(64, err))?;
-    if !backend.ip().to_canonical().is_loopback() {
-        return Err(fail(64, "the chain backend must be on loopback"));
+}
+
+fn wallet_boot_warning() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::AcqRel) {
+        log::ERR.say("WARNING: Bitcoin Core could not serve the vault wallet; vault reads will need scans".into());
     }
-    let link = config.operator_link().map_err(|err| fail(64, err))?;
+}
+
+pub(super) struct Prepared {
+    pub config: GuardianConfig,
+    pub manifest: Manifest,
+    pub checked: Arc<CheckedManifest>,
+    pub local: u16,
+    pub rpc: BitcoinRpcClient,
+    pub arrivals: BTreeSet<SocketAddr>,
+    pub link: Option<OperatorLink>,
+    pub bearer: Option<Zeroizing<String>>,
+    pub setup_attempt: [u8; 32],
+}
+
+pub(super) fn prepare(
+    prepared: Prepared,
+    channel: &Key,
+    deadline: Instant,
+) -> Result<Ready> {
+    let Prepared { config, manifest, checked, local, rpc, arrivals, link, bearer, setup_attempt } = prepared;
     let operator_key = link.as_ref().and_then(|link| link.tls_key);
     let tls = (!checked.loopback || operator_key.is_some())
-        .then(|| {
-            tls::Transport::new(
-                checked.hash,
-                &held.channel,
-                &checked.channel_keys,
-                operator_key,
-            )
-        })
-        .transpose()
-        .map_err(|err| fail(128, err))?;
+        .then(|| tls::Transport::new(checked.hash, channel, &checked.channel_keys, operator_key))
+        .transpose()?;
     let operator = link.map(|link| Operator {
         link,
         tls: tls.as_ref().and_then(|tls| tls.operator.clone()),
     });
-    held.check_endorsed(&config)?;
-    let (network, addr) = network(&config, &manifest, &checked, held, tls)?;
-    let local = config.channel.node_id;
-    let rpc = rpc_from_auth(&config.chain_backend.rpc_addr, &config.chain_backend.auth)
-        .map_err(|err| fail(64, err))?;
-    let workers = Workers::prepare(&manifest, local).map_err(|err| fail(143, err))?;
-    // MAN-36 and WTC-3 require this preflight before the bind. The workers cannot talk to the
-    // backend until claimed.
-    let info = check_backend(&rpc, &manifest.network)?;
-    let script = &checked.vault.script.script_pubkey;
-    let wallet = Arc::new(VaultWallet::new(&checked.wallet, local, script));
-    if let Err(error) = wallet.probe(&rpc) {
-        wallet.warn(&error, |line| log::ERR.say(line));
+    let network = if checked.loopback {
+        Network::Loopback(manifest.nodes.iter().map(|node| {
+            node.transport_endpoints.iter().map(|addr| addr.parse().expect("checked loopback endpoint")).collect()
+        }).collect())
+    } else {
+        Network::Routable {
+            tls: tls.expect("routable transport"),
+            arrivals,
+            bearer,
+        }
+    };
+    let workers = Workers::prepare(&manifest, local, deadline)?;
+    let backend = rpc.clone().until(deadline);
+    let info = check_backend(&backend, Some(&manifest.network))?;
+    let wallet = Arc::new(VaultWallet::new(&checked.wallet, local, &checked.vault.script.script_pubkey));
+    if wallet.probe(&backend).is_err() {
+        wallet_boot_warning();
     }
-    let listener = transport::bind(addr).map_err(|err| fail(121, err))?;
+    if Instant::now() >= deadline {
+        return Err("backend preparation deadline passed".into());
+    }
     let backoff = config
         .pin_attempt_budget
         .backoff_schedule
@@ -384,23 +226,12 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
         pin_backoff: config.pin_attempt_budget.backoff_schedule,
         pin_lockout: config.pin_attempt_budget.lockout_secs,
     };
-    let engine = Engine::new(&limits).map_err(|err| fail(128, err))?;
-    let salt = random().map_err(|err| fail(128, err))?;
-    let latch = Arc::new(AtomicBool::new(locked));
-    if locked {
-        let command = Command {
-            kind: "latch".into(),
-            now: wall(),
-            ..Command::default()
-        };
-        engine.step(&command, true).map_err(|err| fail(123, err))?;
-    }
+    let engine = Engine::new(&limits).map_err(|err| err.to_string())?;
+    let salt = random()?;
     let state = State {
         engine,
-        generation,
-        locked: latch,
+        locked: Arc::new(AtomicBool::new(false)),
         poisoned: Arc::new(AtomicBool::new(false)),
-        unstored: None,
         outbound: BTreeMap::new(),
         candidates: BTreeMap::new(),
         kept: limits.duress_delay.saturating_add(limits.slack).max(3600),
@@ -416,7 +247,7 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
         channel_water: 0,
     };
     Ok(Ready {
-        listener,
+        setup_attempt: hex::encode(setup_attempt),
         rpc,
         startup_height: info.blocks,
         manifest,
@@ -533,11 +364,8 @@ struct Link {
 
 struct State {
     engine: Engine,
-    generation: File,
     locked: Arc<AtomicBool>,
     poisoned: Arc<AtomicBool>,
-    /// Why the Lockdown attribute was not written, until the watchtower prints it.
-    unstored: Option<std::io::Error>,
     outbound: BTreeMap<u16, TcpStream>,
     candidates: BTreeMap<String, Candidate>,
     /// How long a candidate stays after its commitment expires. An Escape window opens before that
@@ -603,7 +431,6 @@ impl State {
         for socket in std::mem::take(&mut self.outbound).into_values() {
             let _ = socket.shutdown(Shutdown::Both);
         }
-        let _ = self.persist_latch();
         let _ = self.engine.step(
             &Command {
                 kind: "poison".into(),
@@ -643,19 +470,9 @@ impl State {
         self.commit(command, latching)
     }
 
-    fn persist_latch(&self) -> std::io::Result<()> {
-        use rustix::fs::{fsetxattr, XattrFlags};
-        #[cfg(test)]
-        drills::before_latch_write();
-        fsetxattr(&self.generation, LOCKDOWN, b"1", XattrFlags::REPLACE)?;
-        self.generation.sync_all()
-    }
-
     fn commit(&mut self, command: &Command, latching: bool) -> Result<Decision> {
         if latching {
             self.locked.store(true, Ordering::Release);
-            // `STO-4`: a failed write leaves the latch in memory. It must not stop the Escape.
-            self.unstored = self.persist_latch().err();
         }
         let decision = self
             .engine
@@ -714,7 +531,7 @@ struct Runtime {
     rpc: BitcoinRpcClient,
     startup_height: u64,
     manifest: Manifest,
-    checked: CheckedManifest,
+    checked: Arc<CheckedManifest>,
     network: Network,
     places: Places,
     operator: Option<Operator>,
@@ -722,6 +539,7 @@ struct Runtime {
     locked: Arc<AtomicBool>,
     /// The deadline driver's last tick, to 10 seconds. Zero before the first.
     heartbeat: AtomicU64,
+    setup_attempt: String,
     /// The cache refresher's packed `ChainSync`.
     sync: AtomicU32,
     /// The descriptor wallet served the published cache.
@@ -2392,9 +2210,9 @@ fn routable_places(manifest: &Manifest, local: u16) -> Places {
     Places::routable(others.map(|node| (node.node_id, &node.transport_endpoints[..])))
 }
 
-fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
+fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, Workers) {
     let Ready {
-        listener,
+        setup_attempt,
         rpc,
         startup_height,
         manifest,
@@ -2430,6 +2248,7 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         poisoned: Arc::clone(&state.poisoned),
         locked: Arc::clone(&state.locked),
         heartbeat: AtomicU64::new(0),
+        setup_attempt,
         sync: AtomicU32::new(ChainSync::default().pack()),
         wallet_serving: AtomicBool::new(false),
         links,
@@ -2446,13 +2265,13 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, TcpListener, Workers) {
         #[cfg(test)]
         behind: AtomicU64::new(0),
     });
-    (runtime, listener, workers)
+    (runtime, workers)
 }
 
-pub(super) fn serve(held: Held, ready: Ready) -> Result<String> {
+pub(super) fn serve(held: Held, ready: Ready, listener: TcpListener) -> Result<String> {
     log::take_panics();
     let _last_words = log::LastWords;
-    let (runtime, listener, workers) = assembled(held, ready);
+    let (runtime, workers) = assembled(held, ready);
     workers.release(&runtime);
     run(runtime, &listener)
 }
@@ -2475,9 +2294,9 @@ fn spawned<T>(name: &str, end: Instant, start: impl Fn() -> std::io::Result<T>) 
 struct Workers(Vec<mpsc::SyncSender<Arc<Runtime>>>);
 
 impl Workers {
-    fn prepare(manifest: &Manifest, local: u16) -> Result<Self> {
+    fn prepare(manifest: &Manifest, local: u16, deadline: Instant) -> Result<Self> {
         let mut workers = Self(Vec::new());
-        let end = Instant::now() + START_PATIENCE;
+        let end = deadline.min(Instant::now() + START_PATIENCE);
         spawned("log", end, log::start)?;
         // A guardian that lacks one of these, the deadline driver above all, must not serve.
         let duties: [(&str, fn(&Runtime)); 5] = [

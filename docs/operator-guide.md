@@ -1,7 +1,7 @@
 # Operator Guide (`btc-policy-rust`)
 
 How to check a backup, watch the guardians of a vault, fund it, pay from it, and what to know about
-its wallet and its Recovery. The [ceremony files](revision-five-ceremony.md) describe how to create a vault,
+its wallet and its Recovery. The [vault setup guide](vault-setup.md) describes how to start a vault,
 and the [transport guide](revision-five-transport.md) how to run its guardians.
 
 Every command takes a vault on mainnet except `test-sign`. All of them are tested on a live chain on regtest only.
@@ -26,6 +26,10 @@ refused. The exit status is 3 as long as one of the next two proofs is missing.
 btc-policy-operator-rs backup challenge --sealed sealed --out challenge.psbt --escape-out escape-challenge.psbt
 btc-policy-operator-rs backup verify copy-of-sealed --cold-proof challenge.psbt --escape-proof escape-challenge.psbt
 ```
+
+Compare the transaction id printed for each proof with the one printed when its corresponding challenge
+was written. A signer may return a proof without the witness script. Verification reconstructs it from
+the sealed descriptor. Return partial signatures without finalizing either proof.
 
 The challenge looks like a Recovery and can move nothing: its input is a random number and no coin, and it pays 546
 sat to the vault. It is good for a day (`--max-age-secs`). A holder signs it as in [step 2 of a
@@ -63,8 +67,9 @@ btc-policy-operator-rs pending --sealed sealed --journal vault.journal
 ```
 
 Guardians on a network answer only a caller that they know. Add `--key coordinator.key`, or `--bearers` with a
-file that only you can read. That file has one line for each guardian: its index, a space, and the 64 digits of
-`bearer_hex` in its configuration. The coordinator credential signs nothing that a guardian could act on here.
+file that only you can read. Use the file that setup wrote with `--read-credential-out`. Each line contains
+a guardian's index, one space and its 64 lowercase hexadecimal digits. The read credential authorizes
+health, pending and event queries.
 
 `--journal` is the authorization record that `spend submit`, `freeze` and `refresh submit` write. For a vault
 that has sent nothing yet, make an empty one: `install -m 600 /dev/null vault.journal`. Without the record,
@@ -77,7 +82,7 @@ that has sent nothing yet, make an empty one: `install -m 600 /dev/null vault.jo
 |---|---|
 | `UNREACHABLE`, `NOT SERVING`, `NO HEARTBEAT`, `HEARTBEAT OLDER THAN` | Count this guardian as lost until it is back. Look at its host and its log |
 | `LOCKED DOWN` | Someone used the second PIN, or a freeze came through. The guardian signs only the Escape. It stays so |
-| `POISONED` | The guardian stopped itself after a fault. Read its log before you start it again |
+| `POISONED` | The guardian stopped itself after a fault. Read its log and count it as lost if the process died |
 | `Automatic Escape is unavailable` | Its Bitcoin Core is behind or scans. The guardian signs, but could not send an Escape now |
 | `VAULT WALLET NOT SERVING` | See "The vault wallet" below. Signing does not depend on it |
 | `DELIVERY FAILING to node` | Look at the link between these two guardians |
@@ -233,7 +238,7 @@ tell everybody who has it: `receive` still prints it.
 
 ### Register the vault on each device
 
-This is for a vault that was sealed with the [option for hardware signers](revision-five-ceremony.md#the-option-for-hardware-signers).
+This is for a vault that was sealed with the [option for hardware signers](vault-setup.md#the-option-for-hardware-signers).
 Only the ceremony can take that option. The user's device and the device of each recovery key register the vault and prove
 that they mean this one. **Do not fund the vault until all four have.**
 
@@ -757,7 +762,7 @@ On signet and regtest the program can sign with a key in a file, so that you can
 hardware signer. **It refuses a mainnet vault, and nothing changes that.**
 
 ```bash
-btc-policy-operator-rs key new --out user.key    # before the ceremony; its pubkey goes in ceremony.json
+btc-policy-operator-rs key new --out user.key    # before setup; give the public key at the setup prompt
 btc-policy-operator-rs test-sign --sealed sealed --key user.key \
   --psbt payment/hot.psbt --psbt payment/escape.psbt
 ```
@@ -806,9 +811,9 @@ tls_pubkey_hex 86c329d533c54843354039bb4806ed65d9ba29b4378b2601758e34ea61c634f9
 credential.hex goes to each guardian over a private channel. tls-seed.hex stays on this machine
 ```
 
-- The ceremony input names the endpoint, a recipient number of your choice, and this key if the endpoint is on a network:
-  `"escape_operator": {"endpoint": "escape-wallet.example:9100", "recipient": 7, "tls_pubkey_hex": "86c3…"}`.
-- Each guardian writes the credential into `credential_hex` of its own configuration before it starts.
+- Setup takes the public endpoint, recipient number and TLS public key for a routable endpoint.
+- Start each guardian with `--escape-credential`. Enter the credential as its second standard-input line after
+  the Bitcoin Core login. Give it directly on the guardian host.
 - `init` never writes over a file. If it failed, remove its folder and run it again.
 
 Then keep this running, with a copy of the sealed folder:

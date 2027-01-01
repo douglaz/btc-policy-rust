@@ -123,15 +123,7 @@ impl Runtime {
         while !self.state.is_poisoned() {
             voice.repeat();
             let pass = catch_unwind(AssertUnwindSafe(|| {
-                let authorized = {
-                    let mut state = self.state();
-                    state.unstored = state.unstored.take().filter(|error| {
-                        !log::ERR.say(format!(
-                            "WARNING: the Lockdown attribute was not stored: {error}"
-                        ))
-                    });
-                    state.authorized.clone()
-                };
+                let authorized = self.state().authorized.clone();
                 let (spends, behind) = tower
                     .pass(&self.rpc, &mut |text| voice.say(text))
                     .map_err(|err| err.to_string())?;
@@ -222,7 +214,7 @@ impl Runtime {
             serving: true,
             locked_down: self.locked.load(Ordering::Acquire),
             last_deadline_tick: (tick > 0).then_some(tick),
-            generation_claimed: true,
+            setup_attempt: self.setup_attempt.clone(),
             vault_wallet_serving: self.wallet_serving.load(Ordering::Acquire),
             vault_chain_sync: Some(ChainSync::unpack(self.sync.load(Ordering::Acquire)).into()),
             peers: matches!(self.network, Network::Routable { .. }).then(|| {

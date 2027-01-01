@@ -20,6 +20,7 @@ use x509_parser::{certificate::X509CertificateParser, nom::Parser, prelude::*};
 use zeroize::Zeroizing;
 
 const CHANNEL: &str = "btc-policy/tls-channel-binding/v0";
+const SETUP: &str = "btc-policy/tls-setup-binding/v0";
 const COORDINATOR: &str = "btc-policy/tls-coordinator-binding/v0";
 const CERTIFICATE_LEN: usize = 324;
 const ED25519_OID: &[u8] = b"\x2b\x65\x70";
@@ -402,6 +403,28 @@ pub fn escape_wallet(seed: &[u8; 32]) -> Result<Arc<ServerConfig>, String> {
     listen(identity_of(seed, None)?)
 }
 
+/// The initial server identity, before a manifest can bind a certificate.
+pub fn setup_listener(seed: &[u8; 32]) -> Result<Arc<ServerConfig>, String> {
+    listen(identity_of(seed, None)?)
+}
+
+/// One coordinator TLS key for the run, with a separate binding for each guardian (WIR-45).
+pub fn setup_coordinator(
+    seed: &[u8; 32],
+    coordinator: &Key,
+    guardian: [u8; 32],
+) -> Result<Arc<ClientConfig>, String> {
+    let proof = coordinator.sign_compact(&digest(SETUP, &guardian, &public_key(seed)?))?;
+    let identity = identity_of(seed, Some(&proof))?;
+    dial(Some(&identity), Arc::new(PinnedTlsKey(guardian)))
+}
+
+pub fn setup_binds(der: &[u8], guardian: &[u8; 32], coordinator: &[u8; 33]) -> bool {
+    binding(der).is_some_and(|(public, proof)| {
+        policy_crypto::rev5::verify_compact(coordinator, &digest(SETUP, guardian, &public), &proof)
+    })
+}
+
 pub struct Transport {
     pub server: Arc<ServerConfig>,
     pub peers: Vec<Arc<ClientConfig>>,
@@ -421,7 +444,7 @@ impl Transport {
             server: listen(identity.clone())?,
             peers: dial_members(Some(&identity), manifest, peers)?,
             operator: operator
-                .map(|key| dial(Some(&identity), Arc::new(PinnedOperator(key))))
+                .map(|key| dial(Some(&identity), Arc::new(PinnedTlsKey(key))))
                 .transpose()?,
         })
     }
@@ -536,11 +559,11 @@ impl ServerCertVerifier for PinnedPeer {
     handshake_signatures!();
 }
 
-/// The escape operator holds no sealed key, so its certificate is pinned by its own TLS key.
+/// A peer whose certificate is pinned by its own TLS key.
 #[derive(Debug)]
-struct PinnedOperator([u8; 32]);
+struct PinnedTlsKey([u8; 32]);
 
-impl ServerCertVerifier for PinnedOperator {
+impl ServerCertVerifier for PinnedTlsKey {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -999,6 +1022,17 @@ mod tests {
             }
         }
         true
+    }
+
+    #[test]
+    fn setup_dial_accepts_only_the_pairing_key() {
+        let seed = [7; 32];
+        let peer = key_of(&seed).unwrap();
+        let key = Key::generate().unwrap();
+        let bound = setup_coordinator(&[5; 32], &key, public_key(&seed).unwrap()).unwrap();
+        assert!(handshake(&[], &[certificate(&peer, None)], bound));
+        let wrong = setup_coordinator(&[5; 32], &key, public_key(&[8; 32]).unwrap()).unwrap();
+        assert!(!handshake(&[], &[certificate(&peer, None)], wrong));
     }
 
     #[test]

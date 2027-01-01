@@ -25,6 +25,7 @@ pub struct EscapeWallet {
 
 /// What a signed challenge shows.
 pub struct Proof {
+    pub txid: String,
     /// When the challenge was made.
     pub made: u64,
     /// The fingerprint of each key that signed.
@@ -120,6 +121,7 @@ impl EscapeWallet {
         let names = self.keys.iter().zip(&signed).filter(|(_, signed)| **signed);
         let names: BTreeSet<_> = names.map(|(key, _)| key.origin.map(hex::encode).unwrap_or_default()).collect();
         Ok(Proof {
+            txid: tx.txid_display_hex(),
             made: tx.locktime.into(),
             signers: names.into_iter().collect(),
             enough: signed.contains(&true) && self.expr.satisfied(&signed),

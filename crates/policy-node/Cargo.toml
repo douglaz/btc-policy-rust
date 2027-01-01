@@ -27,3 +27,4 @@ rustix = { workspace = true, features = ["stdio"] }
 hmac.workspace = true
 sha2.workspace = true
 policy-operator = { path = "../policy-operator" }
+serde.workspace = true

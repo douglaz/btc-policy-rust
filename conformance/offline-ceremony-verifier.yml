@@ -1,5 +1,5 @@
 schema_revision: 5
-spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
+spec_commit: 9dc7cf121dcf1829b84551294344b6a60b8ffabe
 target: btc-policy-operator-rs
 requirements:
   - id: WIR-43
@@ -7,4 +7,4 @@ requirements:
     implementation: crates/policy-operator/src/rev5.rs
     tests:
       - crates/policy-operator/src/rev5.rs
-      - crates/policy-operator/tests/ceremony.rs
+      - crates/policy-operator/tests/setup.rs

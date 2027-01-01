@@ -9,6 +9,7 @@ use crate::status::positive;
 use crate::submit::{read_psbt, Io, Live};
 use policy_btc::escape_proof::EscapeWallet;
 use policy_btc::rev5::hex_bytes;
+use policy_btc::tx::BitcoinTx;
 use policy_crypto::rev5::random;
 use policy_fed::rev5::{CheckedManifest, Manifest, WALLET_POLICY};
 use std::ffi::OsString;
@@ -52,6 +53,7 @@ failure, and says whether the set has a wallet policy file. Two more proofs are 
 
 --expect-generation  the manifest_hash of the vault that you use. Another vault's backup is refused
 
+Compare each proof's transaction id with the one printed when its challenge was written.
 It signs nothing and sends nothing to a guardian.
 
 Exit status: 0 for `backup: verified`, which needs both proofs, or for a challenge that was written, 1 if
@@ -106,9 +108,11 @@ fn challenge(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         Some((path, psbt)) => {
             let written = create_file(&path, &(psbt.to_base64() + "\n"));
             written.map_err(|error| format!("--escape-out cannot be written: {error}"))?;
-            "Escape keys sign the other file, as many as it takes to spend. Give that one to --escape-proof.\n"
+            let txid = BitcoinTx::deserialize_unsigned(&psbt.unsigned_tx_bytes)
+                .map_err(|error| error.to_string())?.txid_display_hex();
+            format!("escape challenge {txid} made at {now}\nEscape keys sign it. Give the proof to --escape-proof.\n")
         }
-        None => "",
+        None => String::new(),
     };
     say(
         io.out,
@@ -177,6 +181,9 @@ fn verify(args: &[OsString], io: &mut Io<'_>) -> Result<bool, Stop> {
         }
     };
     say(io.out, &shown)?;
+    if proof.is_some() || escape.is_some() {
+        say(io.out, "Compare each proof transaction id with its challenge transaction id.\n")?;
+    }
     let whole = proof.is_some() && escape.is_some();
     let end = if whole {
         "backup: verified\n"
@@ -208,7 +215,7 @@ fn cold_proof(checked: &CheckedManifest, path: &Path, now: u64, oldest: u64) -> 
         ));
     }
     let places: Vec<_> = places.iter().map(usize::to_string).collect();
-    Ok(format!("ok: the recovery keys {} signed a challenge that is {age} s old\n", places.join(" and ")))
+    Ok(format!("ok: the recovery keys {} signed a challenge that is {age} s old\ncold proof {}\n", places.join(" and "), tx.txid_display_hex()))
 }
 
 /// Whether the keys that signed an escape challenge of this vault can spend what an Escape pays.
@@ -225,7 +232,7 @@ fn escape_proof(wallet: &EscapeWallet, path: &Path, now: u64, oldest: u64) -> Re
              before you rely on it"
         ));
     }
-    Ok(format!("ok: the escape keys {names} signed a challenge that is {age} s old, and together they can spend\n"))
+    Ok(format!("ok: the escape keys {names} signed a challenge that is {age} s old, and together they can spend\nescape proof {}\n", proof.txid))
 }
 
 /// How old a challenge is, if it is not too old.

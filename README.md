@@ -18,8 +18,9 @@ nix develop --no-update-lock-file --command bash tools/check-all.sh
 Before you publish a change, also run `tools/check-spec-pin.sh`. It needs the network, and it fails when the public
 [specification](https://github.com/douglaz/btc-policy-spec) has rules newer than the ones that `conformance/` names.
 
-The vault guardian is `btc-policy-node-rs --v2`. The [ceremony files](docs/revision-five-ceremony.md)
-and the [transport guide](docs/revision-five-transport.md) describe how to set it up.
+Start each `btc-policy-node-rs --v2` guardian on its own host. Run
+`btc-policy-operator-rs setup` to pair with each guardian, compare the check
+codes and start the vault. Follow the [vault setup guide](docs/vault-setup.md).
 
 `btc-policy-operator-rs backup verify` checks a copy of the sealed folder, and with the challenges of `backup challenge`
 signed by the recovery keys and the escape keys it proves that [the backups can be used](docs/operator-guide.md#1-the-backups-backup-challenge-backup-verify).
@@ -30,8 +31,7 @@ Bitcoin Core's, as the [operator guide](docs/operator-guide.md#3-the-deposit-add
 
 `btc-policy-operator-rs spend plan` and `spend submit` make a payment, with your signer between them. The
 [operator guide](docs/operator-guide.md#5-paying-from-the-vault) says what each output means, and when a payment
-must not be authorized again. A hardware signer can sign for a vault whose ceremony
-[took that option](docs/revision-five-ceremony.md#the-option-for-hardware-signers).
+must not be authorized again. A hardware signer can sign for a vault with a [wallet policy](docs/vault-setup.md#the-option-for-hardware-signers).
 `freeze` stops a payment while the guardians hold it, and `refresh` starts the time locks of old coins again.
 
 `btc-policy-operator-rs status` asks every guardian how it is, and `pending` compares the requests that they
@@ -52,12 +52,10 @@ protected no vault, was last in commit `ae51c71`.
 
 ## Mixed federations
 
-The live Bitcoin Core regtest uses two native Rust and three pure-Lean guardians
-in a 3-of-5 vault. The loopback run checks mixed signing quorums, Duress and
-Lockdown, an Escape sweep, and time-locked cold recovery. The routable run checks
-F74 TLS 1.3, coordinator and member certificate bindings, read credentials, and
-a confirmed spend. See the transport guide for sealed endpoints and how to run
-both profiles.
+The regtest drill sets up three Rust guardians through the coordinator. The
+mixed harness uses two Rust guardians and three guardians from the other
+implementation in a 3-of-5 vault. It requires a build of that implementation
+with coordinator setup support. See the [transport guide](docs/revision-five-transport.md).
 
 ## Architecture
 
@@ -65,7 +63,7 @@ both profiles.
   dust rules, and BIP-143 preimages. The gate audits theorem dependencies and
   independently replays the compiled Lean declarations.
 - **Native Rust** handles Bitcoin Core RPC, PSBT validation, key and PIN custody,
-  persistence, federation transport, ceremony tools, and offline verification.
+  federation transport, vault setup, and offline verification.
   The guardian calls Lean policy transitions through a C11 bridge
   owned by one Rust thread.
 - **Bitcoin Core** supplies chain and mempool observations and validates the
@@ -78,7 +76,7 @@ The transport and transaction paths also have integration tests.
 ## Documentation
 
 - [Revision-five transport and mixed regtest](docs/revision-five-transport.md)
-- [Revision-five ceremony files](docs/revision-five-ceremony.md)
+- [Vault setup](docs/vault-setup.md)
 - [Operator guide](docs/operator-guide.md)
 - [Conformance matrix](docs/conformance-matrix.md)
 - [Formal core](docs/formal-core.md)

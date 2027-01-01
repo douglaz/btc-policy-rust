@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise mixed revision-five guardians over loopback and routable transports.
+# Set up mixed revision-five guardians through the coordinator, then exercise both transports.
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 reference=$(realpath -- "${BTC_POLICY_LEAN_REF_BIN:?set this to the pure-Lean reference build bin directory}")

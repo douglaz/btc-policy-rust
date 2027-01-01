@@ -1,6 +1,9 @@
 """Check a single mixed 3-of-5 federation against Bitcoin Core regtest."""
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+import base64
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -13,7 +16,7 @@ import time
 from types import SimpleNamespace
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 
@@ -25,6 +28,9 @@ import journey as journey
 import kit
 import lifecycle as node
 import tls
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from setup import DURESS as DURESS_PIN, NORMAL, configure, coordinator_key, guardian
 
 
 # These ports are private to the network namespace created by the launcher.
@@ -87,10 +93,72 @@ class Core(journey.Core):
         journey.log(version)
 
 
-def guardian_command(index, _folder, command):
-    if index in RUST_SPAWN:
-        return [RUST / "btc-policy-node-rs", "--v2", *command[1:]]
-    return command
+def point(secret):
+    return ec.derive_private_key(int.from_bytes(secret, "big"), ec.SECP256K1()).public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint
+    )
+
+
+def base58check(payload):
+    payload += hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    value, result = int.from_bytes(payload, "big"), ""
+    while value:
+        value, digit = divmod(value, 58)
+        result = alphabet[digit] + result
+    return "1" * (len(payload) - len(payload.lstrip(b"\0"))) + result
+
+
+def destination(inventory):
+    """A ranged test cosigner and the secret of its first child, for the regtest witness oracle."""
+    root = ceremony.secret(inventory)
+    chain = os.urandom(32)
+    public = point(root)
+    order = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+    child = hmac.new(chain, public + bytes(4), hashlib.sha512).digest()[:32]
+    assert int.from_bytes(child, "big") < order
+    scalar = (int.from_bytes(root, "big") + int.from_bytes(child, "big")) % order
+    assert scalar
+    fingerprint = hashlib.new("ripemd160", hashlib.sha256(public).digest()).hexdigest()[:8]
+    xpub = base58check(bytes.fromhex("043587cf") + bytes(9) + chain + public)
+    return f"wpkh([{fingerprint}]{xpub}/*)", scalar.to_bytes(32, "big")
+
+
+def live_setup(stack, folder, core, inventory, ports, host=None):
+    operator = RUST / "btc-policy-operator-rs"
+    key_path = folder / "coordinator.key"
+    public = coordinator_key(operator, key_path)
+    coordinator = bytes.fromhex(key_path.read_text().strip())
+    user = ceremony.secret(inventory)
+    recovery = [ceremony.secret(inventory) for _ in range(3)]
+    (escape, escape_key), (hot, hot_key) = (destination(inventory) for _ in range(2))
+    nodes = [
+        guardian(
+            stack, (RUST / "btc-policy-node-rs") if index in RUST_SPAWN else (LEAN / "btc-policy-node"),
+            f"{host or '127.0.0.1'}:{port}", core.backend["rpc_addr"], base64.b64decode(core.auth).decode(), index,
+            rust=index in RUST_SPAWN,
+        )
+        for index, port in enumerate(ports)
+    ]
+    spec = {
+        "network": "regtest", "coordinator_auth_pubkey": public, "user_pubkey": point(user).hex(),
+        "recovery_pubkeys": [point(key).hex() for key in recovery], "recovery_timelock": RECOVERY_LOCK,
+        "escape_descriptor": escape, "hot_allowlist": [hot], "policy": kit.POLICY | TIMING,
+        "read_auth": host is not None,
+    }
+    read_path = folder / "read-credentials" if host is not None else None
+    sealed, manifest = configure(operator, key_path, folder / "vault", spec, nodes, read_out=read_path)
+    by_endpoint = {member.endpoint: member for member in nodes}
+    ordered = [by_endpoint[member["transport_endpoints"][0]] for member in manifest["nodes"]]
+    bearers = {
+        int(node): value for node, value in
+        (line.split(" ") for line in read_path.read_text().splitlines())
+    } if read_path is not None else {}
+    return SimpleNamespace(
+        manifest=manifest, sealed=sealed, guardians=ordered, user=user, recovery=recovery,
+        coordinator=coordinator, destinations=(escape_key, hot_key), pins=(NORMAL, DURESS_PIN),
+        bearers=bearers,
+    )
 
 
 @contextmanager
@@ -260,16 +328,11 @@ def route_checks(port):
 
 
 def loopback(core, inventory):
-    with node.stopping_guardians():
-        folder = ROOT / "ceremony"
+    with ExitStack() as stack:
+        folder = ROOT / "loopback"
         folder.mkdir(mode=0o700)
         ports = [node.port() for _ in range(5)]
-        vault = kit.ceremony(
-            folder, LEAN / "btc-policy-node", RUST / "btc-policy-operator-rs", inventory,
-            ports=ports, backends=[core.backend["rpc_addr"]] * 5, recovery_lock=RECOVERY_LOCK,
-            policy=kit.POLICY | TIMING, secrets_for=lambda _: {"auth": core.auth},
-            inside=guardian_command,
-        )
+        vault = live_setup(stack, folder, core, inventory, ports)
         kit.run([LEAN / "btc-policy-verify", "verify", vault.sealed])
         # These Rust commands initialize the Lean artifact bridge in their own process.
         env = os.environ | {"LEAN_ABORT_ON_PANIC": "1"}
@@ -289,8 +352,6 @@ def loopback(core, inventory):
         core.mine()
         assert all(core.confirmed(coin[0]) for coin in coins)
         journey.log("Confirmed three deposits " + " ".join(f"{txid}:{out}" for txid, out, _ in coins))
-        for guardian, config in zip(vault.guardians, vault.configs, strict=True):
-            guardian.start(config)
         journey.health(ports, False)
         chain_sync(ports, rust)
         for index in rust:
@@ -316,15 +377,8 @@ def routable(core, inventory):
     folder = ROOT / "routable"
     folder.mkdir(mode=0o700)
     ports = [node.port() for _ in range(5)]
-    bearer = ceremony.secret(inventory).hex()
-    with node.stopping_guardians():
-        vault = kit.ceremony(
-            folder, LEAN / "btc-policy-node", LEAN / "btc-policy-operator", inventory,
-            ports=ports, backends=[core.backend["rpc_addr"]] * 5, hosts=(host,) * 5,
-            recovery_lock=RECOVERY_LOCK, policy=kit.POLICY | TIMING,
-            secrets_for=lambda _: {"auth": core.auth, "bearer_hex": bearer},
-            inside=guardian_command,
-        )
+    with ExitStack() as stack:
+        vault = live_setup(stack, folder, core, inventory, ports, host)
         ports = [ports[g.spawn_index] for g in vault.guardians]
         initiator = next(index for index, g in enumerate(vault.guardians) if g.spawn_index in RUST_SPAWN)
         mh = vault.manifest["manifest_hash"]
@@ -338,8 +392,6 @@ def routable(core, inventory):
 
         coin = core.fund(vault, 80_000_000)
         core.mine()
-        for guardian, config in zip(vault.guardians, vault.configs, strict=True):
-            guardian.start(config)
         for index in range(5):
             with closing(connect(index)) as connection:
                 connection.connect()
@@ -349,6 +401,7 @@ def routable(core, inventory):
                 }
             assert tls.exchange(connect(index), "GET", "/pending") == (200, b'{"pending":[]}')
         assert tls.exchange(connect(initiator, stranger), "GET", "/healthz") == (401, b"")
+        bearer = vault.bearers[initiator]
         auth = {"Authorization": f"Bearer {bearer}"}
         assert tls.exchange(connect(initiator, stranger), "GET", "/pending", headers=auth)[0] == 200
         address = (host, ports[initiator])

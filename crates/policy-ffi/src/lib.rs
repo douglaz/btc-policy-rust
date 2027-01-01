@@ -1,9 +1,9 @@
 //! Safe Rust wrapper around the Lean 4 kernel (`PolicyCore` + `BtcCodec`).
 //!
 //! All Lean runtime calls execute on one dedicated OS owner thread (`OnceLock` + `mpsc::sync_channel`),
-//! enforcing `LEAN_ABORT_ON_PANIC=1`. Raw PINs and private keys never cross this boundary. The two
-//! other uses of unsafe code are `locked`, the memory that holds the guardian's secrets, and `apart`, which
-//! starts a program in a session of its own.
+//! enforcing `LEAN_ABORT_ON_PANIC=1`. Raw PINs and private keys never cross this boundary. The other uses
+//! of unsafe code are locked secret pages, erasure of temporary setup allocations, and starting
+//! a program in its own session.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -220,4 +220,5 @@ pub fn bip143_digest(
 
 pub mod apart;
 pub mod locked;
+pub mod setup_memory;
 pub mod rev5;

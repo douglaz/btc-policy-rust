@@ -4,11 +4,13 @@ use policy_btc::chain::{ChainSync, SyncState};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Health {
     pub serving: bool,
     pub locked_down: bool,
     pub last_deadline_tick: Option<u64>,
-    pub generation_claimed: bool,
+    #[serde(deserialize_with = "attempt")]
+    pub setup_attempt: String,
     pub vault_wallet_serving: bool,
     /// Absent from a guardian that does not report it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -16,6 +18,12 @@ pub struct Health {
     /// Present under the routable form only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<Vec<PeerRow>>,
+}
+
+fn attempt<'de, D: serde::Deserializer<'de>>(source: D) -> Result<String, D::Error> {
+    let value = String::deserialize(source)?;
+    policy_btc::rev5::hex_bytes::<32>(&value).map_err(serde::de::Error::custom)?;
+    Ok(value)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +74,7 @@ mod tests {
     /// Both published fixtures of `API-19`, and the report of a guardian without the new member.
     #[test]
     fn the_health_fixtures_survive_a_round_trip() {
-        let head = r#"{"serving":true,"locked_down":false,"last_deadline_tick":1757456400,"generation_claimed":true,"vault_wallet_serving":true"#;
+        let head = r#"{"serving":true,"locked_down":false,"last_deadline_tick":1757456400,"setup_attempt":"ea0092a24c0a9e9940082122aa2bd91b1b46d683838fbaea3d8c230b5c56a34b","vault_wallet_serving":true"#;
         let sync = r#","vault_chain_sync":{"state":"ready","percent":null,"automatic_escape_chain_ready":true}"#;
         let peers = r#","peers":[{"member":1,"ok":true,"failing_since":null},{"member":2,"ok":false,"failing_since":1757456380}]"#;
         for tail in ["", sync, &format!("{sync}{peers}")] {

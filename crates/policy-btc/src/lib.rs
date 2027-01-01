@@ -287,6 +287,7 @@ pub struct BitcoinRpcClient {
     wallet_path: String,
     login: Login,
     timeout: Duration,
+    until: Option<Instant>,
     operator_framing: bool,
     /// The raw bytes of every complete reply so far, for the budget of a composition (`OPR-84`).
     received: Arc<AtomicU64>,
@@ -313,6 +314,7 @@ impl BitcoinRpcClient {
             wallet_path,
             login: Login::Held(basic(&line)),
             timeout: QUICK_CALL,
+            until: None,
             operator_framing: false,
             received: Arc::default(),
         }
@@ -331,6 +333,7 @@ impl BitcoinRpcClient {
             wallet_path: "/".into(),
             login: Login::Cookie(cookie),
             timeout: QUICK_CALL,
+            until: None,
             operator_framing: false,
             received: Arc::default(),
         })
@@ -344,6 +347,7 @@ impl BitcoinRpcClient {
             wallet_path: "/".into(),
             login: Login::Cookie(cookie.into()),
             timeout: QUICK_CALL,
+            until: None,
             operator_framing: true,
             received: Arc::default(),
         }
@@ -366,6 +370,12 @@ impl BitcoinRpcClient {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Give a series of quick calls one outer deadline, without extending any call's own bound.
+    pub fn until(mut self, deadline: Instant) -> Self {
+        self.until = Some(deadline);
         self
     }
 
@@ -490,6 +500,7 @@ impl BitcoinRpcClient {
     /// Connect under the deadline that the quick exchange goes on to use.
     fn connect(&self) -> Result<Timed, BtcError> {
         let deadline = Instant::now() + self.timeout;
+        let deadline = self.until.map_or(deadline, |until| until.min(deadline));
         let failed = |e: &dyn std::fmt::Display| {
             BtcError::Network(format!("connect {}: {e}", self.host_port))
         };

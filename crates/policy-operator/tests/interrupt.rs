@@ -3,16 +3,14 @@
 use policy_btc::rev5::{vault_descriptor, Vault};
 use policy_btc::tx::{BitcoinTx, TxInput};
 use policy_crypto::rev5::Key;
-use policy_fed::rev5::Manifest;
 use policy_ffi::TxOut;
-use policy_operator::rev5::{assemble, seal};
+mod support;
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -156,27 +154,14 @@ fn a_sweep_is_interrupted_with_a_word_until_its_scan_has_ended() {
     secret("cookie", "user:pass");
     let mut members = [(); 3].map(|()| Key::generate().unwrap());
     members.sort_by_key(Key::public_key);
-    let mut spec: Value = serde_json::from_str(include_str!("data/ceremony.json")).unwrap();
-    spec.as_object_mut().unwrap().remove("escape_operator");
-    spec["network"] = json!("regtest");
+    let mut spec = support::sample();
     spec["user_pubkey"] = json!(point(&user));
     spec["coordinator_auth_pubkey"] = json!(point(&coordinator));
-    spec["read_auth"] = json!(false);
-    spec["policy"]["max_derivation_index"] = json!(1);
-    spec["guardians"] = (9001..).zip(&members).map(|(port, key)| {
-        json!({"signing_pubkey": point(key), "channel_pubkey": point(&key.channel_key().unwrap()),
-            "endpoints": [format!("127.0.0.1:{port}")], "chain_backend": "127.0.0.1:18443"})
+    let guardians = (9001..).zip(&members).map(|(port, key)| {
+        (support::bundle(key, None), vec![format!("127.0.0.1:{port}")])
     }).collect();
-    std::fs::write(path("input"), spec.to_string()).unwrap();
-    let vault = folder.join("vault");
-    assemble(Path::new(&path("input")), &vault, false, |_| Ok(())).unwrap();
-    let manifest = std::fs::read_to_string(vault.join("manifest.json")).unwrap();
-    let manifest: Manifest = serde_json::from_str(&manifest).unwrap();
-    for (node, key) in manifest.nodes.iter().zip(&members) {
-        let signature = key.sign(&manifest.endorsement_digest(node).unwrap()).unwrap();
-        std::fs::write(vault.join(format!("endorsement-{}.txt", node.node_id)), hex::encode(signature)).unwrap();
-    }
-    seal(&vault, false).unwrap();
+    let vault = folder.join("vault/sealed");
+    let manifest = support::sealed(&vault, &spec, guardians, &members.iter().collect::<Vec<_>>()).unwrap();
     let mut input = TxInput::from_display_txid_hex(&"01".repeat(32), 0, 0).unwrap();
     input.witness = vec![vec![1; 40]];
     let output = TxOut {

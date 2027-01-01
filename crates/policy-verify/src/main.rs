@@ -21,6 +21,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let path = std::path::Path::new(&args[1]);
             let manifest = if mode == "ceremony-v2" {
                 let manifest = policy_fed::rev5::read_ceremony(path)?;
+                let config = policy_fed::rev5::read_artifact(path, "configuration.toml")?;
+                policy_fed::rev5::check_configuration(&config, &manifest, true)
+                    .map_err(|reason| format!("configuration.toml: {reason}"))?;
                 policy_fed::rev5::verify_policy(path, &manifest)?;
                 manifest
             } else {

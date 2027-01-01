@@ -4,7 +4,8 @@ mod manifest;
 mod object;
 pub mod operator;
 pub mod socket;
-mod template;
+pub mod setup;
+mod configuration;
 pub mod tls;
 mod validate;
 mod wallet_policy;
@@ -13,7 +14,7 @@ pub mod wire;
 pub use artifact::*;
 pub use health::*;
 pub use manifest::*;
-pub use template::check_template;
+pub use configuration::check_configuration;
 pub use validate::validate_request;
 pub use wallet_policy::*;
 

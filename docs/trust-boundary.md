@@ -55,18 +55,22 @@ end-to-end operation includes the following components.
   validation. The Rust runtime uses these observations when asking Lean to
   authorize release.
 - The operating system, random number generator, file permissions, and guardian
-  operator. A configuration generation is single-use and
-  signing keys are per enrollment.
+  operator. Each guardian has one start and holds its keys, configuration and
+  Lockdown latch for the life of its process. The deployment requires volatile
+  storage and a reboot leaves the guardian unable to rejoin.
 
 ## Memory that is locked
 
 The signing key, the channel key and the two PIN slots are each written straight into a page of their
 own, which was locked against paging and left out of a dump before. A guardian that cannot lock a
-page ends its ceremony with status 128 and publishes nothing. It needs 12 KiB of the memory-lock limit
-(`ulimit -l`, or `LimitMEMLOCK` of a service). Each page is wiped before it is given back.
+page for a key ends before showing a pairing code. PIN-slot allocation is
+checked during preparation. Setup also uses locked pages for the host input,
+coordinator PIN entry and the serialized preparation request. Allow these
+pages under the memory-lock limit (`ulimit -l` or `LimitMEMLOCK`). Every
+locked page is wiped before it is given back.
 
 The parent secret that a guardian draws and the first step's child of it have such pages too, until the signing
-key is derived. Both are gone before the bundle is printed. This hides nothing from somebody who takes the signing
+key is derived. Both are gone before the guardian shows its pairing code. This hides nothing from somebody who takes the signing
 key: the parent public key is public, and with it the parent secret can be computed.
 
 A signature or a PIN check copies its secret to the stack for as long as it takes. That stack is not
@@ -77,9 +81,10 @@ These are **not** locked:
 
 - request bodies and the queue of relayed requests, which hold PINs. They are wiped after use, and
   so is the read buffer in front of a body;
-- the PINs while the ceremony hashes them, and the Argon2 matrix, 64 MiB for each hash. Both are wiped;
-- the buffers of the TLS library and of the kernel's sockets, which can hold a request with its PIN.
-  The guardian does not wipe these;
+- the decoded PINs while the guardian prepares, and the Argon2 matrix, 64 MiB for each hash. Both are wiped;
+- the TLS and kernel socket buffers. During setup the programs erase allocations
+  that the TLS library frees on the exchange thread. The kernel owns its socket
+  buffers. Serving traffic uses the regular transport buffers;
 - the Ed25519 key of the guardian's certificate, which each start draws anew and the channel key
   signs, the read credential, and the credentials of the backend and of the escape operator.
 

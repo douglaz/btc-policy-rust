@@ -13,6 +13,9 @@ pub mod backup;
 pub mod delivery;
 pub mod escape_wallet;
 pub mod funding;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod fixture;
 mod guardian;
 mod independence;
 mod notice;
@@ -23,6 +26,7 @@ pub mod refresh;
 pub mod retire;
 pub mod rev5;
 pub mod rotate;
+pub mod setup;
 pub mod sign;
 pub mod spend;
 pub mod status;

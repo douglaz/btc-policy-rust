@@ -380,6 +380,18 @@ impl Expr {
         }
     }
 
+    fn relative_locks(&self, waits: &mut Vec<u32>) {
+        match self {
+            Self::Older(lock) => waits.push(*lock),
+            Self::Verify(body) | Self::Wsh(body) | Self::Sh(body) => body.relative_locks(waits),
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.relative_locks(waits);
+                right.relative_locks(waits);
+            }
+            _ => {}
+        }
+    }
+
     fn output(&self) -> bool {
         match self {
             Self::Pk(_) | Self::Pkh(_) | Self::Wpkh(_) => true,
@@ -533,6 +545,13 @@ pub(crate) fn parse(text: &str, mainnet: bool) -> Result<(Expr, Vec<Key>, usize,
 
 pub fn canonical_destination(text: &str, mainnet: bool) -> Result<String, String> {
     parse(text, mainnet).map(|(_, _, _, canonical)| canonical)
+}
+
+/// Each relative lock, in descriptor order (MAN-29).
+pub fn relative_locks(text: &str, mainnet: bool) -> Result<Vec<u32>, String> {
+    let mut waits = Vec::new();
+    parse(text, mainnet)?.0.relative_locks(&mut waits);
+    Ok(waits)
 }
 
 /// Whether every way to spend a destination needs a time lock.

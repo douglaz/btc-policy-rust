@@ -1,10 +1,9 @@
-//! What `ceremony assemble` tells the Operator about the vault (`MAN-26`, `MAN-29`), and the one
+//! What `setup` tells the Operator about the vault (`MAN-26`, `MAN-29`), and the one
 //! question that it asks before it writes anything (`OPR-78`, `OPR-79`).
 
 use crate::recover::hundredths;
 use crate::terminal::typed;
 use policy_fed::rev5::GuardianConfig;
-use std::fs::File;
 use std::io::Write;
 use std::os::fd::BorrowedFd;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -71,7 +70,7 @@ impl Timelock {
     }
 
     /// Show the lock and take the confirmation.
-    pub fn ask(&self, input: BorrowedFd<'_>, err: &mut File) -> Result<(), String> {
+    pub fn ask(&self, input: BorrowedFd<'_>, err: &mut dyn Write) -> Result<(), String> {
         let warning = if self.short() {
             "WARNING: this is below the default of 180.00 days. Once it is over, two recovery keys move the coins alone.\n"
         } else {
@@ -79,6 +78,7 @@ impl Timelock {
         };
         let question = format!("{}{warning}Type {} to confirm:\n", self.describe(), self.answer());
         err.write_all(question.as_bytes())
+            .and_then(|()| err.flush())
             .map_err(|error| format!("the question cannot be shown: {error}"))?;
         if typed(input, &self.answer()) {
             Ok(())
@@ -102,22 +102,24 @@ impl Timelock {
     }
 }
 
-/// The rest of what `MAN-29` has the assembly say. `config` is any node's, since these values are one.
+pub(crate) const ESCAPE_WARNING: &str =
+    "WARNING: an escape wallet that shares a seed with another key of this vault turns duress into theft. \
+     It has to be a multisig, with its keys made and kept apart from every other key, each in a different \
+     place and none at home. No single key may be able to spend from it, and every way to spend from it has to \
+     wait for a relative lock of at least 2016 blocks, about fourteen days (less is allowed on a test \
+     network): a coercer who holds you can have whatever you can reach, and the lock gives help the time to come. This program does not check that.\n";
+
+/// Explain both waits and the conditions under which the duress schedule can shorten.
 pub(crate) fn advice(config: &GuardianConfig) -> String {
     let (delay, epsilon) = (config.duress_delay_secs, config.epsilon());
     let hold = config.hold_secs;
     let floor = delay.min(hold.saturating_sub(epsilon));
     let clock = |secs: u64| format!("{} h {:02} min", secs / 3_600, secs / 60 % 60);
     format!(
-        "WARNING: an escape wallet that shares a seed with another key of this vault turns duress into theft. \
-         It has to be a multisig, with its keys made and kept apart from every other key, each in a different \
-         place and none at home. No single key may be able to spend from it, and every way to spend from it has to \
-         wait for a relative lock of at least 2016 blocks, about fourteen days (less is allowed on a test \
-         network): a coercer who holds you can have whatever you can reach, and the lock gives help the time to come. This program does not check that.\n\
-         hold_secs {hold} ({}) is how long every Hot spend waits. duress_delay_secs {delay} ({}) is how long \
+        "hold_secs {hold} ({}) is how long every Hot spend waits. duress_delay_secs {delay} ({}) is how long \
          the vault is set to stay quiet after a Duress PIN. Contacts who watch the escape wallet learn of coins that \
          arrive there. No sweep is sent before the quiet time is over, and nobody is told when the Duress PIN is \
-         used. So help comes only after that, and only if the sweep goes through. The ceremony input can set each of the two.\n\
+         used. So help comes only after that, and only if the sweep goes through. The setup input can set each of the two.\n\
          duress_delay_secs {delay} is a ceiling and not a guarantee. A Hot spend that was accepted before the \
          first Duress PIN, was not broadcast, and whose fire window is still open when the guardian arms, brings \
          Lockdown forward to its fire time less epsilon_secs ({epsilon}), or to that moment if this is past. It \

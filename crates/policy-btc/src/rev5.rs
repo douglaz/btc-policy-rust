@@ -154,7 +154,7 @@ fn total(outputs: &[TxOut]) -> u128 {
 }
 
 pub use crate::destination::{
-    always_locked, canonical_destination, destination, first_script, key_trails, Destination, KeyTrail, Place,
+    always_locked, canonical_destination, destination, first_script, key_trails, relative_locks, Destination, KeyTrail, Place,
 };
 
 /// One failing input or output of the check that refused a transaction.
@@ -650,21 +650,6 @@ pub fn display_prev(input: &TxInput) -> String {
     let mut bytes = input.prev_txid_le;
     bytes.reverse();
     hex::encode(bytes)
-}
-
-pub fn rpc_from_auth(endpoint: &str, auth: &str) -> Result<BitcoinRpcClient, String> {
-    let raw = zeroize::Zeroizing::new(
-        STANDARD
-            .decode(auth)
-            .map_err(|_| "invalid RPC authentication")?,
-    );
-    let (user, password) = std::str::from_utf8(&raw)
-        .ok()
-        .and_then(|value| value.split_once(':'))
-        .ok_or("invalid RPC authentication")?;
-    Ok(BitcoinRpcClient::with_credentials(
-        endpoint, user, password, None,
-    ))
 }
 
 pub fn error(message: &str) -> BtcError {

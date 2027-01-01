@@ -582,6 +582,7 @@ dependencies = [
  "policy-operator",
  "rustix",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "socket2",
@@ -605,6 +606,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "socket2",
+ "subtle",
  "zeroize",
 ]
 

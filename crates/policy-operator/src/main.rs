@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[global_allocator]
+static ALLOCATOR: policy_ffi::setup_memory::SetupAllocator = policy_ffi::setup_memory::SetupAllocator;
+
+
 use policy_operator::backup;
 use policy_operator::delivery::Monotonic;
 use policy_operator::escape_wallet;
@@ -12,7 +16,7 @@ use policy_operator::sign;
 use policy_operator::spend;
 use policy_operator::status;
 use policy_operator::submit::Io;
-use policy_operator::timelock::Timelock;
+use policy_operator::setup;
 use policy_operator::watch;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -32,7 +36,7 @@ fn exit_on_interrupt(at: Arc<Mutex<At>>, written: &'static str) -> std::io::Resu
                 let _ = signal_hook::low_level::emulate_default_handler(signal);
             }
             let left = match at {
-                At::Writing => written,
+                At::Writing | At::Publishing => written,
                 _ => "the command did not finish, nothing was written or sent",
             };
             let mut text = format!("interrupted: {left}\n");
@@ -53,8 +57,7 @@ fn usage() -> String {
         "Usage: btc-policy-operator-rs <command> [args...]\n\
          Commands:\n  \
            key new --out FILE\n  \
-           ceremony assemble --spec FILE --out DIR [--allow-shared-parent]\n  \
-           ceremony seal --assembly DIR [--allow-shared-parent]\n  \
+           setup --key COORD_KEY --out NEW_DIR [--input FILE] (see setup --help)\n  \
            backup challenge | backup verify DIR (see backup --help)\n  \
            escape-wallet init | escape-wallet serve (see escape-wallet --help)\n  \
            receive --sealed DIR (see receive --help)\n  \
@@ -77,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let name = raw.first().and_then(|name| name.to_str()).unwrap_or_default();
     let ours = [
         "receive", "balance", "backup", "recover", "spend", "freeze", "refresh", "status", "pending", "watch", "test-sign",
-        "escape-wallet", "retire", "rotate",
+        "escape-wallet", "retire", "rotate", "setup",
     ];
     if ours.contains(&name) {
         // The dust check needs it, and nobody should have to know that in an emergency.
@@ -87,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // no handler (`OPR-51`). `rotate sweep` has one until its scan has ended. What the others of these hold is
         // a key or a read credential.
         let sweeps = name == "rotate" && raw.get(1).is_some_and(|arg| arg == "sweep");
-        let holds = ["freeze", "status", "pending", "watch", "test-sign", "escape-wallet"].contains(&name)
+        let holds = ["freeze", "status", "pending", "watch", "test-sign", "escape-wallet", "setup"].contains(&name)
             || sweeps
             || raw.get(1).is_some_and(|arg| arg == "submit");
         if holds {
@@ -130,6 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 match name {
                     "backup" => backup::backup(args, &mut io),
+                    "setup" => setup::setup(args, &mut io),
                     "escape-wallet" => escape_wallet::escape_wallet(args, &mut io),
                     "spend" => spend::spend(args, &mut io),
                     "refresh" => refresh::refresh(args, &mut io),
@@ -158,21 +162,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(tell(std::io::stdout().as_fd(), &usage())?);
     }
     use std::path::Path;
-    // The flag may stand anywhere, once.
-    let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let flag = words.iter().position(|word| *word == "--allow-shared-parent");
-    let shared = flag.filter(|_| words[0] == "ceremony").map(|at| words.remove(at)).is_some();
-    match words.as_slice() {
-        ["key", "new", "--out", path] => return Ok(policy_operator::rev5::key_new(Path::new(path))?),
-        ["ceremony", "assemble", "--spec", spec, "--out", path] => {
-            let (input, mut err) = (std::io::stdin(), File::from(std::io::stderr().as_fd().try_clone_to_owned()?));
-            let ask = |lock: &Timelock| lock.ask(input.as_fd(), &mut err);
-            return Ok(policy_operator::rev5::assemble(Path::new(spec), Path::new(path), shared, ask)?);
-        }
-        ["ceremony", "seal", "--assembly", path] => {
-            return Ok(policy_operator::rev5::seal(Path::new(path), shared)?);
-        }
-        _ => {}
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let ["key", "new", "--out", path] = words.as_slice() {
+        use rustix::process::{set_dumpable_behavior, DumpableBehavior};
+        set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+        return Ok(policy_operator::rev5::key_new(Path::new(path))?);
     }
     // The name is not repeated: it may hold anything.
     tell(std::io::stderr().as_fd(), &format!("unknown command or wrong arguments\n{}", usage()))?;

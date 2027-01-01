@@ -10,9 +10,10 @@ Bitcoin mainnet.
   the audited theorems, and their premises. The C11 bridge hands each transition
   to one FFI owner thread. Lean receives discrete PIN verdicts.
 - Guardian keys and PIN verifiers are held in locked memory. Other secrets are not, so
-  [swap and hibernation stay off](docs/trust-boundary.md#memory-that-is-locked). The guardian uses a single-use
-  configuration generation and refuses to resume a used generation. It keeps no log of
-  its decisions.
+  [swap and hibernation stay off](docs/trust-boundary.md#memory-that-is-locked).
+  Each guardian accepts one start through the coordinator. Its configuration,
+  signing keys and Lockdown latch live only in that process. Keep pairing codes
+  private and compare the check code on every guardian before entering either PIN.
 - Revision-five routable links use TLS 1.3 with manifest-bound roles. See the
   [transport guide](docs/revision-five-transport.md) for access rules.
 - The silence theorems cover discrete Lean observations under their premises.

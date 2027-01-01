@@ -3,7 +3,15 @@
 Rust and pure-Lean guardians can share a Protocol v2 revision-5 federation. Use
 one endpoint form throughout the manifest. Loopback uses plaintext HTTP.
 Routable federations use the F74 TLS 1.3 wire profile for guardian requests
-and peer deliveries. Finalize and seal the endpoints before starting guardians.
+and peer deliveries. The guardian binds its port before [setup](vault-setup.md) and keeps it
+when it starts serving.
+
+During setup, the same port uses TLS 1.3 even on loopback. The four setup
+requests pair the guardian, endorse its configuration, prepare it with the
+PINs, and start it. A pairing code pins the guardian's temporary TLS key.
+Each coordinator certificate binds its authentication key to this guardian's
+TLS key. On start the setup routes close permanently and routable serving uses
+a fresh TLS identity.
 
 Each guardian creates an in-memory Ed25519 key at startup. Its 324-byte
 self-signed certificate carries a low-S secp256k1 signature over the sealed
@@ -32,13 +40,9 @@ The read credential authorizes reads only. A write request that carries it is
 closed without an HTTP response, as is a write from a caller without the
 required certificate. Any other `Authorization` value on a write is ignored.
 Unauthorized
-reads return an empty HTTP 401 response. Configure the optional read credential
-on the guardian only.
-
-```toml
-[read_auth]
-bearer_hex = "<64 lowercase hexadecimal characters>"
-```
+reads return an empty HTTP 401 response. On a routable vault, setup can
+provision one read credential per guardian and write them to the operator's
+owner-only read file.
 
 Present it in the `Authorization: Bearer <bearer_hex>` header. A caller
 without a certificate can use this header for reads.
@@ -108,36 +112,25 @@ guardian had accepted before can then be sent.
 
 ## Chain backend
 
-A start exits 120 with `backend check failed` unless the guardian's own Bitcoin
-Core answers and reports the chain the manifest seals. On `signet` it must also
-report the BIP-325 challenge of the public default signet, in either letter case.
-A missing challenge or a custom signet is refused. The start then refuses, in this
-order, and says what to do:
+Before showing its pairing code, the guardian checks that Bitcoin Core is
+out of initial block download, has a synced transaction index, and reports an
+incremental relay fee at or below 1,000 sat/kvB. During preparation it first
+checks that Core reports the sealed chain, then checks those prerequisites
+again. Signet requires the default public BIP-325 challenge. A challenge on
+another chain, a custom signet or a missing signet challenge is refused.
 
-- a Bitcoin Core in initial block download;
-- one without a transaction index (`txindex=1`), or whose index is not synced;
-- one whose incremental relay fee (`incrementalrelayfee`) is above 1000 sat/kvB.
-
-These checks run once. The guardian then waits for a corrected start.
-
-The start then probes the vault wallet described below, before it binds its port. The
-probe **creates that wallet if it is missing**, still empty, so a start that is refused
-later can leave one behind. A wallet that cannot be used costs a warning, not the start.
-
-`--start` allows up to one minute to reserve all required workers, plus up to six
-minutes for these checks: three calls for the backend and up to three for the wallet,
-with one minute each. The workers wait for the generation claim. A worker shortage or a
-refused claim leaves the ceremony open for another start. Once the generation is
-claimed, the guardian finishes setup before reporting that it has reached the serving
-point.
+Preparation reserves the required workers and probes the watch-only vault
+wallet. Probing can create that empty wallet on Bitcoin Core. Unavailable
+wallet support makes the guardian use scans and report a warning. A refused
+preparation leaves the setup listener available for a corrected request.
+Preparation has a 240-second deadline. Its workers begin when the matching
+start arrives.
 
 The guardian serves at once and reads the vault's coins in the background with a
 full UTXO-set scan, which can take hours on a public chain. Until that scan has
 finished, **Automatic Escape does not work on this guardian**. Lockdown still
-comes on time. Its in-memory latch becomes visible before the guardian writes the
-Lockdown attribute of its configuration file. If that write fails, the guardian
-stays in Lockdown, its Escape goes on, and the watchtower prints a warning on its
-next pass. The guardian keeps no log of its decisions. The guardian prints a warning at the start and whenever the state
+comes on time. The Lockdown latch lives in the guardian's memory for the life of the process.
+The guardian keeps no decision log. The guardian prints a warning at the start and whenever the state
 below changes.
 
 - A scan has no time limit, and blocks that arrive meanwhile are read afterwards.
@@ -200,6 +193,7 @@ any other work hangs.
 
 | Member | Meaning |
 | --- | --- |
+| `setup_attempt` | Hash of the attempt that started this guardian. Fixed for this process |
 | `locked_down` | Lockdown is latched |
 | `last_deadline_tick` | Last second, in steps of 10, at which the Lockdown deadline was checked. If it stops, the guardian has failed closed |
 | `vault_wallet_serving` | The vault wallet served the current coins. False while they come from a full scan or a walk of new blocks, or are unknown |
@@ -268,10 +262,9 @@ its window.
 ## Escape operator
 
 A guardian can hand an Escape that pays less than the current relay fee to an
-escape operator, who can attach a fee-paying child. The table is optional and
-stays on the guardian. On mainnet a guardian with the table does not start. Every guardian signs an Escape that pays the sealed
-`escape_feerate_floor`, with the table or without it, so one guardian that holds
-the table can export with the signatures of others that do not.
+escape operator, who can attach a fee-paying child. The public table is optional
+and shared by all the guardians of a test vault. Each guardian gets the
+credential on its own standard input when it launches.
 
 Bitcoin Core's answer for the finalized Escape comes first. If Core accepts it,
 the guardian broadcasts it. If Core refuses it for its fee, and the fee is below
@@ -281,7 +274,6 @@ case nothing leaves, and the guardian asks again on its next pass.
 ```toml
 [escape_operator]
 recipient = 1
-credential_hex = "<64 lowercase hexadecimal characters>"
 endpoint = "<loopback endpoint with port>"
 ```
 
@@ -304,13 +296,13 @@ The mixed regtest exercises two Rust and three pure-Lean guardians in each
 endpoint form. The routable run checks TLS negotiation, certificate bindings,
 route admission, and a confirmed spend relayed through the mixed federation.
 
-Use the built binaries from a separate checkout of the Protocol v2 revision-five
-Lean reference at `3ec87f3` or later. The harness also uses that checkout's
+Use a build of the other implementation that supports coordinator setup. The
+harness also uses that checkout's
 `tests/node` fixtures and Nix development environment. On Linux with user
 namespaces enabled, run both profiles from this repository:
 
 ```sh
-export BTC_POLICY_LEAN_REF_BIN="$(realpath ../btc-policy-lean/.lake/build/bin)"
+export BTC_POLICY_LEAN_REF_BIN=/path/to/reference/bin
 nix develop --no-update-lock-file --command bash tests/regtest/mixed_federation.sh
 ```
 

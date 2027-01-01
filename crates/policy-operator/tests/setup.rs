@@ -1,0 +1,833 @@
+//! The setup input, published configuration, and verification of the sealed set.
+
+#[path = "../src/independence.rs"]
+mod independence;
+mod support;
+
+use policy_btc::account::Account;
+use policy_btc::descriptor::{base58check_decode, base58check_encode};
+use policy_btc::rev5::Vault;
+use policy_crypto::{
+    rev5::{child_mac, random, Key},
+    sha256,
+};
+use policy_fed::rev5::{
+    read_ceremony, read_policy, setup, verify_policy, GuardianConfig, WALLET_POLICY,
+};
+use policy_operator::funding::deposit_address;
+use policy_operator::rev5::check_backup;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+struct Fixture {
+    root: PathBuf,
+    spec: Value,
+    members: Vec<(Key, Option<[u8; 33]>)>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "setup-artifact-{}",
+            hex::encode(random::<8>().unwrap())
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut spec = support::sample();
+        spec["recovery_timelock"] = json!(4194308);
+        spec["policy"]["hold_secs"] = json!(15);
+        spec["policy"]["duress_delay_secs"] = json!(1);
+        let mut members: Vec<_> = (0..3).map(|_| (Key::generate().unwrap(), None)).collect();
+        members.sort_by_key(|(key, _)| key.public_key());
+        Self {
+            root,
+            spec,
+            members,
+        }
+    }
+
+    fn mainnet(mut self) -> Self {
+        self.spec["escape_descriptor"] =
+            json!(on_mainnet(self.spec["escape_descriptor"].as_str().unwrap()));
+        for descriptor in self.spec["hot_allowlist"].as_array_mut().unwrap() {
+            *descriptor = json!(on_mainnet(descriptor.as_str().unwrap()));
+        }
+        self.spec["network"] = json!("bitcoin");
+        self
+    }
+
+    fn published(vector: &Value) -> Self {
+        let mut fixture = Self::new();
+        if vector["network"] == "bitcoin" {
+            fixture = fixture.mainnet();
+        }
+        fixture.members = vector["guardians"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|guardian| {
+                let (key, parent) = Key::guardian(
+                    || Key::from_hex(guardian["parent_secret"].as_str().unwrap().as_bytes()),
+                    child_mac,
+                )
+                .unwrap();
+                assert_eq!(
+                    json!(hex::encode(key.public_key())),
+                    guardian["signing_pubkey"]
+                );
+                (key, Some(parent))
+            })
+            .collect();
+        fixture.members.sort_by_key(|(key, _)| key.public_key());
+        let spec = fixture.spec.as_object_mut().unwrap();
+        spec.insert("network".into(), vector["network"].clone());
+        spec.remove("user_pubkey");
+        spec.remove("recovery_pubkeys");
+        spec.insert(
+            "recovery_timelock".into(),
+            vector["recovery_timelock"].clone(),
+        );
+        spec.insert("wallet_policy".into(), json!(true));
+        spec.insert("user_xpub".into(), vector["user"]["xpub"].clone());
+        spec.insert(
+            "recovery_xpubs".into(),
+            vector["recovery"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| key["xpub"].clone())
+                .collect(),
+        );
+        fixture
+    }
+
+    fn bundles(&self) -> Vec<(setup::Bundle, Vec<String>)> {
+        self.members
+            .iter()
+            .zip(9001..)
+            .map(|((key, parent), port)| {
+                (
+                    support::bundle(key, *parent),
+                    vec![format!("127.0.0.1:{port}")],
+                )
+            })
+            .collect()
+    }
+
+    fn sealed(&self, name: &str) -> PathBuf {
+        let out = self.root.join(name).join("sealed");
+        let keys = self.members.iter().map(|(key, _)| key).collect::<Vec<_>>();
+        support::sealed(&out, &self.spec, self.bundles(), &keys).unwrap();
+        out
+    }
+}
+
+fn names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Replace one sealed file, and its hash in the index, so that only its content can be refused.
+fn replace(sealed: &Path, name: &str, text: &str) {
+    fs::write(sealed.join(name), text).unwrap();
+    let path = sealed.join("backup-index.json");
+    let mut index: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    index["files"][name] = json!(hex::encode(sha256(text.as_bytes())));
+    fs::write(path, index.to_string()).unwrap();
+}
+
+fn vectors() -> Vec<Value> {
+    serde_json::from_str(include_str!("data/wallet-policy.json")).unwrap()
+}
+
+/// `CNF-186`: from the public keys alone the ceremony seals `WIR-44`'s files. The option changes no other
+/// file of the set, and the same definite keys without it seal none.
+#[test]
+fn the_published_vaults_seal_the_published_wallet_policies() {
+    for vector in vectors() {
+        let mut ceremony = Fixture::published(&vector);
+        let sealed = ceremony.sealed("with");
+        let read = |name: &str| fs::read_to_string(sealed.join(name)).unwrap();
+        assert_eq!(json!(read(WALLET_POLICY)), vector["wallet_policy_json"]);
+        assert_eq!(
+            json!(read("descriptor.txt").trim()),
+            vector["vault_descriptor"]
+        );
+        assert_eq!(json!(read("wallet-id.txt").trim()), vector["wallet_id"]);
+        let manifest = read_ceremony(&sealed).unwrap();
+        assert_eq!(
+            json!(deposit_address(&manifest).unwrap()),
+            vector["address"]
+        );
+        let people = std::iter::once(&vector["user"]).chain(vector["recovery"].as_array().unwrap());
+        for person in people.clone() {
+            let account = Account::admit(
+                person["xpub"].as_str().unwrap(),
+                vector["network"] == "bitcoin",
+            );
+            assert_eq!(
+                json!(hex::encode(account.unwrap().derivation())),
+                person["derivation"]
+            );
+        }
+        assert!(!names(sealed.parent().unwrap()).contains(&WALLET_POLICY.into()));
+
+        let keys: Vec<_> = people.map(|person| person["pubkey"].clone()).collect();
+        let spec = ceremony.spec.as_object_mut().unwrap();
+        for added in ["wallet_policy", "user_xpub", "recovery_xpubs"] {
+            spec.remove(added);
+        }
+        spec.extend([
+            ("user_pubkey".into(), keys[0].clone()),
+            ("recovery_pubkeys".into(), json!(keys[1..])),
+        ]);
+        let plain = ceremony.sealed("without");
+        let mut expected = names(&sealed);
+        expected.retain(|name| name != WALLET_POLICY);
+        assert_eq!(names(&plain), expected);
+        for name in expected.iter().filter(|name| *name != "backup-index.json") {
+            assert_eq!(
+                fs::read_to_string(plain.join(name)).unwrap(),
+                read(name),
+                "{name}"
+            );
+        }
+    }
+}
+
+fn altered(text: &str, change: impl Fn(&mut Vec<u8>)) -> String {
+    let (origin, key) = text.rsplit_once(']').unwrap();
+    let mut bytes = base58check_decode(key).unwrap();
+    change(&mut bytes);
+    format!("{origin}]{}", base58check_encode(&bytes))
+}
+
+/// The JSON pointer of every value in the ceremony input.
+/// `CNF-187`: the check of the sealed file, by both readers of a whole set. The index is refreshed, so
+/// that only the content can be refused.
+#[test]
+fn a_changed_wallet_policy_is_refused_and_binds_no_other_command() {
+    let vector = &vectors()[0];
+    let ceremony = Fixture::published(vector);
+    let sealed = ceremony.sealed("set");
+    let text = vector["wallet_policy_json"].as_str().unwrap();
+    let keys: Vec<String> = serde_json::from_str::<Value>(text).unwrap()["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key.as_str().unwrap().to_owned())
+        .collect();
+    let verify =
+        |folder: &Path| read_ceremony(folder).and_then(|manifest| verify_policy(folder, &manifest));
+    let swap = |text: &str, first: &str, second: &str| {
+        text.replace(first, "\0")
+            .replace(second, first)
+            .replace('\0', second)
+    };
+    let other = Account::guardian(Key::generate().unwrap().public_key(), true)
+        .unwrap()
+        .text;
+    let exchanged = swap(text, &keys[1], &keys[2]);
+    for (changed, reason) in [
+        (swap(text, &keys[0], &keys[4]), "child of key 0 is not"),
+        (text.replace(&keys[2], &other), "child of key 2 is not"),
+        (swap(text, &keys[5], &keys[6]), "child of key 5 is not"),
+        (exchanged.clone(), "child of key 1 is not"),
+        (swap(text, "@1/", "@2/"), "canonical"),
+        (swap(&exchanged, "@1/", "@2/"), "child of key 1 is not"),
+        (text.replace("multi(2,@1", "multi(3,@1"), "canonical"),
+        (text.replace("4224679", "4224678"), "canonical"),
+        (text.replace("/**", "/<0;1>/*"), "canonical"),
+        (text.replace("/**", "/<1;0>/*"), "canonical"),
+        (
+            text.replace(&keys[1], &altered(&keys[1], |key| key[13] ^= 1)),
+            "key 1 is not written",
+        ),
+        (
+            text.replace(&keys[1], &altered(&keys[1], |key| key[4] = 1)),
+            "key 1 is not written",
+        ),
+        (
+            text.replace(&keys[1], &keys[1].replace("/0]", "/1]")),
+            "key 1 is not written",
+        ),
+        (
+            text.replace(&format!(",\"{}\"", keys[6]), ""),
+            "it has 6 keys and the vault 7",
+        ),
+        (text.replace("]}", "],\"name\":\"vault\"}"), "unknown field"),
+        (
+            format!(
+                "{{{},{}}}",
+                &text[text.find("\"keys\"").unwrap()..text.len() - 1],
+                &text[1..text.find(",\"keys\"").unwrap()]
+            ),
+            "canonical",
+        ),
+        (text.replace("\"keys\":", "\"keys\": "), "canonical"),
+        (format!("{text}\n"), "canonical"),
+        (text.replace("wsh", "\\u0077sh"), "canonical"),
+        (text.replace("48'", "48h"), "key 0 is not written"),
+        (text.replace("48'", &"9".repeat(16_384)), "size limit"),
+    ] {
+        assert_ne!(changed, text, "{reason}");
+        replace(&sealed, WALLET_POLICY, &changed);
+        for refused in [
+            check_backup(&sealed, None).map(drop).unwrap_err(),
+            verify(&sealed).unwrap_err(),
+        ] {
+            assert!(
+                refused.starts_with("wallet-policy.json: ") && refused.contains(reason),
+                "{refused}: {reason}"
+            );
+        }
+        // The commands that need nothing of the file still take the vault.
+        read_ceremony(&sealed).unwrap();
+    }
+    // Nothing binds the fingerprint of a person's origin.
+    replace(
+        &sealed,
+        WALLET_POLICY,
+        &text.replace("3442193e", "3442193f"),
+    );
+    check_backup(&sealed, None).unwrap();
+    verify(&sealed).unwrap();
+
+    let says = |part: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
+            .args([Path::new("backup"), Path::new("verify"), &sealed])
+            .output()
+            .unwrap();
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(text.contains(part), "{text}");
+        // The two proofs were not given.
+        output.status.code() == Some(3)
+    };
+    assert!(says("wallet policy file: yes"));
+    fs::remove_file(sealed.join(WALLET_POLICY)).unwrap();
+    assert!(!says("wallet-policy.json: No such file"));
+    let lost = |cold| {
+        let manifest = read_ceremony(&sealed).unwrap();
+        let vault = Vault::parse(&manifest.vault_descriptor).unwrap();
+        read_policy(&sealed, &vault, manifest.network == "bitcoin", cold)
+            .map(|accounts| accounts.is_some())
+    };
+    assert!([false, true]
+        .map(lost)
+        .into_iter()
+        .all(|read| read.unwrap_err().contains("missing from the sealed set")));
+    let path = sealed.join("backup-index.json");
+    let whole = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{whole:<16385}")).unwrap();
+    assert!(lost(false)
+        .unwrap_err()
+        .contains("backup-index.json: artifact exceeds"));
+    assert_eq!(lost(true), Ok(false));
+    // The file without its index entry, and beside an index that cannot be read.
+    fs::write(sealed.join(WALLET_POLICY), text).unwrap();
+    assert!(verify(&sealed)
+        .unwrap_err()
+        .contains("backup-index.json: artifact exceeds"));
+    assert_eq!(lost(true), Ok(true));
+    let mut index: Value = serde_json::from_str(&whole).unwrap();
+    index["files"]
+        .as_object_mut()
+        .unwrap()
+        .remove(WALLET_POLICY)
+        .unwrap();
+    fs::write(&path, index.to_string()).unwrap();
+    assert!(verify(&sealed)
+        .unwrap_err()
+        .contains("backup-index.json does not name it"));
+    assert_eq!(lost(true), Ok(true));
+    fs::remove_file(sealed.join(WALLET_POLICY)).unwrap();
+    fs::write(&path, whole).unwrap();
+    let mut index: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    index["files"]
+        .as_object_mut()
+        .unwrap()
+        .remove(WALLET_POLICY)
+        .unwrap();
+    fs::write(&path, index.to_string()).unwrap();
+    assert!(says("wallet policy file: none"));
+    fs::write(sealed.join(WALLET_POLICY), text).unwrap();
+    assert!(!says(
+        "\"wallet-policy.json\": it is not a file of the sealed set. Fix: "
+    ));
+}
+
+/// The descriptor with the same extended keys in mainnet's spelling.
+fn on_mainnet(descriptor: &str) -> String {
+    let mut parts = descriptor.split("tpub");
+    let head = parts.next().unwrap().to_owned();
+    parts.fold(head, |text, part| {
+        let (key, rest) = part.split_once('/').unwrap();
+        let mut bytes = base58check_decode(&format!("tpub{key}")).unwrap();
+        bytes[..4].copy_from_slice(&[4, 136, 178, 30]);
+        format!("{text}{}/{rest}", base58check_encode(&bytes))
+    })
+}
+
+#[test]
+fn receive_and_balance_take_only_a_live_vault() {
+    // A mainnet set, because the older commands refuse one.
+    let ceremony = Fixture::new().mainnet();
+    let sealed = ceremony.sealed("vault");
+    let folder = sealed.to_str().unwrap();
+    // Nothing listens at the backend's address, and there is no cookie file.
+    let backend = [
+        "--core",
+        "127.0.0.1:1",
+        "--core-auth",
+        "/nonexistent/cookie",
+    ];
+    let run = |command: &str, args: &[&str]| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"));
+        run.arg(command).args(args);
+        if command == "balance" {
+            run.args(backend);
+        }
+        let output = run.output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.code().unwrap(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+    // A file that names a secret is not looked at (`OPR-10`).
+    fs::write(sealed.join("coordinator-auth.secret"), "decoy").unwrap();
+    let (status, address, note) = run("receive", &["--sealed", folder]);
+    assert_eq!(status, 0, "{note}");
+    assert!(address.starts_with("bc1q") && address.len() == 63 && address.ends_with('\n'));
+    assert!(
+        note.contains("on bitcoin. Every deposit reuses it"),
+        "{note}"
+    );
+    assert!(run("balance", &["--sealed", folder])
+        .2
+        .contains("connect 127.0.0.1:1"));
+    // The test signer says so before it looks at a file or at the key (`OPR-30`).
+    let sign = [
+        "--sealed",
+        folder,
+        "--key",
+        "/nonexistent/key",
+        "--psbt",
+        "/nonexistent/psbt",
+    ];
+    let (status, out, note) = run("test-sign", &sign);
+    assert!(
+        status == 1 && out.is_empty() && note.contains("the vault is on mainnet"),
+        "{note}"
+    );
+    // A command line that names no command is a usage error (`OPR-4`).
+    for wrong in ["", "spent"] {
+        let (status, out, note) = run(wrong, &[]);
+        assert!(
+            status == 2 && out.is_empty() && note.contains("Usage: "),
+            "{note}"
+        );
+    }
+    // What standard output did not take is no success (`OPR-4`).
+    let key = ceremony.root.join("lost-key");
+    for command in [
+        ["receive", "--sealed", folder].to_vec(),
+        vec!["key", "new", "--out", key.to_str().unwrap()],
+    ] {
+        let lost = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
+            .args(&command)
+            .stdout(fs::File::open("/dev/null").unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(lost.status.code(), Some(1), "{command:?}");
+        assert!(String::from_utf8(lost.stderr)
+            .unwrap()
+            .contains("the output cannot be written"));
+    }
+
+    let manifest = |change: &dyn Fn(&mut Value)| {
+        let text = fs::read_to_string(sealed.join("manifest.json")).unwrap();
+        let mut manifest: Value = serde_json::from_str(&text).unwrap();
+        change(&mut manifest);
+        manifest.to_string()
+    };
+    let other = json!(ceremony.spec["user_pubkey"]);
+    for (name, text, reason) in [
+        (
+            "wallet-id.txt",
+            "00".repeat(32),
+            "wallet-id.txt does not match the sealed manifest",
+        ),
+        (
+            "descriptor.txt",
+            "wsh()".into(),
+            "descriptor.txt does not match the sealed manifest",
+        ),
+        (
+            "manifest.json",
+            manifest(&|set| set["network"] = json!("signet")),
+            "manifest hash mismatch",
+        ),
+        (
+            "manifest.json",
+            manifest(&|set| {
+                set["nodes"][0]["channel_endorsement"] =
+                    set["nodes"][1]["channel_endorsement"].clone()
+            }),
+            "invalid channel endorsement",
+        ),
+        // The revision is judged before the fields, which another revision may name otherwise.
+        (
+            "manifest.json",
+            json!({"protocol_version": 4, "user": other}).to_string(),
+            "of revision 4",
+        ),
+        (
+            "manifest.json",
+            r#"{"share": [1e400], "protocol_version": 6}"#.into(),
+            "of revision 6",
+        ),
+        ("manifest.json", "[4]".into(), "invalid type"),
+    ] {
+        let kept = fs::read_to_string(sealed.join(name)).unwrap();
+        fs::write(sealed.join(name), text).unwrap();
+        for command in ["receive", "balance"] {
+            let (status, out, err) = run(command, &["--sealed", folder]);
+            assert_eq!((status, out.as_str()), (1, ""), "{command} {reason}");
+            assert!(err.contains(reason), "{command}: {err}");
+        }
+        fs::write(sealed.join(name), kept).unwrap();
+    }
+    for args in [
+        &[][..],
+        &["--sealed", folder, "--index", "0"],
+        &["--sealed", folder, "--sealed", folder],
+    ] {
+        for command in ["receive", "balance"] {
+            assert_eq!(run(command, args).0, 2, "{command} {args:?}");
+        }
+    }
+    let (status, help, _) = run("receive", &["--sealed", "/nonexistent", "--help"]);
+    assert!(status == 0 && help.contains("every deposit reuses it"));
+    let (status, help, _) = run("balance", &["--help"]);
+    assert!(status == 0 && help.contains("confirmed-chain total, not what you can spend now"));
+}
+
+#[test]
+fn the_published_setup_input_reproduces_the_configuration() {
+    let spec: Value = serde_json::from_str(include_str!("data/setup.json")).unwrap();
+    let vector: Value =
+        serde_json::from_str(include_str!("../../policy-fed/testdata/setup.json")).unwrap();
+    let bundles = vector["bundles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(spec["guardians"].as_array().unwrap())
+        .map(|(bundle, code)| {
+            let bundle = serde_json::from_value(bundle.clone()).unwrap();
+            let code = setup::Pairing::read(code.as_str().unwrap()).unwrap();
+            (bundle, code.endpoints)
+        })
+        .collect();
+    let (manifest, config) = support::unsigned(&spec, bundles).unwrap();
+    let text = config.render();
+    assert_eq!(text, include_str!("data/configuration.toml"));
+    policy_fed::rev5::check_configuration(&text, &manifest, false).unwrap();
+    let digest = setup::check_digest(&text);
+    assert_eq!(json!(hex::encode(digest)), vector["check_digest"]);
+    assert_eq!(json!(setup::check_code(&digest)), vector["check_code"]);
+}
+
+#[test]
+fn setup_input_is_closed_and_pasted_input_is_private() {
+    let mut fixture = Fixture::new();
+    let text = fixture.spec.to_string();
+    support::validate_input(&text).unwrap();
+    for bad in [
+        text.replacen(r#""network":"#, r#""network":"regtest","network":"#, 1),
+        text.replace(r#""hold_secs":15"#, r#""hold_secs":9.5"#),
+        text.replace(r#""hold_secs":15"#, r#""hold_secs":1e3"#),
+        text.replace(r#""hold_secs":15"#, r#""hold_secs":9007199254740992"#),
+        text.replacen("{", r#"{"credential":"sample private value","#, 1),
+    ] {
+        assert_ne!(text, bad);
+        let err = support::validate_input(&bad).unwrap_err();
+        assert!(err.contains("invalid setup input"));
+        assert!(!err.contains("sample private value"));
+    }
+    fixture.spec["user_xpub"] = json!("extra field for another key mode");
+    assert!(support::validate_input(&fixture.spec.to_string())
+        .unwrap_err()
+        .contains("wallet_policy"));
+    fixture.spec["wallet_policy"] = json!(true);
+    fixture.spec.as_object_mut().unwrap().remove("user_xpub");
+    assert!(support::validate_input(&fixture.spec.to_string()).is_err());
+}
+
+#[test]
+fn the_configuration_applies_the_timing_ranges_and_defaults() {
+    let mut fixture = Fixture::new();
+    fixture.spec["policy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hold_secs");
+    fixture.spec["policy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("duress_delay_secs");
+    let (_, config) = support::unsigned(&fixture.spec, fixture.bundles()).unwrap();
+    assert_eq!(
+        (config.hold_secs, config.duress_delay_secs),
+        (21_600, 21_600)
+    );
+    let text = config.render();
+    for (changed, reason) in [
+        (
+            text.replace("duress_delay_secs = 21600", "duress_delay_secs = 0"),
+            "duress_delay_secs",
+        ),
+        (
+            text.replace("hold_secs = 21600", "hold_secs = 172800"),
+            "hold_secs",
+        ),
+        (
+            text.replace("combine_slack_secs = 3600", "combine_slack_secs = 19"),
+            "combine_slack_secs",
+        ),
+        (
+            text.replace("epsilon_secs = 60", "epsilon_secs = 172801"),
+            "epsilon_secs",
+        ),
+        (
+            text.replace("delivery_horizon_secs = 60", "delivery_horizon_secs = 0"),
+            "delivery_horizon_secs",
+        ),
+    ] {
+        assert_ne!(changed, text);
+        assert!(GuardianConfig::parse(&changed)
+            .err()
+            .unwrap()
+            .contains(reason));
+    }
+    fixture = fixture.mainnet();
+    fixture.spec["escape_operator"] = json!({"recipient": 1, "endpoint": "127.0.0.1:9100"});
+    let (_, config) = support::unsigned(&fixture.spec, fixture.bundles()).unwrap();
+    assert!(GuardianConfig::parse(&config.render())
+        .err()
+        .unwrap()
+        .contains("test networks only"));
+}
+
+#[test]
+fn the_backup_index_and_the_configuration_are_checked_in_order() {
+    let fixture = Fixture::new();
+    let sealed = fixture.sealed("vault");
+    let manifest = check_backup(&sealed, None).unwrap();
+    let path = sealed.join("backup-index.json");
+    let index = fs::read_to_string(&path).unwrap();
+    for changed in [
+        index.replacen("{", "{\"generation\":\"other\",", 1),
+        index.replacen("{", "{\"extra\":null,", 1),
+        index.replace("configuration.toml", "../configuration.toml"),
+    ] {
+        fs::write(&path, changed).unwrap();
+        assert!(check_backup(&sealed, None)
+            .err()
+            .unwrap()
+            .starts_with("backup-index.json:"));
+    }
+    fs::write(&path, index).unwrap();
+    let name = "configuration.toml";
+    let config = fs::read_to_string(sealed.join(name)).unwrap();
+    for changed in [
+        format!("{config}# comment\n"),
+        config.replace("\n", "\r\n"),
+        config.replace("policy_version = 1", "policy_version = +1"),
+        config.replace("policy_version = 1", "policy_version = 2"),
+        format!("credential = \"placeholder\"\n{config}"),
+        config.replace(
+            "hot_max_per_window = 100000000",
+            "hot_max_per_window = 9007199254740992",
+        ),
+    ] {
+        assert_ne!(changed, config);
+        replace(&sealed, name, &changed);
+        assert!(check_backup(&sealed, None)
+            .err()
+            .unwrap()
+            .starts_with("configuration.toml:"));
+    }
+    let wrong_backup =
+        json!({"vault_descriptor":manifest.vault_descriptor,"network":"signet"}).to_string();
+    replace(&sealed, "descriptor-backup.json", &wrong_backup);
+    assert!(check_backup(&sealed, None)
+        .err()
+        .unwrap()
+        .starts_with("descriptor-backup.json:"));
+    let saved = json!({"vault_descriptor":manifest.vault_descriptor,"network":manifest.network})
+        .to_string();
+    replace(&sealed, "descriptor-backup.json", &saved);
+    let other = check_backup(&sealed, Some(&"00".repeat(32))).err().unwrap();
+    assert!(other.starts_with("manifest.json: this is the backup of generation"));
+    replace(&sealed, name, &config);
+    check_backup(&sealed, Some(&manifest.manifest_hash)).unwrap();
+}
+
+#[test]
+fn the_operator_confirms_the_recovery_timelock_before_it_pairs() {
+    let mut fixture = Fixture::new().mainnet();
+    fixture.spec["recovery_timelock"] = json!(0x0040_0000 | 15188);
+    let key = Key::generate().unwrap();
+    fixture.spec["coordinator_auth_pubkey"] = json!(hex::encode(key.public_key()));
+    fixture.spec["guardians"] = json!(["invalid-code", "invalid-code", "invalid-code"]);
+    let input = fixture.root.join("input.json");
+    fs::write(&input, fixture.spec.to_string()).unwrap();
+    let credential = fixture.root.join("credential");
+    fs::write(&credential, hex::encode(key.secret_bytes())).unwrap();
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
+    let out = fixture.root.join("out");
+    for (typed, reason) in [
+        ("yes\n", "was not confirmed"),
+        ("90.00 days\n", "invalid pairing"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
+            .args(["setup", "--key"])
+            .arg(&credential)
+            .arg("--out")
+            .arg(&out)
+            .arg("--input")
+            .arg(&input)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        command
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(typed.as_bytes())
+            .unwrap();
+        let output = command.wait_with_output().unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains("90.00 days (7776256 s, 15188 units of 512 seconds, raw value 4209492)")
+        );
+        assert!(error.contains(reason), "{error}");
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn escape_independence_checks_later_cosigners_and_the_inclusive_range() {
+    use policy_crypto::rev5::public_child;
+    let mut fixture = Fixture::new();
+    let parent = Key::generate().unwrap().public_key();
+    let chain = [19; 32];
+    let bytes = [&[4, 53, 135, 207][..], &[0; 9], &chain, &parent].concat();
+    let xpub = base58check_encode(&bytes);
+    let fresh = Key::generate().unwrap().public_key();
+    let bytes = [&[4, 53, 135, 207][..], &[0; 9], &[20; 32], &fresh].concat();
+    let first = base58check_encode(&bytes);
+    let third = Key::generate().unwrap().public_key();
+    let bytes = [&[4, 53, 135, 207][..], &[0; 9], &[21; 32], &third].concat();
+    let third = base58check_encode(&bytes);
+    fixture.spec["escape_descriptor"] = json!(format!(
+        "wsh(or_i(pk([11111111]{first}/*),and_v(v:pk([22222222]{xpub}/*),pk([33333333]{third}/1/*))))"
+    ));
+    fixture.spec["policy"]["max_derivation_index"] = json!(2);
+    let child = |index| hex::encode(public_child(&parent, &chain, index).unwrap().0);
+    fixture.spec["user_pubkey"] = json!(child(3));
+    let (manifest, config) = support::unsigned(&fixture.spec, fixture.bundles()).unwrap();
+    config.validate(false).unwrap();
+    let record = independence::report(&manifest, &[]).unwrap();
+    assert!(record.contains("scanned range 0..=2 on every branch"));
+    assert!(record.contains(&format!("branch 0 index 2 {}", child(2))));
+    assert!(record.contains("overall verdict PASS"));
+    let update = |mut spec: Value, field: &str, value: Value| {
+        spec[field] = value;
+        let (manifest, config) = support::unsigned(&spec, fixture.bundles()).unwrap();
+        assert!(independence::report(&manifest, &[]).is_err());
+        assert!(config.validate(false).is_err());
+    };
+    update(fixture.spec.clone(), "user_pubkey", json!(child(2)));
+    update(
+        fixture.spec.clone(),
+        "coordinator_auth_pubkey",
+        json!(hex::encode(parent)),
+    );
+    update(
+        fixture.spec.clone(),
+        "hot_allowlist",
+        json!([format!("wpkh({})", child(2))]),
+    );
+    let escape = fixture.spec["escape_descriptor"].as_str().unwrap();
+    update(
+        fixture.spec.clone(),
+        "escape_descriptor",
+        json!(escape.replace("22222222", "11111111")),
+    );
+    update(
+        fixture.spec.clone(),
+        "escape_descriptor",
+        json!(escape.replace("[22222222]", "")),
+    );
+}
+
+#[test]
+fn key_new_is_exclusive_and_the_coordinator_refuses_an_existing_output() {
+    let fixture = Fixture::new();
+    let binary = env!("CARGO_BIN_EXE_btc-policy-operator-rs");
+    let path = fixture.root.join("auth.key");
+    let output = Command::new(binary)
+        .args(["key", "new", "--out"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("bricks the Normal path"));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let secret = zeroize::Zeroizing::new(fs::read(&path).unwrap());
+    assert_eq!(secret.len(), 65);
+    let link = fixture.root.join("linked.key");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    for target in [&path, &link] {
+        let output = Command::new(binary)
+            .args(["key", "new", "--out"])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let kept = zeroize::Zeroizing::new(fs::read(target).unwrap());
+        assert!(secret.as_slice() == kept.as_slice());
+    }
+    let output = Command::new(binary)
+        .args(["setup", "--key"])
+        .arg(&path)
+        .arg("--input")
+        .arg(fixture.root.join("missing.json"))
+        .arg("--out")
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--out exists already"));
+}

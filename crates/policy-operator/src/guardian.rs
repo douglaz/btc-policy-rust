@@ -96,6 +96,10 @@ impl Guardians {
         })
     }
 
+    pub(crate) fn for_setup(endpoints: Vec<Vec<String>>, dial: Vec<Arc<ClientConfig>>) -> Self {
+        Self { endpoints, dial: Some(dial), bearers: Vec::new() }
+    }
+
     /// The number of endpoints of each guardian.
     pub(crate) fn endpoints(&self) -> Vec<usize> {
         self.endpoints.iter().map(Vec::len).collect()
@@ -122,7 +126,8 @@ impl Guardians {
         };
         // A loopback guardian needs no credential, and nothing hides one there.
         let bearer = self.bearers.get(node).and_then(Option::as_ref).filter(|_| self.dial.is_some());
-        let start = format!("{} HTTP/1.1\r\nHost: {name}\r\n{length}", call.line);
+        let content = if call.line.starts_with("POST /setup/") { "Content-Type: application/json\r\n" } else { "" };
+        let start = format!("{} HTTP/1.1\r\nHost: {name}\r\n{length}{content}", call.line);
         // The credential is written into one allocation that is wiped.
         let mut head = Zeroizing::new(Vec::with_capacity(start.len() + 128));
         head.extend(start.as_bytes());

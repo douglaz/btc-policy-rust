@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub const ARTIFACT_NAMES: [&str; 5] = [
@@ -63,8 +62,6 @@ object_only!(
     Member,
     Manifest,
     GuardianConfig,
-    ChainBackend,
-    ReadAuth,
     EscapeOperator,
     PinBudget,
     ChannelConfig,
@@ -169,7 +166,7 @@ impl Manifest {
             "bitcoin" => Ok(1),
             "signet" => Ok(2),
             "regtest" => Ok(3),
-            _ => Err("invalid vault network".into()),
+            _ => Err("network must be bitcoin, signet or regtest".into()),
         }
     }
 
@@ -248,16 +245,20 @@ impl Manifest {
         if self.manifest_hash != hex::encode(hash) {
             return Err("manifest hash mismatch".into());
         }
-        if self.max_msg_bytes < 511
-            || self.hot_max_per_tx == 0
-            || self.hot_max_per_tx > self.hot_max_per_window
-            || self.hot_window_secs == 0
-            || self.refresh_min_interval_secs == 0
-            || self.refresh_max_feerate == 0
-            || !(51..=100).contains(&self.escape_coverage_pct)
-            || (self.escape_coverage_pct == 100 && self.escape_feerate_floor != 0)
-        {
-            return Err("manifest policy range".into());
+        for (valid, reason) in [
+            (self.max_msg_bytes >= 511, "max_msg_bytes must be at least 511"),
+            (self.hot_max_per_tx > 0, "hot_max_per_tx must be positive"),
+            (self.hot_max_per_window > 0, "hot_max_per_window must be positive"),
+            (self.hot_max_per_tx <= self.hot_max_per_window, "hot_max_per_tx exceeds hot_max_per_window"),
+            (self.hot_window_secs > 0, "hot_window_secs must be positive"),
+            (self.refresh_min_interval_secs > 0, "refresh_min_interval_secs must be positive"),
+            (self.refresh_max_feerate > 0, "refresh_max_feerate must be positive"),
+            ((51..=100).contains(&self.escape_coverage_pct), "escape_coverage_pct must be from 51 through 100"),
+            (self.escape_coverage_pct != 100 || self.escape_feerate_floor == 0, "full Escape coverage requires a zero fee floor"),
+        ] {
+            if !valid {
+                return Err(reason.into());
+            }
         }
         let coordinator = pubkey(&self.coordinator_auth_pubkey)?;
         let mut roles: BTreeSet<_> = vault
@@ -303,12 +304,6 @@ impl Manifest {
                     return Err(invalid());
                 }
             }
-            if endorsed {
-                let der = canonical_der(&member.channel_endorsement)?;
-                if !verify(&signing, &self.endorsement_digest(member)?, &der) {
-                    return Err("invalid channel endorsement".into());
-                }
-            }
         }
         if !self.hot_allowlist.windows(2).all(|pair| pair[0] < pair[1])
             || self.hot_allowlist.contains(&self.escape_descriptor)
@@ -329,6 +324,9 @@ impl Manifest {
         if !escape.ranged_cosigners || !roles.is_disjoint(&escape.keys) {
             return Err("Escape destination shares a vault key".into());
         }
+        if endorsed {
+            self.verify_endorsements()?;
+        }
         let signing_keys = vault.script.guardian_pubkeys.clone();
         Ok(CheckedManifest {
             vault,
@@ -341,6 +339,21 @@ impl Manifest {
             escape: escape.scripts,
             hot,
         })
+    }
+
+    /// Complete the endorsed phase for sealed values that have passed the shared unsigned checks.
+    pub fn verify_endorsements(&self) -> Result<(), String> {
+        if self.manifest_hash != hex::encode(self.digest()?) {
+            return Err("manifest hash mismatch".into());
+        }
+        for member in &self.nodes {
+            let der = canonical_der(&member.channel_endorsement)?;
+            let signing = pubkey(&member.signing_pubkey)?;
+            if !verify(&signing, &self.endorsement_digest(member)?, &der) {
+                return Err(format!("invalid channel endorsement of member {}", member.node_id));
+            }
+        }
+        Ok(())
     }
 
     pub fn json(&self) -> String {
@@ -458,12 +471,7 @@ pub fn read_ceremony(directory: &Path) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
-pub const RPC_PLACEHOLDER: &str = "REPLACE-ON-THE-GUARDIAN:base64-of-rpcuser:rpcpassword";
-pub const READ_PLACEHOLDER: &str = "REPLACE-ON-THE-GUARDIAN:64-hex-read-credential";
-pub const OPERATOR_PLACEHOLDER: &str =
-    "REPLACE-ON-THE-GUARDIAN:64-hex-shared-with-the-escape-wallet";
-
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct GuardianConfig {
     pub protocol_version: u32,
@@ -487,56 +495,18 @@ pub struct GuardianConfig {
     pub duress_delay_secs: u64,
     pub epsilon_secs: Option<u64>,
     pub delivery_horizon_secs: Option<u64>,
-    pub listen_port: u16,
-    pub listen_addr: Option<String>,
-    #[serde(default)]
     pub pin_attempt_budget: PinBudget,
-    pub chain_backend: ChainBackend,
-    pub read_auth: Option<ReadAuth>,
+    #[serde(default)]
+    pub read_auth: bool,
     pub escape_operator: Option<EscapeOperator>,
     pub channel: ChannelConfig,
 }
 
-#[derive(Deserialize)]
-#[serde(remote = "Self", deny_unknown_fields)]
-pub struct ChainBackend {
-    pub rpc_addr: String,
-    pub auth: String,
-}
-
-impl Drop for ChainBackend {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.auth.zeroize();
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "Self", deny_unknown_fields)]
-pub struct ReadAuth {
-    pub bearer_hex: String,
-}
-
-impl Drop for ReadAuth {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.bearer_hex.zeroize();
-    }
-}
-
-impl Drop for EscapeOperator {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.credential_hex.zeroize();
-    }
-}
-
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct EscapeOperator {
     pub recipient: u32,
     pub endpoint: String,
-    pub credential_hex: String,
     pub tls_pubkey_hex: Option<String>,
 }
 
@@ -569,16 +539,15 @@ impl PinBudget {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct ChannelConfig {
-    pub node_id: u16,
     pub expected_manifest_hash: String,
     pub max_msg_bytes: usize,
     pub nodes: Vec<ConfigMember>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct ConfigMember {
     pub node_id: u16,
@@ -598,27 +567,6 @@ pub struct OperatorLink {
 }
 
 impl GuardianConfig {
-    /// The values that a guardian shows when it endorses a template, because the manifest hash does
-    /// not cover them (`MAN-30`), in one line.
-    pub fn local_values(&self) -> String {
-        let budget = &self.pin_attempt_budget;
-        format!(
-            "hold_secs {}, max_commitment_age_secs {}, combine_slack_secs {}, duress_delay_secs {}, \
-             epsilon_secs {}, delivery_horizon_secs {}, max_attempts {}, window_secs {}, \
-             backoff_schedule {:?}, lockout_secs {}",
-            self.hold_secs,
-            self.max_commitment_age_secs,
-            self.combine_slack(),
-            self.duress_delay_secs,
-            self.epsilon(),
-            self.delivery_horizon(),
-            budget.max_attempts,
-            budget.window_secs,
-            budget.backoff_schedule,
-            budget.lockout_secs
-        )
-    }
-
     pub fn combine_slack(&self) -> u64 {
         self.combine_slack_secs.unwrap_or(180)
     }
@@ -632,7 +580,7 @@ impl GuardianConfig {
     }
 
     /// Check the public part of an `[escape_operator]` table and return its pinned TLS key. The
-    /// ceremony checks this much of a template, whose credential is still a placeholder.
+    /// public configuration contains no credential.
     pub(super) fn operator_key(
         &self,
         table: &EscapeOperator,
@@ -661,29 +609,8 @@ impl GuardianConfig {
         Ok(key)
     }
 
-    /// Check the whole `[escape_operator]` table before the node starts.
-    pub fn operator_link(&self) -> Result<Option<OperatorLink>, &'static str> {
-        let Some(table) = &self.escape_operator else {
-            return Ok(None);
-        };
-        let credential = hex_bytes(&table.credential_hex)
-            .map(Zeroizing::new)
-            .map_err(|_| "escape_operator credential_hex must be 64 lowercase hex characters")?;
-        if self.read_auth.as_ref().is_some_and(|auth| {
-            bool::from(
-                auth.bearer_hex
-                    .as_bytes()
-                    .ct_eq(table.credential_hex.as_bytes()),
-            )
-        }) {
-            return Err("read credential repeats the escape operator credential");
-        }
-        self.operator_template(credential)
-    }
-
-    /// The link of the table's public part under a credential that is held elsewhere, as the escape wallet
-    /// holds it (`OPR-91`).
-    pub fn operator_template(
+    /// Pair the public link with the credential held by this guardian or escape wallet.
+    pub fn operator_link(
         &self,
         credential: Zeroizing<[u8; 32]>,
     ) -> Result<Option<OperatorLink>, &'static str> {
@@ -698,16 +625,48 @@ impl GuardianConfig {
         }))
     }
 
-    /// The chain backend's address, which must be written in its one form.
-    pub fn backend(&self) -> Result<SocketAddr, &'static str> {
-        socket_address(&self.chain_backend.rpc_addr)
-            .ok_or("chain backend address must be a canonical IP literal and port")
-    }
-
     pub fn parse(text: &str) -> Result<Self, String> {
-        let cfg: Self = toml::from_str(text).map_err(|_| "invalid guardian TOML")?;
+        if text.len() > super::CONFIG_LIMIT {
+            return Err("configuration exceeds its size limit".into());
+        }
+        let parsed: toml::Table = toml::from_str(text).map_err(|_| "invalid configuration TOML")?;
+        if let Some(revision) = parsed.get("protocol_version").and_then(toml::Value::as_integer) {
+            if revision != i64::from(REVISION) {
+                return Err(format!("unsupported protocol_version {revision}, expected {REVISION}"));
+            }
+        }
+
+        for key in [
+            "node_key_salt", "node_key_ops", "node_key_mem_kib", "pin_normal_hash",
+            "pin_duress_hash", "pin_slots",
+        ] {
+            if parsed.contains_key(key) {
+                return Err(format!("retired configuration key {key}"));
+            }
+        }
+        let cfg: Self = parsed.try_into().map_err(|_| "invalid configuration fields")?;
+        if text.contains('\\') || cfg.render() != text {
+            return Err("configuration is not in its canonical text".into());
+        }
         let age = cfg.max_commitment_age_secs;
         let slack = cfg.combine_slack();
+        let budget = &cfg.pin_attempt_budget;
+        if [
+            cfg.hold_secs, age, slack, cfg.duress_delay_secs, cfg.epsilon(),
+            cfg.delivery_horizon(), budget.window_secs, budget.lockout_secs,
+        ].iter().chain(&budget.backoff_schedule).any(|number| *number > MAX_INTEGER) {
+            return Err("configuration integer is above 2^53 - 1".into());
+        }
+        if let Some(table) = &cfg.escape_operator {
+            cfg.operator_key(table)?;
+        }
+        if cfg.read_auth && cfg.channel.nodes.first()
+            .and_then(|node| node.endpoints.first())
+            .and_then(|address| endpoint(address))
+            .is_some_and(|(loopback, _)| loopback)
+        {
+            return Err("read_auth needs routable endpoints".into());
+        }
         for (holds, rule) in [
             (
                 cfg.pin_attempt_budget.valid(),
