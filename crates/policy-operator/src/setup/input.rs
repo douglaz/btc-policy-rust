@@ -170,25 +170,22 @@ impl Spec {
     pub(super) fn sort_members(&mut self) -> Result<(), String> {
         self.members
             .sort_by(|a, b| a.bundle.signing_pubkey.cmp(&b.bundle.signing_pubkey));
+        let mut accounts = Vec::new();
+        for member in &self.members {
+            let named = |reason: String| format!("guardian {} parent key: {reason}", member.place);
+            let parent = pubkey(&member.bundle.parent_pubkey).map_err(named)?;
+            let account = Account::guardian(parent, self.network == "bitcoin").map_err(named)?;
+            if hex::encode(account.definite()) != member.bundle.signing_pubkey {
+                return Err(named(
+                    "its /0/0 child differs from the guardian's signing key".into(),
+                ));
+            }
+            if self.wallet_policy {
+                accounts.push(account);
+            }
+        }
         if self.wallet_policy {
-            let mainnet = self.network == "bitcoin";
-            let parents = self
-                .members
-                .iter()
-                .map(|member| {
-                    let named =
-                        |reason: String| format!("guardian {} parent key: {reason}", member.place);
-                    let parent = pubkey(&member.bundle.parent_pubkey).map_err(named)?;
-                    let account = Account::guardian(parent, mainnet).map_err(named)?;
-                    if hex::encode(account.definite()) != member.bundle.signing_pubkey {
-                        return Err(named(
-                            "its /0/0 child differs from the guardian's signing key".into(),
-                        ));
-                    }
-                    Ok(account)
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            self.accounts.splice(1..1, parents);
+            self.accounts.splice(1..1, accounts);
         }
         Ok(())
     }

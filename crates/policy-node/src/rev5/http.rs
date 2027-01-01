@@ -171,7 +171,7 @@ fn read_request(
             break;
         }
         let (name, value) = field.split_once(':').ok_or_else(bad)?;
-        if !header_name(name) {
+        if !header_name(name) || !header_value(value) {
             return Err(bad());
         }
         let value = value.trim_matches([' ', '\t']);
@@ -367,7 +367,7 @@ fn setup_headers(
         if field.is_empty() {
             break;
         }
-        let (name, value) = field.split_once(':').filter(|(name, _)| header_name(name)).ok_or_else(bad)?;
+        let (name, value) = field.split_once(':').filter(|(name, value)| header_name(name) && header_value(value)).ok_or_else(bad)?;
         let value = value.trim_matches([' ', '\t']);
         if name.eq_ignore_ascii_case("content-type") {
             wrong_framing |= content.replace(value == "application/json").is_some();
@@ -400,6 +400,48 @@ fn header_name(name: &str) -> bool {
     })
 }
 
+fn header_value(value: &str) -> bool {
+    value.bytes().all(|byte| !byte.is_ascii_control())
+}
+
+struct PrepareBody([u8; setup::PREPARE_LIMIT]);
+
+impl Default for PrepareBody {
+    fn default() -> Self {
+        Self([0; setup::PREPARE_LIMIT])
+    }
+}
+
+impl Zeroize for PrepareBody {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+fn read_setup_body(
+    stream: &mut impl Read,
+    path: &str,
+    length: usize,
+) -> Result<setup::Request, Reply> {
+    let mut decode = |bytes: &mut [u8]| {
+        match stream.read_exact(bytes) {
+            Ok(()) => setup::Request::decode(path, bytes)
+                .ok_or_else(|| Reply::error(400, "malformed")),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Err(Reply::error(408, "timeout")),
+            Err(_) => Err(Reply::error(400, "malformed")),
+        }
+    };
+    if path == setup::PREPARE_PATH {
+        let mut body = policy_ffi::locked::Locked::<PrepareBody>::new().map_err(|error| {
+            super::log::ERR.say(format!("setup refused backend: {error}"));
+            Reply::error(422, "backend")
+        })?;
+        decode(&mut body.0[..length])
+    } else {
+        decode(&mut Zeroizing::new(vec![0; length]))
+    }
+}
+
 pub(super) fn serve_setup(
     stream: TcpStream,
     arrived: Instant,
@@ -418,22 +460,10 @@ pub(super) fn serve_setup(
     reader.2 = 1;
     let reply = match setup_headers(&mut reader, |_| bound(peer.as_deref())) {
         Ok((path, length)) => {
-            reader.2 = 8192;
             reader.0.sock.set_deadline(arrived + setup::BODY_WAIT);
-            let mut body = Zeroizing::new(vec![0; length]);
-            match reader.read_exact(&mut body) {
-                Ok(()) => {
-                    let decoded = setup::Request::decode(&path, &body);
-                    drop(body);
-                    reader.1.get_mut().zeroize();
-                    if let Some(request) = decoded {
-                        handle(peer.as_deref(), request)
-                    } else {
-                        Some(Reply::error(400, "malformed"))
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => Some(Reply::error(408, "timeout")),
-                Err(_) => Some(Reply::error(400, "malformed")),
+            match read_setup_body(&mut reader.0, &path, length) {
+                Ok(request) => handle(peer.as_deref(), request),
+                Err(reply) => Some(reply),
             }
         }
         Err(reply) => reply,
@@ -701,6 +731,10 @@ mod tests {
         for (name, status) in [("", 400), ("x y", 400), ("x@y", 400), ("x_1!", 200)] {
             let request = format!("GET /healthz HTTP/1.1\r\n{name}: value\r\n\r\n");
             assert_eq!(answer(request.as_bytes()).0, status, "{name:?}");
+        }
+        for value in ["a\u{1}b", "a\u{7f}b", "a\tb"] {
+            let request = format!("GET /healthz HTTP/1.1\r\nX-Test: {value}\r\n\r\n");
+            assert_eq!(answer(request.as_bytes()).0, 400);
         }
     }
 

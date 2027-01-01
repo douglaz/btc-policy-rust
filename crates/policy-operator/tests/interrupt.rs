@@ -152,16 +152,16 @@ fn a_sweep_is_interrupted_with_a_word_until_its_scan_has_ended() {
     secret("user", &hex::encode(user.secret_bytes()));
     secret("key", &hex::encode(coordinator.secret_bytes()));
     secret("cookie", "user:pass");
-    let mut members = [(); 3].map(|()| Key::generate().unwrap());
-    members.sort_by_key(Key::public_key);
+    let mut members = [(); 3].map(|()| support::member());
+    members.sort_by_key(|(key, _)| key.public_key());
     let mut spec = support::sample();
     spec["user_pubkey"] = json!(point(&user));
     spec["coordinator_auth_pubkey"] = json!(point(&coordinator));
-    let guardians = (9001..).zip(&members).map(|(port, key)| {
-        (support::bundle(key, None), vec![format!("127.0.0.1:{port}")])
+    let guardians = (9001..).zip(&members).map(|(port, (key, parent))| {
+        (support::bundle(key, *parent), vec![format!("127.0.0.1:{port}")])
     }).collect();
     let vault = folder.join("vault/sealed");
-    let manifest = support::sealed(&vault, &spec, guardians, &members.iter().collect::<Vec<_>>()).unwrap();
+    let manifest = support::sealed(&vault, &spec, guardians, &members.iter().map(|(key, _)| key).collect::<Vec<_>>()).unwrap();
     let mut input = TxInput::from_display_txid_hex(&"01".repeat(32), 0, 0).unwrap();
     input.witness = vec![vec![1; 40]];
     let output = TxOut {

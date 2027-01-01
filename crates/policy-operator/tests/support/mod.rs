@@ -5,7 +5,7 @@
 #[path = "../../src/setup/input.rs"]
 mod input;
 
-use policy_crypto::rev5::Key;
+use policy_crypto::rev5::{child_mac, Key};
 use policy_fed::rev5::{setup::Bundle, GuardianConfig, Manifest};
 use serde_json::{json, Value};
 use std::fs;
@@ -25,9 +25,13 @@ pub fn validate_input(text: &str) -> Result<(), String> {
     input::Spec::read(text).map(|_| ())
 }
 
-pub fn bundle(key: &Key, parent: Option<[u8; 33]>) -> Bundle {
+pub fn member() -> (Key, [u8; 33]) {
+    Key::guardian(Key::generate, child_mac).unwrap()
+}
+
+pub fn bundle(key: &Key, parent: [u8; 33]) -> Bundle {
     Bundle {
-        parent_pubkey: hex::encode(parent.unwrap_or_else(|| key.public_key())),
+        parent_pubkey: hex::encode(parent),
         signing_pubkey: hex::encode(key.public_key()),
         channel_pubkey: hex::encode(key.channel_key().unwrap().public_key()),
     }

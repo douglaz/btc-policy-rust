@@ -31,7 +31,7 @@ its 64 lowercase hexadecimal characters on the second line. Give it directly
 on each guardian host.
 
 Keep each guardian running. It makes its keys in locked memory, binds its port
-and shows one pairing code. Carry that line privately to the coordinator's
+and shows one pairing code on a terminal, pipe or socket. Carry that line privately to the coordinator's
 setup prompt. A person who sees it before pairing can pair that guardian first.
 
 ## Set up the vault
@@ -95,9 +95,10 @@ After a failed start, follow the command's directions for the whole fleet.
 If another run reached a guardian, stop the fleet only if no run has reported
 that the vault is ready. A guardian that serves has used its only start.
 
-Use a parent directory you own and other users cannot write. FAT and exFAT
-lack these permissions. `--allow-shared-parent` accepts that risk and prints
-the override. Keep that output with the public records.
+Use parent directories you own and other users cannot write for the vault and
+the read credential file. FAT and exFAT lack these directory permissions. `--allow-shared-parent` accepts that risk and prints
+the override. Keep that output with the public records. The read credential
+file still requires owner-only mode.
 
 ## The option for hardware signers
 

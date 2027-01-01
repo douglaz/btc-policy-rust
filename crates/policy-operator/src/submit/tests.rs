@@ -179,7 +179,7 @@ impl Desk {
         change(&mut spec, &mut endpoints);
         let out = folder.join("vault");
         let guardians = members.iter().zip(endpoints).map(|((key, parent), addresses)| {
-            (fixture::bundle(key, Some(*parent)), addresses)
+            (fixture::bundle(key, *parent), addresses)
         }).collect();
         let keys: Vec<_> = members.iter().map(|(key, _)| key).collect();
         fixture::sealed(&out.join("sealed"), &spec, guardians, &keys).unwrap();

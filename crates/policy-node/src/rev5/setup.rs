@@ -4,7 +4,7 @@ use super::http::{self, Reply};
 use super::{log, runtime, transport, Held, Keys};
 use policy_btc::rev5::pubkey;
 use policy_btc::BitcoinRpcClient;
-use policy_crypto::rev5::{random_into, Key, Pins};
+use policy_crypto::rev5::{random_into, EnrollmentError, Key, Pins};
 use policy_fed::rev5::setup::{self, Bundle, Pairing, Prepare, Request, SecretText};
 use policy_fed::rev5::{
     routable_listen_addr, socket_address, tls, CheckedManifest, GuardianConfig, Manifest,
@@ -424,7 +424,9 @@ impl Session {
         );
         let code = setup::check_code(check);
         let spending = format!(
-            "Hot spending caps {} satoshis per transaction and {} satoshis per {} seconds\n             Escape coverage {} percent, fee floor {} satoshis per virtual byte\n             Refresh interval {} seconds, fee cap {} satoshis per virtual byte",
+            "Hot spending caps {} satoshis per transaction and {} satoshis per {} seconds\n\
+             Escape coverage {} percent, fee floor {} satoshis per virtual byte\n\
+             Refresh interval {} seconds, fee cap {} satoshis per virtual byte",
             manifest.hot_max_per_tx, manifest.hot_max_per_window, manifest.hot_window_secs,
             manifest.escape_coverage_pct, manifest.escape_feerate_floor,
             manifest.refresh_min_interval_secs, manifest.refresh_max_feerate,
@@ -450,6 +452,11 @@ impl Session {
         read: Option<Zeroizing<[u8; 32]>>,
     ) -> SetupResult<([u8; 32], Pins, runtime::Ready)> {
         let deadline = Instant::now() + PREPARE_LIMIT;
+        let on_time = || {
+            (Instant::now() < deadline)
+                .then_some(())
+                .ok_or_else(|| fault("backend", "preparation deadline passed"))
+        };
         let endorsed = work
             .endorsed
             .as_ref()
@@ -500,18 +507,7 @@ impl Session {
         let bearer = read
             .as_ref()
             .map(|value| {
-                if bool::from(value.as_ref().ct_eq(&checked.coordinator[1..]))
-                    || self
-                        .escape
-                        .as_ref()
-                        .is_some_and(|escape| bool::from(value.as_ref().ct_eq(escape.as_ref())))
-                    || Key::matches_public_key(value, &checked.coordinator)
-                {
-                    return Err(fault(
-                        "read-credential",
-                        "the read credential shares another role",
-                    ));
-                }
+                check_read_credential(value, &checked.coordinator, self.escape.as_deref())?;
                 let encoded = SecretText::hex(value.as_ref());
                 let mut bearer = Zeroizing::new(String::with_capacity(71));
                 bearer.push_str("Bearer ");
@@ -537,16 +533,22 @@ impl Session {
             bearer,
             setup_attempt: setup::attempt_digest(&attempt),
         };
+        on_time()?;
         let ready = runtime::prepare(prepared, &keys.channel, deadline - Duration::from_secs(5))
             .map_err(|detail| fault("backend", detail))?;
-        let normal = request.normal_pin.text().as_bytes();
-        let duress = request.duress_pin.text().as_bytes();
-        if !(1..=63).contains(&normal.len()) || !(1..=63).contains(&duress.len()) {
-            return Err(fault("pins", "PINs must have 1 to 63 bytes"));
-        }
-        let pins =
-            Pins::enroll(normal, duress, self.host.weak).map_err(|detail| fault("pins", detail))?;
+        on_time()?;
+        let pins = Pins::enroll_until(
+            setup_pin_bytes(&request.normal_pin)?,
+            setup_pin_bytes(&request.duress_pin)?,
+            self.host.weak,
+            deadline,
+        );
         drop(request);
+        on_time()?;
+        let pins = pins.map_err(|error| match error {
+            EnrollmentError::Invalid => fault("pins", "the Normal and Duress PINs must differ"),
+            EnrollmentError::Host(detail) => fault("backend", detail),
+        })?;
         if read
             .as_ref()
             .is_some_and(|value| pins.matches_verifier(value))
@@ -556,11 +558,55 @@ impl Session {
                 "the read credential shares another role",
             ));
         }
-        if Instant::now() >= deadline {
-            return Err(fault("backend", "preparation deadline passed"));
-        }
+        on_time()?;
         Ok((attempt, pins, ready))
     }
+}
+
+fn check_read_credential(
+    value: &[u8; 32],
+    coordinator: &[u8; 33],
+    escape: Option<&[u8; 32]>,
+) -> SetupResult<()> {
+    if bool::from(value.as_slice().ct_eq(&coordinator[1..]))
+        || escape.is_some_and(|escape| bool::from(value.ct_eq(escape)))
+        || Key::matches_public_key(value, coordinator)
+    {
+        return Err(fault(
+            "read-credential",
+            "the read credential shares another role",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_credentials_cannot_reuse_other_roles() {
+        let coordinator = Key::generate().unwrap();
+        let public = coordinator.public_key();
+        let mut x = [0; 32];
+        x.copy_from_slice(&public[1..]);
+        let escape = Zeroizing::new([2; 32]);
+        for value in [&x, &*escape, coordinator.secret_bytes()] {
+            assert_eq!(
+                check_read_credential(value, &public, Some(&escape))
+                    .err()
+                    .map(|fault| fault.0),
+                Some("read-credential")
+            );
+        }
+        assert!(check_read_credential(&[1; 32], &public, Some(&escape)).is_ok());
+    }
+}
+
+fn setup_pin_bytes(pin: &setup::SetupPin) -> SetupResult<&[u8]> {
+    pin.bytes()
+        .map_err(|detail| fault("backend", detail))?
+        .ok_or_else(|| fault("pins", "PINs must have 1 to 63 bytes"))
 }
 
 pub(super) fn run(host: Host) -> Result<String> {
@@ -571,6 +617,16 @@ pub(super) fn run(host: Host) -> Result<String> {
 fn provision(host: Host) -> Result<(Held, runtime::Ready, TcpListener)> {
     use rustix::process::{set_dumpable_behavior, DumpableBehavior};
     set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(|_| "process hardening failed")?;
+    use rustix::fs::{fstat, FileType};
+    let display = io::stdout();
+    let facts = fstat(&display).map_err(|_| "could not inspect the pairing display")?;
+    if !matches!(
+        FileType::from_raw_mode(facts.st_mode),
+        FileType::Fifo | FileType::Socket
+    ) && !rustix::termios::isatty(&display)
+    {
+        return Err("the pairing display must be a terminal, pipe or socket".into());
+    }
     if host.weak {
         log::ERR
             .say("WARNING: weak PIN digest cost (--allow-weak-kdf): test guardians only".into());

@@ -63,10 +63,10 @@ fn extended() -> String {
 /// A set that was sealed for guardians which are gone.
 fn sealed(folder: &Path, guardians: &[TcpListener], recovery: &[Key]) -> PathBuf {
     let stranger = || hex_key(&Key::generate().unwrap());
-    let mut members: Vec<_> = (0..3).map(|_| Key::generate().unwrap()).collect();
-    members.sort_by_key(hex_key);
-    let nodes = members.iter().zip(guardians).map(|(key, listener)| {
-        (support::bundle(key, None), vec![listener.local_addr().unwrap().to_string()])
+    let mut members: Vec<_> = (0..3).map(|_| support::member()).collect();
+    members.sort_by_key(|(key, _)| key.public_key());
+    let nodes = members.iter().zip(guardians).map(|((key, parent), listener)| {
+        (support::bundle(key, *parent), vec![listener.local_addr().unwrap().to_string()])
     }).collect();
     let spec = json!({
         "network": "regtest", "user_pubkey": stranger(), "coordinator_auth_pubkey": stranger(),
@@ -84,7 +84,7 @@ fn sealed(folder: &Path, guardians: &[TcpListener], recovery: &[Key]) -> PathBuf
         },
     });
     let out = folder.join("vault/sealed");
-    support::sealed(&out, &spec, nodes, &members.iter().collect::<Vec<_>>()).unwrap();
+    support::sealed(&out, &spec, nodes, &members.iter().map(|(key, _)| key).collect::<Vec<_>>()).unwrap();
     out
 }
 

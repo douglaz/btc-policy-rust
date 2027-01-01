@@ -167,7 +167,7 @@ fn serve(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
             let path = args.path("--tls-seed").ok_or("the sealed endpoint is on a network and needs --tls-seed")?;
             let seed = secret("the TLS seed", &path)?;
             if tls::public_key(&seed)? != pinned {
-                return Err("the TLS seed does not give the key that the sealed templates pin".into());
+                return Err("the TLS seed does not give the key that the sealed configuration pins".into());
             }
             Some(tls::escape_wallet(&seed)?)
         }

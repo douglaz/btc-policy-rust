@@ -135,8 +135,9 @@ impl Drop for Guardian {
     }
 }
 
-fn process(endpoint: &str, backend: SocketAddr, flags: &[&str]) -> Child {
-    Command::new(BIN)
+fn guardian_command(endpoint: &str, backend: SocketAddr, flags: &[&str]) -> Command {
+    let mut command = Command::new(BIN);
+    command
         .args([
             "--v2",
             "--endpoint",
@@ -147,9 +148,12 @@ fn process(endpoint: &str, backend: SocketAddr, flags: &[&str]) -> Child {
         .args(flags)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::piped());
+    command
+}
+
+fn process(endpoint: &str, backend: SocketAddr, flags: &[&str]) -> Child {
+    guardian_command(endpoint, backend, flags).spawn().unwrap()
 }
 
 impl Guardian {
@@ -246,15 +250,18 @@ fn refused(reply: (Option<u16>, Value), error: &str) {
     assert_eq!(reply, (Some(422), json!({"error": error})));
 }
 
-fn setup_values(guardian: &Guardian, key: &Key) -> (Manifest, GuardianConfig, [Key; 2]) {
-    let others = [(); 2].map(|()| Key::generate().unwrap());
+fn setup_values(
+    guardian: &Guardian,
+    key: &Key,
+) -> (Manifest, GuardianConfig, [(Key, [u8; 33]); 2]) {
+    let others = [(); 2].map(|()| fixture::member());
     let mut spec = fixture::sample();
     spec["coordinator_auth_pubkey"] = json!(hex::encode(key.public_key()));
     let mut members = vec![(guardian.bundle(key), guardian.code.endpoints.clone())];
     let extra_ports = free_ports(2);
-    members.extend(others.iter().zip(extra_ports).map(|(key, port)| {
+    members.extend(others.iter().zip(extra_ports).map(|((key, parent), port)| {
         (
-            fixture::bundle(key, None),
+            fixture::bundle(key, *parent),
             vec![format!("127.0.0.1:{port}")],
         )
     }));
@@ -267,7 +274,7 @@ fn endorse(
     dial: &Arc<ClientConfig>,
     manifest: &Manifest,
     config: &GuardianConfig,
-    others: &[Key; 2],
+    others: &[(Key, [u8; 33]); 2],
 ) -> (String, Vec<String>) {
     let text = config.render();
     let (status, reply) = guardian.ask(dial, setup::ENDORSE_PATH, &json!({"configuration": text}));
@@ -279,6 +286,7 @@ fn endorse(
         .map(|member| {
             let key = others
                 .iter()
+                .map(|(key, _)| key)
                 .find(|key| hex::encode(key.public_key()) == member.signing_pubkey);
             key.map_or_else(
                 || endorsement.to_owned(),
@@ -342,6 +350,17 @@ fn pairing_is_bound_for_the_life_of_the_guardian() {
     let dial = first.dial(&key);
     assert_eq!(first.ask(&dial, setup::ENDORSE_PATH, &json!({})).0, None);
     assert_eq!(first.ask(&dial, "/healthz", &json!({})).0, Some(404));
+    refused(
+        first.ask(
+            &dial,
+            setup::PAIR_PATH,
+            &json!({
+                "protocol_version": REVISION, "secret": hex::encode(first.code.secret.as_ref()),
+                "coordinator_auth_pubkey": hex::encode(other.public_key()),
+            }),
+        ),
+        "certificate",
+    );
     assert_eq!(first.pair(&key, REVISION, false).0, None);
     refused(first.pair(&key, REVISION - 1, true), "protocol-version");
     let initial = first.pair(&key, REVISION, true);
@@ -388,14 +407,21 @@ fn setup_routes_apply_bounds_and_authorization_before_the_body() {
         raw(&good, "GET /setup/prepare HTTP/1.1\r\n\r\n").0,
         Some(405)
     );
-    for path in [
-        setup::PAIR_PATH,
-        setup::ENDORSE_PATH,
-        setup::PREPARE_PATH,
-        setup::START_PATH,
+    for (path, limit) in [
+        (setup::PAIR_PATH, 4_096),
+        (setup::ENDORSE_PATH, 1_048_576),
+        (setup::PREPARE_PATH, 16_384),
+        (setup::START_PATH, 4_096),
     ] {
         let head = format!("POST {path} HTTP/1.1\r\nContent-Type: application/json\r\n");
-        let limit = setup::body_limit(path).unwrap();
+        let body = " ".repeat(limit);
+        assert_eq!(
+            raw(
+                &good,
+                &format!("{head}Content-Length: {limit}\r\n\r\n{body}")
+            ),
+            (Some(400), json!({"error": "malformed"}))
+        );
         assert_eq!(
             raw(
                 &good,
@@ -407,6 +433,7 @@ fn setup_routes_apply_bounds_and_authorization_before_the_body() {
             "\r\n",
             "Content-Length: abc\r\n\r\n",
             "Content-Length: 2\r\nContent-Length: 2\r\n\r\n",
+            "Content-Length: 2\r\nContent-Type: application/json\r\n\r\n{}",
         ] {
             assert_eq!(
                 raw(&good, &format!("{head}{tail}")),
@@ -423,6 +450,22 @@ fn setup_routes_apply_bounds_and_authorization_before_the_body() {
     let repeated = format!("POST {path} HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     assert_eq!(
         raw(&good, &repeated),
+        (Some(400), json!({"error": "malformed"}))
+    );
+
+    assert_eq!(
+        raw(
+            &bad,
+            "GET /unknown HTTP/1.1\r\nX-Test: bad\u{7f}value\r\n\r\n"
+        ),
+        (Some(400), json!({"error": "malformed"}))
+    );
+    let mut ended = guardian.connect(Arc::clone(&bad));
+    ended.write_all(b"POST /setup/pair HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n{").unwrap();
+    ended.conn.send_close_notify();
+    ended.flush().unwrap();
+    assert_eq!(
+        read_reply(&mut ended),
         (Some(400), json!({"error": "malformed"}))
     );
 
@@ -616,6 +659,51 @@ fn retired_keys_and_a_refused_endorsement_clear_earlier_state() {
         "normal_pin": "sample normal", "duress_pin": "sample duress"});
     refused(guardian.ask(&dial, setup::PREPARE_PATH, &request), "check");
 
+    let mut member = config.clone();
+    let local = guardian.bundle(&key).signing_pubkey;
+    let replacement = (9001..=9004)
+        .map(|port| format!("127.0.0.1:{port}"))
+        .find(|endpoint| {
+            !member
+                .channel
+                .nodes
+                .iter()
+                .any(|node| node.endpoints.contains(endpoint))
+        })
+        .unwrap();
+    let node = member
+        .channel
+        .nodes
+        .iter_mut()
+        .find(|node| node.signing_pubkey == local)
+        .unwrap();
+    node.endpoints = vec![replacement];
+    member.channel.expected_manifest_hash =
+        hex::encode(member.manifest().unwrap().digest().unwrap());
+    refused(
+        guardian.ask(
+            &dial,
+            setup::ENDORSE_PATH,
+            &json!({"configuration": member.render()}),
+        ),
+        "member",
+    );
+
+    let mut escape = config.clone();
+    escape.escape_operator = Some(policy_fed::rev5::EscapeOperator {
+        recipient: 1,
+        endpoint: "127.0.0.1:9101".into(),
+        tls_pubkey_hex: None,
+    });
+    refused(
+        guardian.ask(
+            &dial,
+            setup::ENDORSE_PATH,
+            &json!({"configuration": escape.render()}),
+        ),
+        "escape-credential",
+    );
+
     let mut other = config;
     other.coordinator_auth_pubkey = hex::encode(Key::generate().unwrap().public_key());
     other.channel.expected_manifest_hash = hex::encode(other.manifest().unwrap().digest().unwrap());
@@ -666,12 +754,17 @@ fn a_guardian_applies_the_pilot_and_test_override_at_endorsement() {
         let hot = to_mainnet(spec["hot_allowlist"][0].as_str().unwrap());
         spec["hot_allowlist"][0] = json!(hot);
         let mut members = vec![(bundle, vec![endpoint])];
-        members.extend(others.iter().zip(free_ports(2)).map(|(key, port)| {
-            (
-                fixture::bundle(key, None),
-                vec![format!("127.0.0.1:{port}")],
-            )
-        }));
+        members.extend(
+            others
+                .iter()
+                .zip(free_ports(2))
+                .map(|((key, parent), port)| {
+                    (
+                        fixture::bundle(key, *parent),
+                        vec![format!("127.0.0.1:{port}")],
+                    )
+                }),
+        );
         let (_, config) = fixture::unsigned(&spec, members).unwrap();
         let outcome = guardian.ask(
             &dial,
@@ -682,6 +775,64 @@ fn a_guardian_applies_the_pilot_and_test_override_at_endorsement() {
             refused(outcome, reason);
         } else {
             assert_eq!(outcome.0, Some(200), "{:?}", outcome.1);
+        }
+    }
+}
+
+#[test]
+fn a_guardian_never_displays_its_pairing_code_in_a_file() {
+    let backend = Backend::new();
+    let endpoint = format!("127.0.0.1:{}", free_ports(1)[0]);
+    let output = std::env::temp_dir().join(format!("guardian-display-{}", std::process::id()));
+    let file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&output)
+        .unwrap();
+    let mut child = guardian_command(&endpoint, backend.addr, &[])
+        .stdout(file)
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + WAIT;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= until {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            std::fs::remove_file(&output).unwrap();
+            panic!("the guardian accepted a regular pairing display");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let result = child.wait_with_output().unwrap();
+    let bytes = std::fs::metadata(&output).unwrap().len();
+    std::fs::remove_file(output).unwrap();
+    assert_eq!(bytes, 0);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("pairing display"));
+}
+
+#[test]
+fn a_core_login_has_a_4096_byte_bound() {
+    let backend = Backend::new();
+    for bytes in [4096, 4097] {
+        let endpoint = format!("127.0.0.1:{}", free_ports(1)[0]);
+        let mut node = process(&endpoint, backend.addr, &[]);
+        let mut input = node.stdin.take().unwrap();
+        writeln!(input, "user:{}", "p".repeat(bytes - 5)).unwrap();
+        drop(input);
+        if bytes == 4096 {
+            let mut code = Zeroizing::new(String::new());
+            BufReader::new(node.stdout.take().unwrap())
+                .read_line(&mut code)
+                .unwrap();
+            let _ = node.kill();
+            node.wait().unwrap();
+            assert!(Pairing::read(&code).is_ok());
+        } else {
+            let outcome = node.wait_with_output().unwrap();
+            assert!(outcome.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&outcome.stderr).contains("host secret line is too long")
+            );
         }
     }
 }

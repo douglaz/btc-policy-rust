@@ -17,6 +17,8 @@ mod fixture;
 struct Progress {
     refuse: Option<(usize, &'static str)>,
     starts: [usize; 3],
+    wrong_parent: Option<usize>,
+    interrupt: Option<Arc<AtomicBool>>,
 }
 
 struct Federation {
@@ -30,11 +32,11 @@ impl Federation {
     fn new() -> Self {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let mut keys = [(); 3].map(|()| Key::generate().unwrap());
-        keys.sort_by_key(Key::public_key);
+        let mut keys = [(); 3].map(|()| fixture::member());
+        keys.sort_by_key(|(key, _)| key.public_key());
         let mut endpoints = Vec::new();
         let mut workers = Vec::new();
-        for (node, key) in keys.into_iter().enumerate() {
+        for (node, (key, parent)) in keys.into_iter().enumerate() {
             let seed = random::<32>().unwrap();
             let tls = tls::setup_listener(&seed).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -81,8 +83,12 @@ impl Federation {
                         Request::Pair(..) if state.refuse == Some((node, PAIR_PATH)) => (422, json!({"error": "certificate"})),
                         Request::Endorse(_) if state.refuse == Some((node, ENDORSE_PATH)) => (422, json!({"error": "configuration"})),
                         Request::Prepare(..) if state.refuse == Some((node, PREPARE_PATH)) => (422, json!({"error": "backend"})),
-                        Request::Pair(..) => (200, json!(fixture::bundle(&key, None))),
+                        Request::Pair(..) => {
+                            let parent = if state.wrong_parent == Some(node) { key.public_key() } else { parent };
+                            (200, json!(fixture::bundle(&key, parent)))
+                        }
                         Request::Endorse(request) => {
+                            serving = None;
                             let config = policy_fed::rev5::GuardianConfig::parse(&request.configuration).unwrap();
                             let manifest = config.manifest().unwrap();
                             let digest = manifest.endorsement_digest(&manifest.nodes[node]).unwrap();
@@ -91,11 +97,18 @@ impl Federation {
                         Request::Prepare(_, _, attempt, _) => (200, json!({"ready": hex::encode(attempt)})),
                         Request::Start(attempt) => {
                             state.starts[node] += 1;
+                            if let Some(cancelled) = &state.interrupt {
+                                cancelled.store(true, Ordering::Release);
+                            }
                             if node == 1 && state.starts[node] == 1 {
+                                let _ = socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 80\r\n\r\n{");
+                                let _ = socket.get_mut().flush();
                                 continue;
                             }
                             serving = Some(setup::attempt_digest(&attempt));
                             if node == 0 {
+                                let _ = socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\n");
+                                let _ = socket.get_mut().flush();
                                 continue;
                             }
                             (200, json!({"started": hex::encode(attempt)}))
@@ -190,6 +203,7 @@ fn setup_publishes_one_complete_set_and_retries_until_every_guardian_serves() {
         read
     };
     let output = root.join("vault");
+    let cancelled = Arc::new(AtomicBool::new(false));
     let run = |output: &Path, pin: &str, at: &dyn Fn(At)| {
         let spec = feed();
         let (read, mut input) = std::io::pipe().unwrap();
@@ -213,7 +227,7 @@ fn setup_publishes_one_complete_set_and_retries_until_every_guardian_serves() {
             at,
             clock: &Monotonic,
         };
-        let code = setup(&args, &mut io);
+        let code = execute(&args, &mut io, &cancelled);
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -239,6 +253,13 @@ fn setup_publishes_one_complete_set_and_retries_until_every_guardian_serves() {
         }
     }
     federation.progress.lock().unwrap().refuse = None;
+    federation.progress.lock().unwrap().wrong_parent = Some(1);
+    let (code, _, screen) = run(&output, "unused", &|_| {});
+    assert_eq!(code, 1, "{screen}");
+    assert!(screen.contains("guardian 1 parent key"), "{screen}");
+    assert!(screen.contains("/0/0 child differs"), "{screen}");
+    assert!(!output.exists());
+    federation.progress.lock().unwrap().wrong_parent = None;
     for (name, interrupt) in [("before", At::Publishing), ("after", At::Sending)] {
         let stopped = root.join(name);
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -258,6 +279,33 @@ fn setup_publishes_one_complete_set_and_retries_until_every_guardian_serves() {
         }
         assert_eq!(federation.progress.lock().unwrap().starts, [0; 3]);
     }
+    let before = root.join("signal-before");
+    let (code, _, screen) = run(&before, "early signal", &|at| {
+        if at == At::Sending {
+            cancelled.store(true, Ordering::Release);
+        }
+    });
+    assert_eq!(code, 1, "{screen}");
+    assert!(screen.contains("No guardian was started."));
+    assert!(!screen.contains("Stop every guardian"));
+    assert_eq!(federation.progress.lock().unwrap().starts, [0; 3]);
+    cancelled.store(false, Ordering::Release);
+
+    federation.progress.lock().unwrap().interrupt = Some(Arc::clone(&cancelled));
+    let after = root.join("signal-after");
+    let (code, shown, screen) = run(&after, "late signal", &|_| {});
+    assert_eq!(code, 1, "{screen}");
+    assert!(!shown.contains("Vault is ready."));
+    assert!(screen.contains("Stop every guardian"), "{screen}");
+    assert!(screen.contains("DO NOT FUND THIS VAULT"));
+    assert!(screen.contains(after.join("sealed").to_str().unwrap()));
+    {
+        let mut state = federation.progress.lock().unwrap();
+        assert_ne!(state.starts, [0; 3]);
+        state.starts = [0; 3];
+        state.interrupt = None;
+    }
+    cancelled.store(false, Ordering::Release);
     let (code, shown, screen) = run(&output, "another first pass", &|_| {});
     assert_eq!(code, 0, "{screen}");
     assert!(shown.contains("Vault is ready."));
@@ -265,4 +313,59 @@ fn setup_publishes_one_complete_set_and_retries_until_every_guardian_serves() {
     assert!(check_backup(&output.join("sealed"), None).is_ok());
     fs::remove_dir_all(root).unwrap();
     encoded.zeroize();
+}
+
+#[test]
+fn a_silent_first_tls_endpoint_leaves_time_for_the_next_exchange() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let answering = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoints = vec![vec![
+        silent.local_addr().unwrap().to_string(),
+        answering.local_addr().unwrap().to_string(),
+    ]];
+    let seed = random::<32>().unwrap();
+    let peer = tls::public_key(&seed).unwrap();
+    let tls = tls::setup_listener(&seed).unwrap();
+    let client =
+        tls::setup_coordinator(&random().unwrap(), &Key::generate().unwrap(), peer).unwrap();
+    let guardians = Guardians::for_setup(endpoints, vec![client]);
+    answering.set_nonblocking(true).unwrap();
+    let worker = thread::spawn(move || {
+        for expected in ["/setup/pair", "/healthz"] {
+            let until = Instant::now() + Duration::from_secs(3);
+            let socket = loop {
+                if let Ok((socket, _)) = answering.accept() {
+                    break socket;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "the second endpoint never received a connection"
+                );
+                thread::sleep(Duration::from_millis(5));
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut stream = BufReader::new(StreamOwned::new(
+                ServerConnection::new(Arc::clone(&tls)).unwrap(),
+                socket,
+            ));
+            assert_eq!(read_request(&mut stream).unwrap().0, expected);
+            write_reply(stream.get_mut(), 200, json!({})).unwrap();
+            stream.get_mut().conn.send_close_notify();
+            stream.get_mut().flush().unwrap();
+        }
+    });
+    let cancelled = Arc::new(AtomicBool::new(false));
+    for (line, bytes) in [
+        ("POST /setup/pair", b"{}".as_slice()),
+        ("GET /healthz", b"".as_slice()),
+    ] {
+        let deadline = Instant::now() + Duration::from_millis(1_200);
+        let answer = exchange(&guardians, 0, line, bytes, deadline, &cancelled, || {
+            Some(deadline)
+        });
+        assert!(matches!(answer, Answer::Accepted(_)));
+    }
+    worker.join().unwrap();
 }

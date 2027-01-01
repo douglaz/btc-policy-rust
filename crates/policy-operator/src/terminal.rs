@@ -7,6 +7,7 @@ use rustix::io::Errno;
 use rustix::termios::{isatty, tcgetattr, tcsetattr, LocalModes, OptionalActions, Termios};
 use std::io::Write;
 use std::os::fd::BorrowedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
@@ -55,12 +56,41 @@ enum End {
     Input,
 }
 
+/// An input wait that checks for an interrupt without buffering the next byte.
+pub(crate) fn setup_read(
+    input: BorrowedFd<'_>,
+    bytes: &mut [u8],
+    cancelled: &AtomicBool,
+) -> Result<usize, Errno> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let mut fds = [PollFd::new(&input, PollFlags::IN)];
+    let interval = Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Errno::CANCELED);
+        }
+        match poll(&mut fds, Some(&interval)) {
+            Ok(0) | Err(Errno::INTR) => {}
+            Ok(_) => match rustix::io::read(input, &mut *bytes) {
+                Err(Errno::AGAIN | Errno::INTR) => {}
+                result => return result,
+            },
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Read one line of at most `cap` bytes and nothing after it.
-fn line(input: BorrowedFd<'_>, cap: usize) -> Result<(Locked<Line>, End), String> {
+fn line(input: BorrowedFd<'_>, cap: usize, cancelled: Option<&AtomicBool>) -> Result<(Locked<Line>, End), String> {
     let mut line = Locked::<Line>::new()?;
     loop {
         let size = line.size;
-        let count = match rustix::io::read(input, &mut line.bytes[size..=size]) {
+        let bytes = &mut line.bytes[size..=size];
+        let read = match cancelled {
+            Some(flag) => setup_read(input, bytes, flag),
+            None => rustix::io::read(input, &mut *bytes),
+        };
+        let count = match read {
             Err(Errno::INTR) => continue,
             Err(error) => return Err(format!("standard input cannot be read: {error}")),
             Ok(count) => count,
@@ -81,7 +111,14 @@ fn line(input: BorrowedFd<'_>, cap: usize) -> Result<(Locked<Line>, End), String
 /// Whether the next line is exactly this text. The end of the input confirms nothing.
 pub(crate) fn typed(input: BorrowedFd<'_>, text: &str) -> bool {
     matches!(
-        line(input, text.len().min(LONGEST)),
+        line(input, text.len().min(LONGEST), None),
+        Ok((line, End::Newline)) if &line.bytes[..line.size] == text.as_bytes()
+    )
+}
+
+pub(crate) fn setup_typed(input: BorrowedFd<'_>, text: &str, cancelled: &AtomicBool) -> bool {
+    matches!(
+        line(input, text.len().min(LONGEST), Some(cancelled)),
         Ok((line, End::Newline)) if &line.bytes[..line.size] == text.as_bytes()
     )
 }
@@ -143,22 +180,22 @@ impl Drop for Quiet<'_> {
 /// Ask for the PIN with the echo off. It is the last thing that the command reads, so it can end with
 /// the input.
 pub(crate) fn pin(input: BorrowedFd<'_>, err: &mut dyn Write) -> Result<Pin, Stop> {
-    read_pin(input, err, "PIN: ", LONGEST, false)
+    read_pin(input, err, "PIN: ", LONGEST, None)
 }
 
-pub(crate) fn setup_pin(input: BorrowedFd<'_>, err: &mut dyn Write, prompt: &str) -> Result<Pin, Stop> {
-    read_pin(input, err, prompt, 63, true)
+pub(crate) fn setup_pin(input: BorrowedFd<'_>, err: &mut dyn Write, prompt: &str, cancelled: &AtomicBool) -> Result<Pin, Stop> {
+    read_pin(input, err, prompt, 63, Some(cancelled))
 }
 
-fn read_pin(input: BorrowedFd<'_>, err: &mut dyn Write, prompt: &str, cap: usize, newline: bool) -> Result<Pin, Stop> {
+fn read_pin(input: BorrowedFd<'_>, err: &mut dyn Write, prompt: &str, cap: usize, cancelled: Option<&AtomicBool>) -> Result<Pin, Stop> {
     let mut quiet = Quiet::new(input)?;
     say(err, prompt)?;
-    let read = line(input, cap);
+    let read = line(input, cap, cancelled);
     if quiet.restore()? {
         say(err, "\n")?;
     }
     let (line, end) = read?;
-    if newline && end != End::Newline {
+    if cancelled.is_some() && end != End::Newline {
         return Err("the PIN line is incomplete".into());
     }
     if line.size == 0 {

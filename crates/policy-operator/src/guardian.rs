@@ -1,13 +1,14 @@
 //! One bounded exchange with one endpoint of a guardian (`OPR-48` to `OPR-50`). It knows whether a
 //! request byte can have left this machine, and judges nothing that comes back.
 
-use policy_btc::ended_reply;
+use policy_btc::{content_length, ended_reply};
 use policy_crypto::rev5::Key;
 use policy_fed::rev5::{socket, tls, CheckedManifest, Manifest};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use socket2::{Domain, Socket, Type};
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use zeroize::Zeroizing;
@@ -49,6 +50,7 @@ pub(crate) struct Reply {
     raw: Zeroizing<Vec<u8>>,
     /// The stream ended, within the cap.
     ended: bool,
+    cap: usize,
 }
 
 impl Reply {
@@ -57,6 +59,15 @@ impl Reply {
         let (status, body) = ended_reply(&self.raw);
         (status, body.filter(|_| self.ended))
     }
+    pub(crate) fn incomplete(&self) -> bool {
+        if self.raw.len() > self.cap { return false; }
+        let Some(head) = self.raw.windows(4).position(|part| part == b"\r\n\r\n") else {
+            return true;
+        };
+        matches!(content_length(&self.raw[..head]), Ok(Some(length))
+            if length > self.raw.len() - head - 4)
+    }
+
 }
 
 #[cfg(test)]
@@ -67,12 +78,26 @@ impl Reply {
         Self {
             raw: Zeroizing::new(raw.into()),
             ended: true,
+            cap: usize::MAX,
         }
     }
 }
 
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
+trait Stream: Read + Write {
+    fn set_deadline(&mut self, end: Instant);
+}
+
+impl Stream for socket::DeadlineSocket {
+    fn set_deadline(&mut self, end: Instant) {
+        socket::DeadlineSocket::set_deadline(self, end);
+    }
+}
+
+impl Stream for StreamOwned<ClientConnection, socket::DeadlineSocket> {
+    fn set_deadline(&mut self, end: Instant) {
+        self.sock.set_deadline(end);
+    }
+}
 
 impl Guardians {
     /// The credential, where the vault's guardians are on a network, signs the certificate of this
@@ -113,9 +138,22 @@ impl Guardians {
         call: &Call<'_>,
         deadline: Instant,
     ) -> Exchange {
+        self.exchange_checked(node, endpoint, call, deadline, None, || Some(deadline))
+    }
+
+    pub(crate) fn exchange_checked(
+        &self,
+        node: usize,
+        endpoint: usize,
+        call: &Call<'_>,
+        open_until: Instant,
+        cancelled: Option<&Arc<AtomicBool>>,
+        before_write: impl FnOnce() -> Option<Instant>,
+    ) -> Exchange {
+        let halted = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
         let name = &self.endpoints[node][endpoint];
-        let found = socket::resolve(name, deadline, || false).unwrap_or_default();
-        let opened = found.into_iter().find_map(|address| self.open(node, address, deadline));
+        let found = socket::resolve(name, open_until, halted).unwrap_or_default();
+        let opened = found.into_iter().find_map(|address| self.open(node, address, open_until, cancelled));
         let Some(mut stream) = opened else {
             return Exchange::NotSent;
         };
@@ -140,7 +178,12 @@ impl Guardians {
         let mut reply = Reply {
             raw: Zeroizing::new(Vec::with_capacity(call.cap + 1)),
             ended: false,
+            cap: call.cap,
         };
+        let Some(deadline) = (!halted()).then(before_write).flatten() else {
+            return Exchange::NotSent;
+        };
+        stream.set_deadline(deadline);
         let written = stream
             .write_all(&head)
             .and_then(|()| stream.write_all(call.body))
@@ -153,11 +196,21 @@ impl Guardians {
 
     /// A connection that is ready for the first byte of the request. A guardian on a network has proved
     /// its sealed key by then, and a failure up to here has sent nothing of the request.
-    fn open(&self, node: usize, address: SocketAddr, deadline: Instant) -> Option<Box<dyn Stream>> {
+    fn open(
+        &self,
+        node: usize,
+        address: SocketAddr,
+        deadline: Instant,
+        cancelled: Option<&Arc<AtomicBool>>,
+    ) -> Option<Box<dyn Stream>> {
         socket::remaining(deadline).ok()?;
         let socket = Socket::new(Domain::for_address(address), Type::STREAM, None).ok()?;
         socket::start_connect(&socket, address).ok()?;
-        let mut stream = socket::finish_connect(socket, deadline, || false).ok()?;
+        let halted = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
+        let mut stream = socket::finish_connect(socket, deadline, halted).ok()?;
+        if let Some(flag) = cancelled {
+            stream.set_cancel(Arc::clone(flag));
+        }
         let Some(dial) = &self.dial else {
             return Some(Box::new(stream));
         };

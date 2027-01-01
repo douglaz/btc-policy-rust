@@ -262,36 +262,71 @@ impl Slot {
     }
 }
 
+pub enum EnrollmentError {
+    Invalid,
+    Host(String),
+}
+
+impl From<EnrollmentError> for String {
+    fn from(error: EnrollmentError) -> Self {
+        match error {
+            EnrollmentError::Invalid => "invalid PIN enrollment".into(),
+            EnrollmentError::Host(detail) => detail,
+        }
+    }
+}
+
 impl Pins {
     pub fn enroll(normal: &[u8], duress: &[u8], weak: bool) -> Result<Self, String> {
-        Self::with_salts(normal, duress, weak, [random()?, random()?])
+        Self::with_salts(normal, duress, weak, [random()?, random()?], || true).map_err(String::from)
+    }
+
+    pub fn enroll_until(
+        normal: &[u8],
+        duress: &[u8],
+        weak: bool,
+        deadline: std::time::Instant,
+    ) -> Result<Self, EnrollmentError> {
+        let salt = || random().map_err(EnrollmentError::Host);
+        Self::with_salts(normal, duress, weak, [salt()?, salt()?], || {
+            std::time::Instant::now() < deadline
+        })
     }
 
     /// Two equal salts come only from a broken random generator, which also drew the keys (`MAN-21`).
-    fn with_salts(normal: &[u8], duress: &[u8], weak: bool, salts: [[u8; 16]; 2]) -> Result<Self, String> {
+    fn with_salts(
+        normal: &[u8],
+        duress: &[u8],
+        weak: bool,
+        salts: [[u8; 16]; 2],
+        mut in_time: impl FnMut() -> bool,
+    ) -> Result<Self, EnrollmentError> {
         if salts[0] == salts[1] {
-            return Err("the random generator gave one salt twice".into());
+            return Err(EnrollmentError::Host("the random generator gave one salt twice".into()));
         }
         if [normal, duress]
             .iter()
             .any(|pin| pin.is_empty() || pin.len() > 64)
         {
-            return Err("invalid PIN enrollment".into());
+            return Err(EnrollmentError::Invalid);
         }
-        let mut left = Zeroizing::new([0u8; 65]);
-        let mut right = Zeroizing::new([0u8; 65]);
-        for (pin, padded) in [(normal, &mut left), (duress, &mut right)] {
-            padded[0] = pin.len() as u8;
-            padded[1..=pin.len()].copy_from_slice(pin);
+        let mut equal = (normal.len() as u8).ct_eq(&(duress.len() as u8));
+        for index in 0..64 {
+            let digit = |pin: &[u8]| pin.get(index).copied().unwrap_or(0);
+            equal &= digit(normal).ct_eq(&digit(duress));
         }
-        if bool::from(left.ct_eq(&*right)) {
-            return Err("invalid PIN enrollment".into());
+        if bool::from(equal) {
+            return Err(EnrollmentError::Invalid);
         }
-        drop((left, right));
-        let mut slots = Locked::<[Slot; 2]>::new()?;
-        let first = random::<1>()?[0] & 1;
+        let mut slots = Locked::<[Slot; 2]>::new().map_err(EnrollmentError::Host)?;
+        let first = random::<1>().map_err(EnrollmentError::Host)?[0] & 1;
         for (role, pin) in [(0, normal), (1, duress)] {
-            slots[usize::from(role ^ first)].enroll(pin, role, weak, salts[usize::from(role)])?;
+            if !in_time() {
+                return Err(EnrollmentError::Host("PIN enrollment deadline passed".into()));
+            }
+            slots[usize::from(role ^ first)]
+                .enroll(pin, role, weak, salts[usize::from(role)])
+                .map_err(EnrollmentError::Host)?;
         }
         Ok(Self { slots, weak })
     }
@@ -351,9 +386,23 @@ mod tests {
 
     #[test]
     fn equal_salts_enroll_no_pins() {
-        let enroll = |salts| Pins::with_salts(b"1234", b"9876", true, salts);
+        let enroll = |salts| Pins::with_salts(b"1234", b"9876", true, salts, || true);
         assert!(enroll([[1; 16], [2; 16]]).is_ok());
         assert!(enroll([[1; 16], [1; 16]]).is_err());
+    }
+
+    #[test]
+    fn pin_enrollment_checks_its_deadline_before_each_hash() {
+        let expired = std::time::Instant::now();
+        let outcome = Pins::enroll_until(b"1234", b"9876", true, expired);
+        assert!(matches!(outcome, Err(EnrollmentError::Host(detail)) if detail == "PIN enrollment deadline passed"));
+        let mut checks = 0;
+        let outcome = Pins::with_salts(b"1234", b"9876", true, [[1; 16], [2; 16]], || {
+            checks += 1;
+            checks == 1
+        });
+        assert_eq!(checks, 2);
+        assert!(matches!(outcome, Err(EnrollmentError::Host(detail)) if detail == "PIN enrollment deadline passed"));
     }
 
     #[test]

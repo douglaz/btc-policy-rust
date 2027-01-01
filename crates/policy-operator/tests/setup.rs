@@ -26,7 +26,7 @@ use std::process::{Command, Stdio};
 struct Fixture {
     root: PathBuf,
     spec: Value,
-    members: Vec<(Key, Option<[u8; 33]>)>,
+    members: Vec<(Key, [u8; 33])>,
 }
 
 impl Drop for Fixture {
@@ -47,7 +47,7 @@ impl Fixture {
         spec["recovery_timelock"] = json!(4194308);
         spec["policy"]["hold_secs"] = json!(15);
         spec["policy"]["duress_delay_secs"] = json!(1);
-        let mut members: Vec<_> = (0..3).map(|_| (Key::generate().unwrap(), None)).collect();
+        let mut members: Vec<_> = (0..3).map(|_| support::member()).collect();
         members.sort_by_key(|(key, _)| key.public_key());
         Self {
             root,
@@ -85,7 +85,7 @@ impl Fixture {
                     json!(hex::encode(key.public_key())),
                     guardian["signing_pubkey"]
                 );
-                (key, Some(parent))
+                (key, parent)
             })
             .collect();
         fixture.members.sort_by_key(|(key, _)| key.public_key());
@@ -216,7 +216,7 @@ fn altered(text: &str, change: impl Fn(&mut Vec<u8>)) -> String {
     format!("{origin}]{}", base58check_encode(&bytes))
 }
 
-/// The JSON pointer of every value in the ceremony input.
+/// The JSON pointer of every value in the setup input.
 /// `CNF-187`: the check of the sealed file, by both readers of a whole set. The index is refreshed, so
 /// that only the content can be refused.
 #[test]
@@ -558,6 +558,30 @@ fn setup_input_is_closed_and_pasted_input_is_private() {
     let mut fixture = Fixture::new();
     let text = fixture.spec.to_string();
     support::validate_input(&text).unwrap();
+    for required in [
+        "max_msg_bytes",
+        "hot_max_per_tx",
+        "hot_max_per_window",
+        "hot_window_secs",
+        "max_derivation_index",
+        "escape_feerate_floor",
+        "escape_coverage_pct",
+        "policy_version",
+        "refresh_min_interval_secs",
+        "refresh_max_feerate",
+        "max_commitment_age_secs",
+    ] {
+        let mut missing = fixture.spec.clone();
+        assert!(missing["policy"]
+            .as_object_mut()
+            .unwrap()
+            .remove(required)
+            .is_some());
+        assert!(
+            support::validate_input(&missing.to_string()).is_err(),
+            "{required}"
+        );
+    }
     for bad in [
         text.replacen(r#""network":"#, r#""network":"regtest","network":"#, 1),
         text.replace(r#""hold_secs":15"#, r#""hold_secs":9.5"#),
@@ -830,4 +854,89 @@ fn key_new_is_exclusive_and_the_coordinator_refuses_an_existing_output() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--out exists already"));
+}
+
+#[test]
+fn a_signal_before_setup_can_start_reports_that_no_guardian_started() {
+    use rustix::process::{kill_process, Pid, Signal};
+    use std::io::{BufRead, BufReader, Read};
+
+    for signal in [Signal::INT, Signal::TERM] {
+        let fixture = Fixture::new();
+        let binary = env!("CARGO_BIN_EXE_btc-policy-operator-rs");
+        let credential = fixture.root.join("key");
+        let key = Command::new(binary)
+            .args(["key", "new", "--out"])
+            .arg(&credential)
+            .output()
+            .unwrap();
+        assert!(key.status.success());
+        let public = String::from_utf8(key.stdout).unwrap();
+        let mut spec = fixture.spec.clone();
+        spec["coordinator_auth_pubkey"] = json!(public.trim().strip_prefix("pubkey ").unwrap());
+        let input = fixture.root.join("input.json");
+        fs::write(&input, spec.to_string()).unwrap();
+        let out = fixture.root.join("vault");
+        let mut setup = Command::new(binary)
+            .arg("setup")
+            .arg("--key")
+            .arg(credential)
+            .arg("--input")
+            .arg(input)
+            .arg("--out")
+            .arg(&out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(setup.stderr.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("to confirm:") {
+            line.clear();
+            assert_ne!(
+                stderr.read_line(&mut line).unwrap(),
+                0,
+                "the timelock was not shown"
+            );
+        }
+        kill_process(Pid::from_child(&setup), signal).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let status = loop {
+            if let Some(status) = setup.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                setup.kill().unwrap();
+                setup.wait().unwrap();
+                panic!("setup did not leave its input prompt after the signal");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(1));
+        let mut messages = String::new();
+        stderr.read_to_string(&mut messages).unwrap();
+        assert!(messages.contains("No guardian was started."), "{messages}");
+        assert!(messages.contains("setup was interrupted"), "{messages}");
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn a_read_credential_output_requires_the_same_parent_checks_as_the_set() {
+    let fixture = Fixture::new();
+    let parent = fixture.root.join("shared");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
+        .args(["setup", "--allow-shared-parent", "--key"])
+        .arg(fixture.root.join("unused.key"))
+        .arg("--out")
+        .arg(fixture.root.join("vault"))
+        .arg("--read-credential-out")
+        .arg(parent.join("credentials"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("owner-controlled namespace"));
 }

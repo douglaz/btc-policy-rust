@@ -306,6 +306,14 @@ RUST_CONTROLS = [
         "guardian_start.rs::a_guardian_applies_the_pilot_and_test_override_at_endorsement",
     ),
     (
+        "endorsement-ignores-guardian-endpoints",
+        "policy-node",
+        "policy-node/src/rev5/setup.rs",
+        " && manifest.nodes[id].transport_endpoints == self.host.endpoints",
+        "",
+        "guardian_start.rs::retired_keys_and_a_refused_endorsement_clear_earlier_state",
+    ),
+    (
         "stale-endorsed-configuration-accepted",
         "policy-node",
         "policy-node/src/rev5/setup.rs",
@@ -325,8 +333,8 @@ RUST_CONTROLS = [
         "timelock-confirmation-ignored",
         "policy-operator",
         "policy-operator/src/setup.rs",
-        "    lock.ask(io.input, io.err)?;",
-        "    let _ = lock.ask(io.input, io.err);",
+        "    lock.ask(io.input, io.err, cancelled)?;",
+        "    let _ = lock.ask(io.input, io.err, cancelled);",
         "setup.rs::the_operator_confirms_the_recovery_timelock_before_it_pairs",
     ),
     (

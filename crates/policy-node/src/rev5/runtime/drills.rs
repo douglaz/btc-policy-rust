@@ -231,25 +231,26 @@ impl Federation {
         let folder = Folder::new("federation");
         let (user, coordinator) = (Key::generate().unwrap(), Key::generate().unwrap());
         let mut parents = Vec::new();
-        let mut held: Vec<_> = (0..GUARDIANS.get())
+        let mut held_bundles: Vec<_> = (0..GUARDIANS.get())
             .map(|_| {
                 let parent = Key::generate().unwrap();
                 parents.push(Key::from_hex(hex::encode(parent.secret_bytes()).as_bytes()).unwrap());
                 let mut drawn = Some(parent);
-                let (Keys { signing, channel }, _) = Keys::generate(|| Ok(drawn.take().unwrap())).unwrap();
-                Held {
+                let (Keys { signing, channel }, bundle) = Keys::generate(|| Ok(drawn.take().unwrap())).unwrap();
+                (Held {
                     channel,
                     signing,
                     pins: Pins::enroll(NORMAL_PIN.as_bytes(), DURESS_PIN.as_bytes(), true).unwrap(),
-                }
+                }, bundle)
             })
             .collect();
-        held.sort_by_key(|held| held.signing.public_key());
+        held_bundles.sort_by_key(|(held, _)| held.signing.public_key());
+        let (held, bundles): (Vec<_>, Vec<_>) = held_bundles.into_iter().unzip();
         let ports = free_ports(GUARDIANS.get());
         let cold = [(); 3].map(|()| Key::generate().unwrap());
         let mut spec = fixture::sample();
-        let guardians = || held.iter().zip(&ports).map(|(held, port)| {
-            (fixture::bundle(&held.signing, None), vec![format!("127.0.0.1:{port}")])
+        let guardians = || bundles.iter().zip(&ports).map(|(bundle, port)| {
+            (bundle.clone(), vec![format!("127.0.0.1:{port}")])
         }).collect();
         spec["user_pubkey"] = json!(hex::encode(user.public_key()));
         spec["coordinator_auth_pubkey"] = json!(hex::encode(coordinator.public_key()));

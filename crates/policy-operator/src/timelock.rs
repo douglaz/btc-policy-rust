@@ -2,7 +2,8 @@
 //! question that it asks before it writes anything (`OPR-78`, `OPR-79`).
 
 use crate::recover::hundredths;
-use crate::terminal::typed;
+use crate::terminal::setup_typed;
+use std::sync::atomic::AtomicBool;
 use policy_fed::rev5::GuardianConfig;
 use std::io::Write;
 use std::os::fd::BorrowedFd;
@@ -70,7 +71,7 @@ impl Timelock {
     }
 
     /// Show the lock and take the confirmation.
-    pub fn ask(&self, input: BorrowedFd<'_>, err: &mut dyn Write) -> Result<(), String> {
+    pub fn ask(&self, input: BorrowedFd<'_>, err: &mut dyn Write, cancelled: &AtomicBool) -> Result<(), String> {
         let warning = if self.short() {
             "WARNING: this is below the default of 180.00 days. Once it is over, two recovery keys move the coins alone.\n"
         } else {
@@ -80,7 +81,7 @@ impl Timelock {
         err.write_all(question.as_bytes())
             .and_then(|()| err.flush())
             .map_err(|error| format!("the question cannot be shown: {error}"))?;
-        if typed(input, &self.answer()) {
+        if setup_typed(input, &self.answer(), cancelled) {
             Ok(())
         } else {
             Err("the recovery timelock was not confirmed. Nothing was written".into())

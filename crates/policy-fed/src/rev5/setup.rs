@@ -4,21 +4,24 @@ use super::{closed_json, endpoint, CONFIG_LIMIT, MAX_BODY};
 use crate::object_only;
 use policy_btc::rev5::{hex_bytes, pubkey};
 use policy_crypto::{rev5::tagged_hash, sha256};
+use policy_ffi::locked::Locked;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const PAIR_PATH: &str = "/setup/pair";
 pub const ENDORSE_PATH: &str = "/setup/endorse";
 pub const PREPARE_PATH: &str = "/setup/prepare";
 pub const START_PATH: &str = "/setup/start";
 
+pub const PREPARE_LIMIT: usize = 16_384;
+
 pub const BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn body_limit(path: &str) -> Option<usize> {
     match path {
         PAIR_PATH | START_PATH => Some(4096),
-        PREPARE_PATH => Some(16_384),
+        PREPARE_PATH => Some(PREPARE_LIMIT),
         ENDORSE_PATH => Some(MAX_BODY),
         _ => None,
     }
@@ -160,20 +163,20 @@ impl<'de> Deserialize<'de> for SecretText {
         // The JSON reader normally unescapes strings into its own reusable scratch buffer.
         // Borrow the encoded string and decode directly into an allocation that is wiped.
         let raw = <&serde_json::value::RawValue>::deserialize(source)?;
-        decode_secret(raw.get())
-            .map(Self)
-            .ok_or_else(|| serde::de::Error::custom("invalid secret text"))
+        let mut decoded = Zeroizing::new(String::with_capacity(raw.get().len()));
+        decode_secret(raw.get(), &mut *decoded)
+            .ok_or_else(|| serde::de::Error::custom("invalid secret text"))?;
+        Ok(Self(decoded))
     }
 }
 
-fn decode_secret(text: &str) -> Option<Zeroizing<String>> {
+fn decode_secret(text: &str, decoded: &mut impl std::fmt::Write) -> Option<()> {
     let mut rest = text.strip_prefix('"')?.strip_suffix('"')?;
     if rest.bytes().any(|byte| byte < 0x20) {
         return None;
     }
-    let mut decoded = Zeroizing::new(String::with_capacity(rest.len()));
     while let Some((plain, escape)) = rest.split_once('\\') {
-        decoded.push_str(plain);
+        decoded.write_str(plain).ok()?;
         let (kind, tail) = escape.as_bytes().split_first()?;
         rest = std::str::from_utf8(tail).ok()?;
         let escaped = match kind {
@@ -202,10 +205,64 @@ fn decode_secret(text: &str) -> Option<Zeroizing<String>> {
             }
             _ => return None,
         };
-        decoded.push(escaped);
+        let mut utf8 = Zeroizing::new([0; 4]);
+        decoded.write_str(escaped.encode_utf8(&mut *utf8)).ok()?;
     }
-    decoded.push_str(rest);
-    Some(decoded)
+    decoded.write_str(rest).ok()
+}
+
+/// A setup PIN decoded straight into locked pages. Keep validating the JSON after
+/// the byte limit so an invalid encoding still fails at the decoding step.
+pub struct SetupPin {
+    bytes: Option<Locked<PinBytes>>,
+    length: usize,
+}
+
+struct PinBytes([u8; 63]);
+
+impl Default for PinBytes {
+    fn default() -> Self {
+        Self([0; 63])
+    }
+}
+
+impl Zeroize for PinBytes {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl std::fmt::Write for SetupPin {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let end = self.length.saturating_add(text.len());
+        if let Some(page) = &mut self.bytes {
+            if let Some(target) = page.0.get_mut(self.length..end) {
+                target.copy_from_slice(text.as_bytes());
+            }
+        }
+        self.length = end;
+        Ok(())
+    }
+}
+
+impl SetupPin {
+    pub fn bytes(&self) -> Result<Option<&[u8]>, &'static str> {
+        let page = self.bytes.as_ref().ok_or("could not lock a setup PIN")?;
+        Ok(page.0.get(..self.length).filter(|value| !value.is_empty()))
+    }
+}
+
+impl<'de> Deserialize<'de> for SetupPin {
+    fn deserialize<D: Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
+        let raw = <&serde_json::value::RawValue>::deserialize(source)?;
+        let mut pin = Self {
+            bytes: Locked::new().ok(),
+            length: 0,
+        };
+        decode_secret(raw.get(), &mut pin)
+            .ok_or_else(|| serde::de::Error::custom("invalid PIN text"))?;
+        Ok(pin)
+    }
 }
 
 fn unicode_escape(rest: &str) -> Option<(u16, &str)> {
@@ -263,8 +320,8 @@ pub struct Prepare {
     pub check: String,
     pub attempt: String,
     pub endorsements: Vec<String>,
-    pub normal_pin: SecretText,
-    pub duress_pin: SecretText,
+    pub normal_pin: SetupPin,
+    pub duress_pin: SetupPin,
     #[serde(default, deserialize_with = "credential")]
     pub read_credential: Option<SecretText>,
 }
@@ -303,7 +360,9 @@ impl Request {
                 (request.configuration.len() <= CONFIG_LIMIT).then_some(Self::Endorse(request))
             }
             PREPARE_PATH => {
-                let request: Prepare = closed_json(text).ok()?;
+                // This object has only string fields and an array of strings. Avoid the
+                // number normalizer, which can copy a rejected request into the heap.
+                let request: Prepare = serde_json::from_str(text).ok()?;
                 let check = hex_bytes(&request.check).ok()?;
                 let attempt = hex_bytes(&request.attempt).ok()?;
                 let read = request
@@ -383,15 +442,46 @@ mod tests {
 
     #[test]
     fn pin_text_is_decoded_without_retaining_the_encoded_secret() {
-        let text: SecretText = serde_json::from_str(r#""a\r\u00e9\ud83d\udd11\\\"""#).unwrap();
-        assert!(text.text() == "a\ré🔑\\\"");
+        let text: SetupPin = serde_json::from_str(r#""a\r\u00e9\ud83d\udd11\\\"""#).unwrap();
+        assert!(text.bytes().unwrap().unwrap() == "a\ré🔑\\\"".as_bytes());
+        let address = text.bytes().unwrap().unwrap().as_ptr() as usize;
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut pin_region = false;
+        let mut found = false;
+        for line in maps.lines() {
+            if let Some((lo, hi)) = line
+                .split_whitespace()
+                .next()
+                .and_then(|word| word.split_once('-'))
+            {
+                if let (Ok(lo), Ok(hi)) =
+                    (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+                {
+                    pin_region = (lo..hi).contains(&address);
+                }
+            }
+            if pin_region && line.starts_with("VmFlags:") {
+                let flags: Vec<_> = line.split_ascii_whitespace().collect();
+                assert!(flags.contains(&"lo") && flags.contains(&"dd"));
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "decoded PIN mapping was not found");
+        for size in [0, 63, 64, 200] {
+            let text: SetupPin = serde_json::from_str(&format!("{:?}", "x".repeat(size))).unwrap();
+            assert_eq!(
+                text.bytes().unwrap().map(<[u8]>::len),
+                (size == 63).then_some(63)
+            );
+        }
         for bad in [
             r#""\ud83d!""#,
             r#""\ud83d\u0041""#,
             r#""\udd11""#,
             r#""\u00+1""#,
         ] {
-            assert!(serde_json::from_str::<SecretText>(bad).is_err());
+            assert!(serde_json::from_str::<SetupPin>(bad).is_err());
         }
     }
 }

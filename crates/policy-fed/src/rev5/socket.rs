@@ -3,8 +3,8 @@
 
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -100,12 +100,17 @@ pub fn finish_connect(
 pub struct DeadlineSocket {
     stream: TcpStream,
     deadline: Instant,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl DeadlineSocket {
     pub fn new(stream: TcpStream, deadline: Instant) -> io::Result<Self> {
         stream.set_nodelay(true)?;
-        Ok(Self { stream, deadline })
+        Ok(Self {
+            stream,
+            deadline,
+            cancelled: None,
+        })
     }
 
     pub fn renew(&mut self) {
@@ -114,6 +119,40 @@ impl DeadlineSocket {
 
     pub fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = deadline;
+    }
+
+    pub fn set_cancel(&mut self, cancelled: Arc<AtomicBool>) {
+        self.cancelled = Some(cancelled);
+    }
+
+    fn wait(&self) -> io::Result<Duration> {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let left = remaining(self.deadline)?;
+        Ok(if self.cancelled.is_some() {
+            left.min(Duration::from_millis(100))
+        } else {
+            left
+        })
+    }
+
+    fn write_until(
+        &self,
+        mut write: impl FnMut(&TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        loop {
+            self.stream.set_write_timeout(Some(self.wait()?))?;
+            match write(&self.stream).map_err(expired) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut && self.cancelled.is_some() => {}
+                result => return result,
+            }
+        }
     }
 
     pub fn cork(&self, enabled: bool) -> io::Result<()> {
@@ -136,7 +175,7 @@ impl Read for DeadlineSocket {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         // The kernel may stretch a socket timeout by an eighth. A poll keeps to the deadline.
         loop {
-            let wait = remaining(self.deadline)?;
+            let wait = self.wait()?;
             let wait = Timespec {
                 tv_sec: wait.as_secs() as i64,
                 tv_nsec: wait.subsec_nanos().into(),
@@ -152,15 +191,11 @@ impl Read for DeadlineSocket {
 
 impl Write for DeadlineSocket {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.stream
-            .set_write_timeout(Some(remaining(self.deadline)?))?;
-        self.stream.write(bytes).map_err(expired)
+        self.write_until(|mut stream| stream.write(bytes))
     }
 
     fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.stream
-            .set_write_timeout(Some(remaining(self.deadline)?))?;
-        self.stream.write_vectored(buffers).map_err(expired)
+        self.write_until(|mut stream| stream.write_vectored(buffers))
     }
 
     fn flush(&mut self) -> io::Result<()> {

@@ -47,6 +47,12 @@ fn create_file_on(path: &Path, text: &str, shared: bool) -> Result<(), String> {
         Ok(())
     } else {
         file.set_permissions(Permissions::from_mode(0o600))
+            .and_then(|()| {
+                if file.metadata()?.mode() & 0o777 != 0o600 {
+                    return Err(std::io::Error::other("the filesystem did not give the file mode 0600"));
+                }
+                Ok(())
+            })
     };
     let written = restricted.and_then(|()| file.write_all(text.as_bytes()))
         .and_then(|()| file.sync_all());

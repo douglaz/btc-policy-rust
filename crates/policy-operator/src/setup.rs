@@ -20,10 +20,10 @@ use policy_ffi::locked::Locked;
 use serde::Serialize;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
@@ -45,14 +45,41 @@ const RETRY_SETUP: &str =
     "Correct the failure and run setup again with the same coordinator key.\n";
 
 pub fn setup(args: &[OsString], io: &mut Io<'_>) -> u8 {
+    execute(args, io, &Arc::new(AtomicBool::new(false)))
+}
+
+/// CLI setup handles interrupts as a failed run so its secrets are dropped and
+/// any artifacts that were published are named.
+pub fn interruptible(args: &[OsString], io: &mut Io<'_>) -> std::io::Result<u8> {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let int = signal_hook::flag::register(SIGINT, Arc::clone(&cancelled))?;
+    let term = signal_hook::flag::register(SIGTERM, Arc::clone(&cancelled));
+    let result = term.map(|term| {
+        let code = execute(args, io, &cancelled);
+        signal_hook::low_level::unregister(term);
+        code
+    });
+    signal_hook::low_level::unregister(int);
+    result
+}
+
+fn execute(args: &[OsString], io: &mut Io<'_>, cancelled: &Arc<AtomicBool>) -> u8 {
     if args == ["--help"] {
         return status(say(io.out, USAGE), USAGE, io.err);
     }
-    let result = policy_ffi::setup_memory::wipe_freed(|| command(args, io));
+    let result = policy_ffi::setup_memory::wipe_freed(|| command(args, io, cancelled));
     status(result, USAGE, io.err)
 }
 
-fn command(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
+fn interrupted(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("setup was interrupted".into());
+    }
+    Ok(())
+}
+
+fn command(args: &[OsString], io: &mut Io<'_>, cancelled: &Arc<AtomicBool>) -> Result<(), Stop> {
     let flags = ["--allow-shared-parent"];
     let args = Args::read_with(
         args,
@@ -60,55 +87,95 @@ fn command(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
         "",
         &flags,
     )?;
-    let (out, bearer, shared) = match output_paths(&args, args.all(flags[0]).next().is_some()) {
-        Ok(paths) => paths,
-        Err(error) => {
-            say(io.err, RETRY_SETUP)?;
-            return Err(error);
-        }
-    };
+    let (out, bearer, shared) =
+        match output_paths(&args, args.all(flags[0]).next().is_some(), public_namespace) {
+            Ok(paths) => paths,
+            Err(error) => {
+                if cancelled.load(Ordering::Acquire) {
+                    say(io.err, "No guardian was started.\n")?;
+                    interrupted(cancelled)?;
+                }
+                say(io.err, RETRY_SETUP)?;
+                return Err(error);
+            }
+        };
 
     let mut progress = Progress::default();
-    let result = run(&args, &out, bearer.as_deref(), shared, io, &mut progress);
+    let result = run(
+        &args,
+        &out,
+        bearer
+            .as_ref()
+            .map(|(path, shared)| (path.as_path(), *shared)),
+        shared,
+        io,
+        &mut progress,
+        cancelled,
+    );
     if let Err(error) = result {
-        let mut next = if progress.competing {
-            "Another setup reached a guardian. Stop every guardian and begin again only if no other run has said that the vault is ready.\n".to_owned()
-        } else if progress.started {
-            "Stop every guardian and begin again with new guardians and a new output folder.\n"
-                .to_owned()
-        } else if progress.writing {
-            "Inspect the output for a partial set or public records. Run setup again with the same coordinator key and a new output folder.\n".to_owned()
-        } else {
-            RETRY_SETUP.to_owned()
-        };
-        if progress.sealed {
-            next += &format!(
-                "DO NOT FUND THIS VAULT. Remove the set at {}.\n",
-                out.join("sealed").display()
-            );
-        }
-        if let Some(path) = bearer.as_ref().filter(|_| progress.bearers) {
-            next += &format!("Remove the read credential file at {}.\n", path.display());
-        }
-        say(io.err, &next)?;
+        say(
+            io.err,
+            &failure_guidance(
+                &progress,
+                &out,
+                bearer.as_ref().map(|(path, _)| path.as_path()),
+            ),
+        )?;
+        interrupted(cancelled)?;
         return Err(error);
     }
     Ok(())
 }
 
-fn output_paths(args: &Args<'_>, allowed: bool) -> Result<(PathBuf, Option<PathBuf>, bool), Stop> {
+fn failure_guidance(progress: &Progress, out: &Path, bearer: Option<&Path>) -> String {
+    let mut next = if progress.started && progress.competing {
+        "Another setup reached a guardian. Stop every guardian and begin again only if no other run has said that the vault is ready.\n".to_owned()
+    } else if progress.started {
+        "Stop every guardian and begin again with new guardians and a new output folder.\n"
+            .to_owned()
+    } else if progress.writing {
+        "Inspect the output for a partial set or public records. Run setup again with the same coordinator key and a new output folder.\n".to_owned()
+    } else {
+        RETRY_SETUP.to_owned()
+    };
+    if !progress.started {
+        next.insert_str(0, "No guardian was started.\n");
+    }
+    if progress.sealed {
+        next += &format!(
+            "DO NOT FUND THIS VAULT. Remove the set at {}.\n",
+            out.join("sealed").display()
+        );
+    }
+    if let Some(path) = bearer.filter(|_| progress.bearers) {
+        next += &format!("Remove the read credential file at {}.\n", path.display());
+    }
+    next
+}
+
+fn output_paths(
+    args: &Args<'_>,
+    allowed: bool,
+    check_namespace: impl Fn(&Path, bool) -> Result<bool, String>,
+) -> Result<(PathBuf, Option<(PathBuf, bool)>, bool), Stop> {
     let out = new_path("--out", Path::new(args.need("--out")?))?;
-    let shared = public_namespace(out.parent().expect("absolute output path"), allowed)?;
+    let shared = check_namespace(out.parent().expect("absolute output path"), allowed)?;
     let bearer = args
         .path("--read-credential-out")
         .map(|path| new_path("--read-credential-out", &path))
         .transpose()?;
-    if let Some(path) = &bearer {
-        if path.starts_with(&out) {
-            return Err("--read-credential-out must lie outside --out".into());
-        }
-        public_namespace(path.parent().expect("absolute read credential path"), false)?;
-    }
+    let bearer = bearer
+        .map(|path| -> Result<_, Stop> {
+            if path.starts_with(&out) {
+                return Err("--read-credential-out must lie outside --out".into());
+            }
+            let shared = check_namespace(
+                path.parent().expect("absolute read credential path"),
+                allowed,
+            )?;
+            Ok((path, shared))
+        })
+        .transpose()?;
     Ok((out, bearer, shared))
 }
 
@@ -139,11 +206,13 @@ struct Progress {
 fn run(
     args: &Args<'_>,
     out: &Path,
-    bearer_path: Option<&Path>,
+    bearer_path: Option<(&Path, bool)>,
     shared: bool,
     io: &mut Io<'_>,
     progress: &mut Progress,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<(), Stop> {
+    interrupted(cancelled)?;
     let credential_path = Path::new(args.need("--key")?);
     let text = read_secret("the coordinator credential", credential_path, KEY_FILE)
         .map_err(|error| error.to_string())?;
@@ -151,8 +220,8 @@ fn run(
     drop(text);
     let public = hex::encode(key.public_key());
     let mut spec = match args.path("--input") {
-        Some(path) => read_input(&path)?,
-        None => ask_input(io, &public)?,
+        Some(path) => read_input(&path, cancelled)?,
+        None => ask_input(io, &public, cancelled)?,
     };
     if spec.coordinator_auth_pubkey != public {
         return Err("the input coordinator_auth_pubkey differs from --key".into());
@@ -164,10 +233,10 @@ fn run(
         return Err("recovery_timelock must be a positive time-based BIP-68 lock".into());
     }
     let lock = Timelock::new(&spec.network, spec.recovery_timelock);
-    lock.ask(io.input, io.err)?;
-    tell_shared(shared)?;
+    lock.ask(io.input, io.err, cancelled)?;
+    tell_shared(shared || bearer_path.is_some_and(|(_, shared)| shared))?;
     let codes = std::mem::take(&mut spec.guardians);
-    let (pairing, members) = pair(codes, &public, &key, io)?;
+    let (pairing, members) = pair(codes, &public, &key, io, cancelled)?;
     spec.members = members;
     spec.sort_members()?;
 
@@ -194,6 +263,7 @@ fn run(
             "POST /setup/endorse",
             &endorsement,
             ANSWER_WAIT,
+            cancelled,
         )?;
         let endorsed =
             field(&reply, "endorsement").ok_or_else(|| unrecognized(place, "endorse"))?;
@@ -240,14 +310,14 @@ fn run(
     }
     say(io.out, &format!("check code {code}\n"))?;
     say(io.err, "Read the values on one guardian's screen and compare this check code on every guardian. Type yes to confirm:\n")?;
-    if !terminal::typed(io.input, "yes") {
+    if !terminal::setup_typed(io.input, "yes", cancelled) {
         return Err("the guardian comparison was not confirmed".into());
     }
 
     let attempt = random::<32>()?;
     let attempt_text = hex::encode(attempt);
-    let normal = twice(io, "Normal PIN: ", "Repeat Normal PIN: ")?;
-    let duress = twice(io, "Duress PIN: ", "Repeat Duress PIN: ")?;
+    let normal = twice(io, "Normal PIN: ", "Repeat Normal PIN: ", cancelled)?;
+    let duress = twice(io, "Duress PIN: ", "Repeat Duress PIN: ", cancelled)?;
     if normal.same(&duress) {
         return Err("the Normal and Duress PINs must differ".into());
     }
@@ -293,6 +363,7 @@ fn run(
             "POST /setup/prepare",
             &body.0[..length],
             PREPARE_WAIT,
+            cancelled,
         )?;
         if field(&reply, "ready").as_ref().map(|value| value.as_str())
             != Some(attempt_text.as_str())
@@ -301,6 +372,7 @@ fn run(
         }
     }
     drop((normal, duress));
+    interrupted(cancelled)?;
 
     let files = sealed_files(&manifest, &config, wallet_policy)?;
     check_sizes(&files)?;
@@ -334,8 +406,8 @@ fn run(
         .map_err(|error| format!("could not publish sealed set: {error}"))?;
     }
     progress.sealed = true;
-    if let Some(path) = bearer_path {
-        write_bearers(path, &bearers)
+    if let Some((path, shared)) = bearer_path {
+        write_bearers(path, shared, &bearers)
             .map_err(|error| format!("read credential file at {}: {error}", path.display()))?;
         progress.bearers = true;
     }
@@ -351,21 +423,26 @@ fn run(
     for guardian in &spec.members {
         wait(io, guardian.place, "start and serving health")?;
     }
-    progress.started = true;
+    interrupted(cancelled)?;
     (io.at)(At::Sending);
     let nodes: Vec<_> = spec.members.iter().map(|member| member.place).collect();
-    start_all(
+    let first_send = OnceLock::new();
+    let result = start_all(
         &nodes,
         &pairing,
         &serving,
         &attempt_body,
         &attempt,
         &attempt_hash,
-    )
-    .map_err(|failure| {
+        &first_send,
+        cancelled,
+    );
+    progress.started = first_send.get().is_some();
+    result.map_err(|failure| {
         progress.competing = failure.competing;
         failure.message
     })?;
+    interrupted(cancelled)?;
     say(
         io.out,
         &format!(
@@ -375,9 +452,14 @@ fn run(
     )
 }
 
-fn twice(io: &mut Io<'_>, first: &str, again: &str) -> Result<terminal::Pin, Stop> {
-    let first = terminal::setup_pin(io.input, io.err, first)?;
-    let second = terminal::setup_pin(io.input, io.err, again)?;
+fn twice(
+    io: &mut Io<'_>,
+    first: &str,
+    again: &str,
+    cancelled: &AtomicBool,
+) -> Result<terminal::Pin, Stop> {
+    let first = terminal::setup_pin(io.input, io.err, first, cancelled)?;
+    let second = terminal::setup_pin(io.input, io.err, again, cancelled)?;
     if !first.same(&second) {
         return Err("the two entries of the PIN differ".into());
     }
@@ -395,11 +477,11 @@ struct Preparation<'a> {
     read_credential: Option<&'a str>,
 }
 
-struct PrepareBody([u8; 16_384]);
+struct PrepareBody([u8; setup::PREPARE_LIMIT]);
 
 impl Default for PrepareBody {
     fn default() -> Self {
-        Self([0; 16_384])
+        Self([0; setup::PREPARE_LIMIT])
     }
 }
 
@@ -414,6 +496,7 @@ fn pair(
     coordinator: &str,
     key: &Key,
     io: &mut Io<'_>,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<(Guardians, Vec<Guardian>), Stop> {
     if !(3..=15).contains(&codes.len()) || codes.len() % 2 == 0 {
         return Err("setup needs an odd federation of 3 through 15 guardians".into());
@@ -465,7 +548,14 @@ fn pair(
         };
         let mut body = Zeroizing::new(Vec::with_capacity(4096));
         serde_json::to_writer(&mut *body, &request).map_err(|_| "could not encode pairing")?;
-        let reply = answer(&access, place, "POST /setup/pair", &body, ANSWER_WAIT)?;
+        let reply = answer(
+            &access,
+            place,
+            "POST /setup/pair",
+            &body,
+            ANSWER_WAIT,
+            cancelled,
+        )?;
         let bundle: Bundle = artifact_json(&reply).map_err(|_| unrecognized(place, "pair"))?;
         if !bundle.validate() {
             return Err(unrecognized(place, "pair").into());
@@ -486,7 +576,11 @@ fn wait(io: &mut Io<'_>, guardian: usize, phase: &str) -> Result<(), Stop> {
     )
 }
 
-fn write_bearers(path: &Path, bearers: &[Option<Zeroizing<[u8; 32]>>]) -> Result<(), String> {
+fn write_bearers(
+    path: &Path,
+    shared: bool,
+    bearers: &[Option<Zeroizing<[u8; 32]>>],
+) -> Result<(), String> {
     let mut text = Zeroizing::new(String::with_capacity(bearers.len() * 68));
     use std::fmt::Write;
     for (node, value) in bearers.iter().enumerate() {
@@ -495,11 +589,14 @@ fn write_bearers(path: &Path, bearers: &[Option<Zeroizing<[u8; 32]>>]) -> Result
         writeln!(text, "{node} {}", hex.text()).expect("write to a string");
     }
     // These credentials are written only to the owner-only file named by MAN-46.
-    public_namespace(
+    if public_namespace(
         path.parent()
             .ok_or("read credential needs a parent folder")?,
-        false,
-    )?;
+        shared,
+    )? != shared
+    {
+        return Err("the read credential filesystem changed during setup".into());
+    }
     create_file(path, &text)
 }
 
@@ -511,7 +608,15 @@ enum Answer {
     Busy,
 }
 
-fn exchange(from: &Guardians, node: usize, line: &str, body: &[u8], deadline: Instant) -> Answer {
+fn exchange(
+    from: &Guardians,
+    node: usize,
+    line: &str,
+    body: &[u8],
+    deadline: Instant,
+    cancelled: &Arc<AtomicBool>,
+    before_write: impl Fn() -> Option<Instant>,
+) -> Answer {
     let call = Call {
         line,
         body,
@@ -519,12 +624,31 @@ fn exchange(from: &Guardians, node: usize, line: &str, body: &[u8], deadline: In
     };
     let endpoints = from.endpoints()[node];
     for endpoint in 0..endpoints {
-        let Exchange::Sent(reply) = from.exchange(node, endpoint, &call, deadline) else {
+        let Ok(left) = policy_fed::rev5::socket::remaining(deadline) else {
+            break;
+        };
+        let share = left / (endpoints - endpoint) as u32;
+        let open_until = Instant::now() + share.min(policy_fed::rev5::socket::NET_TIMEOUT);
+        let Exchange::Sent(reply) = from.exchange_checked(
+            node,
+            endpoint,
+            &call,
+            open_until,
+            Some(cancelled),
+            &before_write,
+        ) else {
             continue;
         };
         let (status, body) = reply.read();
-        let Some(status) = status else { continue };
-        let Some(text) = body.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+        if reply.incomplete() {
+            if line == "POST /setup/start" {
+                return Answer::Unanswered;
+            }
+            continue;
+        }
+        let Some((status, text)) =
+            status.zip(body.and_then(|bytes| std::str::from_utf8(bytes).ok()))
+        else {
             return Answer::Unrecognized;
         };
         return match status {
@@ -581,11 +705,13 @@ fn answer(
     line: &str,
     body: &[u8],
     patience: Duration,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<Zeroizing<String>, String> {
     let end = Instant::now() + patience;
     let step = line.rsplit('/').next().expect("setup path");
     loop {
-        match exchange(from, node, line, body, end) {
+        interrupted(cancelled)?;
+        match exchange(from, node, line, body, end, cancelled, || Some(end)) {
             Answer::Accepted(reply) => return Ok(reply),
             Answer::Refused(reason) => return Err(format!("guardian {node} {step}: {reason}")),
             Answer::Unrecognized => return Err(unrecognized(node, step)),
@@ -609,6 +735,8 @@ fn start_all(
     body: &[u8],
     attempt: &[u8; 32],
     hash: &str,
+    first_send: &OnceLock<Instant>,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<(), StartFailure> {
     let stopped = AtomicBool::new(false);
     let expected = hex::encode(attempt);
@@ -616,7 +744,9 @@ fn start_all(
         body,
         attempt: &expected,
         hash,
-        deadline: Instant::now() + START_WAIT,
+        deadline: Instant::now() + ANSWER_WAIT,
+        first_send,
+        cancelled,
         stopped: &stopped,
     };
     thread::scope(|scope| {
@@ -627,8 +757,32 @@ fn start_all(
                 window
                     .observe(
                         place,
-                        |until| exchange(pairing, place, "POST /setup/start", window.body, until),
-                        |until| exchange(serving, id, "GET /healthz", &[], until),
+                        |until| {
+                            exchange(
+                                pairing,
+                                place,
+                                "POST /setup/start",
+                                window.body,
+                                until,
+                                cancelled,
+                                || {
+                                    let now = Instant::now();
+                                    if cancelled.load(Ordering::Acquire) || now >= window.until() {
+                                        return None;
+                                    }
+                                    let first = *first_send.get_or_init(|| now);
+                                    Some((first + START_WAIT).min(now + ANSWER_WAIT))
+                                },
+                            )
+                        },
+                        |until| {
+                            if first_send.get().is_none() {
+                                return Answer::Unanswered;
+                            }
+                            exchange(serving, id, "GET /healthz", &[], until, cancelled, || {
+                                Some(until)
+                            })
+                        },
                     )
                     .inspect_err(|_| window.stopped.store(true, Ordering::Release))
             });
@@ -669,10 +823,18 @@ struct StartWindow<'a> {
     attempt: &'a str,
     hash: &'a str,
     deadline: Instant,
+    first_send: &'a OnceLock<Instant>,
+    cancelled: &'a AtomicBool,
     stopped: &'a AtomicBool,
 }
 
 impl StartWindow<'_> {
+    fn until(&self) -> Instant {
+        self.first_send
+            .get()
+            .map_or(self.deadline, |sent| *sent + START_WAIT)
+    }
+
     fn observe(
         &self,
         place: usize,
@@ -685,10 +847,13 @@ impl StartWindow<'_> {
         };
         let mut first = true;
         let mut started = false;
-        while Instant::now() < self.deadline && (first || !self.stopped.load(Ordering::Acquire)) {
+        while Instant::now() < self.until()
+            && !self.cancelled.load(Ordering::Acquire)
+            && (first || !self.stopped.load(Ordering::Acquire))
+        {
             first = false;
             if !started {
-                let until = self.deadline.min(Instant::now() + ANSWER_WAIT);
+                let until = self.until().min(Instant::now() + ANSWER_WAIT);
                 match start(until) {
                     Answer::Accepted(reply)
                         if field(&reply, "started")
@@ -704,7 +869,7 @@ impl StartWindow<'_> {
                     Answer::Unanswered | Answer::Busy => {}
                 }
             }
-            let until = self.deadline.min(Instant::now() + Duration::from_secs(5));
+            let until = self.until().min(Instant::now() + Duration::from_secs(5));
             if let Answer::Accepted(reply) = health(until) {
                 if let Ok(health) = artifact_json::<Health>(&reply) {
                     if health.serving {
@@ -716,7 +881,10 @@ impl StartWindow<'_> {
                     }
                 }
             }
-            thread::sleep(RETRY.min(self.deadline.saturating_duration_since(Instant::now())));
+            thread::sleep(RETRY.min(self.until().saturating_duration_since(Instant::now())));
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(fail("setup was interrupted", false));
         }
         if self.stopped.load(Ordering::Acquire) {
             return Ok(());
@@ -728,7 +896,7 @@ impl StartWindow<'_> {
     }
 }
 
-fn read_input(path: &Path) -> Result<Spec, Stop> {
+fn read_input(path: &Path, cancelled: &AtomicBool) -> Result<Spec, Stop> {
     use std::os::unix::fs::FileTypeExt;
     let facts = path
         .metadata()
@@ -736,10 +904,23 @@ fn read_input(path: &Path) -> Result<Spec, Stop> {
     if !facts.is_file() && !facts.file_type().is_fifo() {
         return Err("--input needs a regular file or an input pipe".into());
     }
-    let mut text = Zeroizing::new(Vec::with_capacity(CONFIG_LIMIT + 1));
-    fs::File::open(path)
-        .and_then(|file| file.take(CONFIG_LIMIT as u64 + 1).read_to_end(&mut text))
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)
         .map_err(|error| format!("--input: {error}"))?;
+    let mut text = Zeroizing::new(vec![0; CONFIG_LIMIT + 1]);
+    let mut used = 0;
+    while used < text.len() {
+        let count = terminal::setup_read(file.as_fd(), &mut text[used..], cancelled)
+            .map_err(|error| format!("--input: {error}"))?;
+        if count == 0 {
+            break;
+        }
+        used += count;
+    }
+    text.truncate(used);
     if text.len() > CONFIG_LIMIT {
         return Err("--input exceeds its size limit".into());
     }
@@ -747,11 +928,12 @@ fn read_input(path: &Path) -> Result<Spec, Stop> {
     Ok(Spec::read(text)?)
 }
 
-fn ask_input(io: &mut Io<'_>, public: &str) -> Result<Spec, Stop> {
+fn ask_input(io: &mut Io<'_>, public: &str, cancelled: &AtomicBool) -> Result<Spec, Stop> {
     use serde_json::{json, Map, Value};
     let mut ask = Question {
         io,
         remaining: CONFIG_LIMIT,
+        cancelled,
     };
     let mut input = Map::new();
     input.insert("coordinator_auth_pubkey".into(), json!(public));
@@ -804,12 +986,12 @@ fn ask_input(io: &mut Io<'_>, public: &str) -> Result<Spec, Stop> {
         ("delivery_horizon_secs", Some("60")),
         ("max_commitment_age_secs", None),
         ("policy_version", None),
-        ("escape_feerate_floor", Some("1")),
-        ("escape_coverage_pct", Some("95")),
+        ("escape_feerate_floor", None),
+        ("escape_coverage_pct", None),
         ("hot_max_per_tx", None),
         ("hot_max_per_window", None),
         ("hot_window_secs", None),
-        ("max_msg_bytes", Some("1048576")),
+        ("max_msg_bytes", None),
         ("refresh_min_interval_secs", None),
         ("refresh_max_feerate", None),
     ] {
@@ -863,6 +1045,7 @@ fn ask_input(io: &mut Io<'_>, public: &str) -> Result<Spec, Stop> {
 struct Question<'a, 'b> {
     io: &'a mut Io<'b>,
     remaining: usize,
+    cancelled: &'a AtomicBool,
 }
 
 impl Question<'_, '_> {
@@ -871,7 +1054,7 @@ impl Question<'_, '_> {
             .then(|| terminal::Quiet::new(self.io.input))
             .transpose()?;
         say(self.io.err, prompt)?;
-        let line = input_line(self.io.input, &mut self.remaining)?;
+        let line = input_line(self.io.input, &mut self.remaining, self.cancelled)?;
         if let Some(quiet) = &mut quiet {
             if quiet.restore()? {
                 say(self.io.err, "\n")?;
@@ -895,11 +1078,15 @@ impl Question<'_, '_> {
     }
 }
 
-fn input_line(input: BorrowedFd<'_>, remaining: &mut usize) -> Result<Zeroizing<String>, Stop> {
+fn input_line(
+    input: BorrowedFd<'_>,
+    remaining: &mut usize,
+    cancelled: &AtomicBool,
+) -> Result<Zeroizing<String>, Stop> {
     let mut line = Zeroizing::new(Vec::with_capacity(*remaining));
     let mut byte = Zeroizing::new([0]);
     loop {
-        match rustix::io::read(input, &mut *byte) {
+        match terminal::setup_read(input, &mut *byte, cancelled) {
             Ok(1) => {}
             Err(rustix::io::Errno::INTR) => continue,
             _ => return Err("setup input is missing or incomplete".into()),

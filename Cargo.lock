@@ -544,6 +544,7 @@ dependencies = [
  "hmac",
  "policy-btc",
  "policy-crypto",
+ "policy-ffi",
  "ring",
  "rustix",
  "rustls",

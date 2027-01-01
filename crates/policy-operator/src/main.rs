@@ -133,7 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 match name {
                     "backup" => backup::backup(args, &mut io),
-                    "setup" => setup::setup(args, &mut io),
+                    "setup" => setup::interruptible(args, &mut io)?,
                     "escape-wallet" => escape_wallet::escape_wallet(args, &mut io),
                     "spend" => spend::spend(args, &mut io),
                     "refresh" => refresh::refresh(args, &mut io),
