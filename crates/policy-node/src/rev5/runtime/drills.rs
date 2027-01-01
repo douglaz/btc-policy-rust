@@ -1970,11 +1970,12 @@ fn expired_work_gives_its_space_back_and_ends_no_later_request() {
     runtime.relay(&mut state, &mut decision, &late, Some(Zeroizing::new(vec![0; whole])));
     assert!(!decision.relay && state.sends.is_empty());
     runtime.finish(&mut state, "old");
-    // The row of that hold is still there when the nonce is used again.
-    runtime.queue(&mut state, "request", id, Zeroizing::new(vec![0; 10]), 0);
     drop(state);
     assert_eq!(claim("old", 1000), "ok");
-    let state = runtime.state();
+    // A row of the first hold expires only now, when the nonce is in use again.
+    let mut state = runtime.state();
+    runtime.queue(&mut state, "request", id, Zeroizing::new(vec![0; 10]), 0);
+    runtime.expire(&mut state);
     assert!(state.sends.is_empty() && state.unfinished.contains_key("old"));
     assert_eq!(state.outbox(), 2 * runtime.fan_out(1000));
 }
