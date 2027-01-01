@@ -333,13 +333,21 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
     fs::set_permissions(&mainnet, Permissions::from_mode(0o600)).unwrap();
     let (code, message) = guardian.ask_with("--start", &mainnet, &["--pilot-mainnet"]);
     assert_eq!(code, 149, "{message}");
-    // Each override alone is enough. The weak cost needs a RAM disk, which a test may not have.
-    let (reader, mut input) = std::io::pipe().unwrap();
-    input.write_all(b"1111\n2222\n").unwrap();
-    let durable = Guardian::enroll_as(root.0.join("durable"), reader.into(), &["--allow-durable-config"]);
-    for (mode, file) in [("--endorse", &asked), ("--start", &mainnet)] {
-        let (code, message) = durable.ask_with(mode, file, &["--pilot-mainnet"]);
-        assert_eq!(code, 149, "{message}");
+    // Each override alone is enough. The weak cost alone needs a RAM disk.
+    let ram = Root(Path::new("/dev/shm").join(root.0.file_name().unwrap()));
+    for (folder, flag) in [
+        (root.0.join("durable"), "--allow-durable-config"),
+        (ram.0.clone(), "--allow-weak-kdf"),
+    ] {
+        let (reader, mut input) = std::io::pipe().unwrap();
+        input.write_all(b"1111\n2222\n").unwrap();
+        let other = Guardian::enroll_as(folder, reader.into(), &[flag]);
+        let start = other.folder.join("mainnet.toml");
+        fs::copy(&mainnet, &start).unwrap();
+        for (mode, file) in [("--endorse", &asked), ("--start", &start)] {
+            let (code, message) = other.ask_with(mode, file, &["--pilot-mainnet"]);
+            assert_eq!(code, 149, "{flag}: {message}");
+        }
     }
     for name in [
         "hold_secs = ",
