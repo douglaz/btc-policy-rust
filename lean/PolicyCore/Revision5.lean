@@ -87,6 +87,8 @@ structure Command where
   /-- Exact role, PSBT bytes and commitment context of the request. -/
   key : String
   oversize : Bool
+  /-- The outbound queue has no room for the relay of this request to every peer (`STO-16`). -/
+  crowded : Bool := false
   malformed : Bool
   /-- The admission reading of the subordination rule, which also refuses. -/
   subordinated : Bool
@@ -104,7 +106,7 @@ structure Command where
 /-- The gate that ended one admitted request. -/
 inductive Gate where
   | accepted | repeated
-  | oversize | horizon | lateExpiry | lateHorizon | pinBudget | pin | malformed | history | preflight
+  | oversize | outbox | horizon | lateExpiry | lateHorizon | pinBudget | pin | malformed | history | preflight
   | violation (reason : Violation) | velocity | ledgerFull | escapeViolation (reason : Violation) | coverage
   | schedule | identity | capacity
   | subordinated | refreshAge | refreshRate
@@ -127,6 +129,7 @@ def Gate.code : Gate → String
   | .accepted => "accepted"
   | .repeated => "repeated"
   | .oversize => "oversize"
+  | .outbox => "outbox"
   | .horizon | .lateHorizon => "horizon"
   | .lateExpiry => "expiry"
   | .pinBudget => "pin_budget"
@@ -588,6 +591,7 @@ def State.ingressGate (s : State) (input : Command) (first : Bool := false) : St
 /-- Gates 9 and 10: they end the request before any PIN or backend work. -/
 def State.entryGate (s : State) (input : Command) : Option Gate :=
   if input.oversize then some .oversize
+  else if input.crowded then some .outbox
   else if !input.refresh && input.expiry < min s.wall input.seen + s.config.deliveryHorizon then some .horizon
   else none
 

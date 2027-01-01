@@ -102,6 +102,9 @@ pub struct Command {
     pub key: String,
     #[serde(default)]
     pub oversize: bool,
+    /// The outbound queue has no room for the relay of this request to every peer.
+    #[serde(default)]
+    pub crowded: bool,
     #[serde(default)]
     pub malformed: bool,
     #[serde(default)]
@@ -293,7 +296,7 @@ mod tests {
 
     #[test]
     fn each_refusal_keeps_its_code_and_relays_only_where_its_gate_says() {
-        let cases: [(Edit, &str, bool); 14] = [
+        let cases: [(Edit, &str, bool); 15] = [
             (
                 |c| c.early = Some(Violation::Destination),
                 "destination",
@@ -328,6 +331,7 @@ mod tests {
             ),
             (|c| c.malformed = true, "undecodable", false),
             (|c| c.oversize = true, "oversize", false),
+            (|c| c.crowded = true, "outbox", false),
             (|c| c.hot_charge = 101, "hot_tx", true),
             (|c| c.present = false, "preflight", true),
             (|c| c.pin = 0, "pin", true),

@@ -1832,6 +1832,137 @@ fn a_spend_without_room_in_the_history_is_refused() {
     assert!(state.escape_history.iter().next().is_none() && state.acceptance_keys.is_empty());
 }
 
+/// Leave exactly so many bytes of room in the outbound queue.
+fn leave_room(runtime: &Runtime, room: usize) {
+    let mut state = runtime.state();
+    state.sends.retain(|job| job.kind != "filler");
+    let used = state.outbox() + runtime.fan_out(0) + room;
+    let body = Zeroizing::new(vec![0; OUTBOX - used]);
+    runtime.queue(&mut state, "filler", "", body, wall() + 1000);
+    assert_eq!(OUTBOX - state.outbox(), room);
+}
+
+/// `CNF-164`: a request whose relay lacks one byte of room is refused alike under every PIN, uses up
+/// its nonce and nothing else, and passes when its relay fills the queue exactly.
+#[test]
+fn a_full_outbound_queue_refuses_a_request_before_its_pin() {
+    let script = Arc::new(Script::default());
+    let federation = script.prepared(SLACK);
+    let runtime = &federation.members[0].0;
+    let ask = |request: &Request| {
+        let reply = runtime.request(request, None, false).unwrap();
+        (reply.status, String::from_utf8(reply.body).unwrap())
+    };
+    let spend = |pin: &str, to: &[u8]| {
+        let (spend, _) = federation.psbt(COIN, to, HOT_FEE);
+        let (escape, _) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
+        let fields = json!({"spend": spend, "escape": escape, "pin": pin});
+        let body = federation.request("spend", fields, wall() + 100);
+        Request::parse(body.as_bytes()).unwrap()
+    };
+    let refresh = || {
+        let (refresh, _) = federation.psbt(COIN, &federation.vault.script_pubkey, HOT_FEE);
+        let body = federation.request("refresh", json!({"refresh": refresh}), wall() + 100);
+        Request::parse(body.as_bytes()).unwrap()
+    };
+    let size = |request: &Request| {
+        let body = request.padded(runtime.manifest.max_msg_bytes).unwrap();
+        runtime.fan_out(body.len())
+    };
+    // More wrong PINs than the budget allows.
+    let mut pins = vec!["3333"; 6];
+    pins.extend([DURESS_PIN, NORMAL_PIN]);
+    let mut requests: Vec<_> = pins.iter().map(|pin| spend(pin, &federation.hot)).collect();
+    requests.push(refresh());
+    for request in &requests {
+        leave_room(runtime, size(request) - 1);
+        let rows = runtime.state().sends.len();
+        let refused = json!({"refusal": {"code": "HISTORY_CAPACITY",
+            "check": "relay_outbox_capacity", "detail": "relay outbox reservation unavailable"}});
+        assert_eq!(ask(request), (200, refused.to_string()));
+        assert!(ask(request).1.contains("NONCE_REPLAYED"), "the nonce is used up");
+        let state = runtime.state();
+        assert_eq!((state.sends.len(), state.unfinished.len()), (rows, 0));
+        assert!(state.candidates.is_empty() && state.authorized.iter().next().is_none());
+    }
+
+    // A refusal that is not relayed gives its space back.
+    let foreign = spend(NORMAL_PIN, &[0x51]);
+    leave_room(runtime, size(&foreign));
+    let refused = ask(&foreign).1;
+    assert!(refused.contains("destination_allowlist"), "{refused}");
+    assert_eq!(OUTBOX - runtime.state().outbox(), size(&foreign));
+
+    for (request, answer) in [
+        (spend(NORMAL_PIN, &federation.hot), "accepted"),
+        (refresh(), "REFRESH_SUBORDINATED"),
+    ] {
+        leave_room(runtime, size(&request));
+        let reply = ask(&request).1;
+        assert!(reply.contains(answer), "{reply}");
+        assert_eq!(runtime.state().outbox(), OUTBOX, "the relay fills the queue");
+    }
+
+    // The requests that are being ruled on hold their space already.
+    runtime.state().sends.clear();
+    leave_room(runtime, runtime.fan_out(1000));
+    let claim = |nonce: &str| {
+        let mut command = runtime.command("admit");
+        (command.nonce, command.expiry) = (nonce.into(), wall() + 100);
+        runtime.claim(&mut command, Some(1000)).unwrap().unwrap()
+    };
+    assert_eq!([claim("a"), claim("b")], ["ok", "outbox"]);
+    runtime.finish(&mut runtime.state(), "a");
+    assert_eq!(claim("c"), "ok");
+}
+
+/// `STO-16`: the last row of a payload gives its space back, when it is delivered and when it expires.
+#[test]
+fn the_outbound_queue_empties_on_delivery_and_on_expiry() {
+    let script = Arc::new(Script::default());
+    let federation = script.federation(SLACK);
+    let runtime = &federation.members[0].0;
+    federation.submit(COIN, NORMAL_PIN);
+    // The third guardian never answers.
+    until(10, "one delivery", || {
+        let state = runtime.state();
+        let held = state.sends.front()?.body.len() + OUTBOX_ROW;
+        (state.sends.len() == 1).then(|| assert_eq!(state.outbox(), held))
+    });
+    let silent = {
+        let mut state = runtime.state();
+        for job in &mut state.sends {
+            job.until = 0;
+        }
+        state.sends[0].peer
+    };
+    runtime.send_pass(silent);
+    assert_eq!(runtime.state().outbox(), 0);
+}
+
+/// `CNF-164`, `DUR-29`: a due Escape gets no partial while the queue lacks one byte of room for it,
+/// and gets it on a later pass.
+#[test]
+fn a_full_outbound_queue_authorizes_no_partial() {
+    let script = Arc::new(Script::default());
+    script.tip.store(5, Ordering::SeqCst);
+    let opinion = Arc::new(Mutex::new((None, None)));
+    let federation = Federation::prepared(opinionated(&script, &opinion), 2, SLACK);
+    let runtime = &federation.members[0].0;
+    let spend = due_escape(&federation, &script);
+    let room = runtime.fan_out(PARTIAL_LENGTH);
+    for (room, released) in [(room - 1, false), (room, true)] {
+        leave_room(runtime, room);
+        runtime.release_one("escape", &spend, true).unwrap();
+        let state = runtime.state();
+        let row = &state.candidates["escape"];
+        assert_eq!((row.released, row.partials[0].len()), (released, 1 + usize::from(released)));
+        assert_eq!(OUTBOX - state.outbox(), if released { 0 } else { room });
+        let sent = script.count("sendrawtransaction");
+        assert_eq!(sent, u64::from(released), "the other partial alone sends nothing");
+    }
+}
+
 /// `CNF-158`: a locked-out guardian binds a Duress request to a pair only by its exact bytes. With
 /// other bytes for the same transactions, the pair's own decision releases the Hot spend.
 #[test]

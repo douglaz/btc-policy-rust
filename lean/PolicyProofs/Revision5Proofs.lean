@@ -1143,16 +1143,18 @@ theorem revision5_staged_gates_relay (gate : Gate) (staged : gate.stages = true)
     gate.propagates false = true := by
   simp [Gate.propagates, staged]
 
-/-- A policy refusal of the Spend or of its Escape is neither relayed nor staged. -/
+/-- A policy refusal of the Spend or of its Escape is neither relayed nor staged. Nor is a request
+whose relay has no room in the outbound queue (`STO-16`). -/
 theorem revision5_policy_refusal_private (s : State) (input : Command) (gate : Gate)
     (row : Consumed) (delay : Nat)
-    (policy : gate = .malformed ∨ gate = .oversize ∨ gate = .coverage ∨
+    (policy : gate = .malformed ∨ gate = .oversize ∨ gate = .outbox ∨ gate = .coverage ∨
       (∃ reason, gate = .escapeViolation reason) ∨
       ∃ reason, reason ≠ .hotBudget ∧ gate = .violation reason) :
     (s.remember input gate row delay).2.relay = false ∧
       (s.remember input gate row delay).1.candidates = s.candidates := by
   have quiet : gate.stages = false ∧ gate ≠ .accepted ∧ ∀ refresh, gate.propagates refresh = false := by
-    rcases policy with h | h | h | ⟨reason, h⟩ | ⟨reason, other, h⟩ <;> subst h
+    rcases policy with h | h | h | h | ⟨reason, h⟩ | ⟨reason, other, h⟩ <;> subst h
+    · exact ⟨rfl, by simp, by intro r; cases r <;> rfl⟩
     · exact ⟨rfl, by simp, by intro r; cases r <;> rfl⟩
     · exact ⟨rfl, by simp, by intro r; cases r <;> rfl⟩
     · exact ⟨rfl, by simp, by intro r; cases r <;> rfl⟩
@@ -1163,6 +1165,21 @@ theorem revision5_policy_refusal_private (s : State) (input : Command) (gate : G
         cases r <;> cases reason <;> first | rfl | exact absurd rfl other
   obtain ⟨unstaged, unaccepted, unrelayed⟩ := quiet
   simp [State.remember, unstaged, unaccepted, unrelayed]
+
+/-- `STO-16`: a request whose relay has no room is refused before its PIN is read. It reaches no
+peer, and it changes no candidate, no ledger row, no PIN attempt and no history. -/
+theorem revision5_full_outbox_refuses (s : State) (input : Command)
+    (passed : s.ingressGate input = "ok") (fits : input.oversize = false)
+    (full : input.crowded = true) :
+    let result := if input.refresh then s.admit input else s.arm input
+    result.2.code = "outbox" ∧ result.2.relay = false ∧
+      result.1.candidates = s.candidates ∧ result.1.charges = s.charges ∧
+      result.1.history = s.history ∧ result.1.acceptances = s.acceptances ∧
+      result.1.pinFailures = s.pinFailures ∧ result.1.pinLockedUntil = s.pinLockedUntil := by
+  have gate : s.entryGate input = some .outbox := by simp [State.entryGate, fits, full]
+  cases kind : input.refresh <;>
+    simp [State.admit, State.arm, passed, kind, gate, State.remember, Gate.stages, Gate.propagates,
+      State.record, Gate.verified, State.finish, State.consume, State.observe, Gate.code]
 
 /-- `SPN-23`: a Spend refused at gate 13, 14 or 16 names the pair of its intent and no other, and keeps
 the Duress bit of its intent. -/
@@ -1746,7 +1763,7 @@ theorem revision5_violating_spend_stays_local (s : State) (input : Command) (rea
   simp only [armed, waits, result, ruled]
   split
   · have hidden := revision5_policy_refusal_private held input (.violation reason) row 0
-      (.inr (.inr (.inr (.inr ⟨reason, policy, rfl⟩))))
+      (.inr (.inr (.inr (.inr (.inr ⟨reason, policy, rfl⟩)))))
     exact ⟨(revision5_remember_answers_by_gate held input _ _ 0).2, hidden⟩
   · exact (revision5_remember_answers_by_gate held input _ _ 0).2
 

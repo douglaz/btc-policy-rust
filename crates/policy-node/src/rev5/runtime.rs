@@ -18,7 +18,7 @@ use policy_fed::rev5::{
     operator::{Delivery, Parent, Session},
     routable_listen_addr,
     tls::{self, Caller},
-    wire::{carrier_signature, stale_claim, Envelope, Partial, Request},
+    wire::{carrier_signature, stale_claim, Envelope, Partial, Request, PARTIAL_LENGTH},
     CheckedManifest, GuardianConfig, Health, Manifest, OperatorLink, PeerRow, VaultChainSync,
     CONFIG_LIMIT, REVISION,
 };
@@ -50,6 +50,9 @@ use view::{Authorized, EscapeMaterial, Fresh, History, Pinned, Presence, Retaine
 
 type Result<T> = std::result::Result<T, String>;
 const RETRY: Duration = Duration::from_millis(300);
+/// The bound of the outbound queue, and what one queued recipient takes beside its body (`STO-16`).
+const OUTBOX: usize = 64 * 1024 * 1024;
+const OUTBOX_ROW: usize = 128;
 /// How long a peer's copy may wait for its ruling. The peer allows its whole exchange 5 seconds.
 const RECEIPT: Duration = Duration::from_secs(4);
 /// Total time allowed to start all required workers.
@@ -400,7 +403,7 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
         acceptance_keys: BTreeMap::new(),
         next_acceptance_key: 1,
         sends: VecDeque::new(),
-        unfinished: BTreeSet::new(),
+        unfinished: BTreeMap::new(),
         serial: 0,
         alerts: Alerts::default(),
         channel_water: 0,
@@ -470,6 +473,7 @@ impl Candidate {
     fn refuse(&mut self, id: &str, code: &str) {
         let reason = match code {
             "closed" => "its release window has closed",
+            "outbox" => "its signatures have no room in the outbound queue",
             "defeated" => "another transaction has spent one of its coins",
             "replacement" => {
                 "a transaction in the mempool spends its coins, and only a Refresh of the same \
@@ -531,8 +535,9 @@ struct State {
     acceptance_keys: BTreeMap<[u8; 32], Vec<AcceptanceKey>>,
     next_acceptance_key: u64,
     sends: VecDeque<Send>,
-    /// Coordinator nonces being ruled on, or ruled on but not yet on their way to any peer.
-    unfinished: BTreeSet<String>,
+    /// Coordinator nonces being ruled on, or ruled on but not yet on their way to any peer. Each
+    /// has the space that its relay can still take in `sends`.
+    unfinished: BTreeMap<String, usize>,
     serial: u64,
     alerts: Alerts,
     /// The highest clock reading that judged an envelope (`NCH-16`).
@@ -540,6 +545,18 @@ struct State {
 }
 
 impl State {
+    /// What `sends` holds and what the requests being ruled on reserve there. The rows of one body
+    /// stand side by side, and it counts once.
+    fn outbox(&self) -> usize {
+        let mut last = None;
+        let queued = self.sends.iter().map(|job| {
+            let body = Arc::as_ptr(&job.body);
+            let fresh = last.replace(body) != Some(body);
+            OUTBOX_ROW + if fresh { job.body.len() } else { 0 }
+        });
+        queued.chain(self.unfinished.values().copied()).sum()
+    }
+
     fn authorize(&mut self, candidate: &Candidate, role: Role) {
         let spend = Arc::clone(&candidate.spend);
         let txid = spend.tx.txid_display_hex();
@@ -765,6 +782,11 @@ impl Runtime {
         }
     }
 
+    /// What one body to every peer takes in the outbound queue.
+    fn fan_out(&self, body: usize) -> usize {
+        body + OUTBOX_ROW * (self.manifest.nodes.len() - 1)
+    }
+
     fn queue(
         &self,
         state: &mut State,
@@ -825,7 +847,7 @@ impl Runtime {
 
     /// The ruling on this nonce is final and its relay, if any, is on its way.
     fn finish(&self, state: &mut State, nonce: &str) {
-        if state.unfinished.remove(nonce) {
+        if state.unfinished.remove(nonce).is_some() {
             self.changed.notify_all();
         }
     }
@@ -884,7 +906,8 @@ impl Runtime {
                     return Ok(reply);
                 }
             }
-            match self.claim(&mut command)? {
+            let size = payload.as_ref().map(|body| body.len());
+            match self.claim(&mut command, size)? {
                 Some(gate) => break gate,
                 None if carried => {}
                 None => return Ok(response("replay")),
@@ -892,7 +915,7 @@ impl Runtime {
         };
         if !matches!(
             gate.as_str(),
-            "ok" | "oversize" | "horizon" | "subordinated"
+            "ok" | "oversize" | "outbox" | "horizon" | "subordinated"
         ) {
             return Ok(response(&gate));
         }
@@ -941,12 +964,15 @@ impl Runtime {
     }
 
     /// Take this request's nonce for one ruling, or nothing while another request holds it. The
-    /// name is the first gate that already ends the request, or `ok`.
-    fn claim(&self, command: &mut Command) -> Result<Option<String>> {
+    /// name is the first gate that already ends the request, or `ok`. A request of this size that can
+    /// pass takes the space of its whole relay too (`STO-16`).
+    fn claim(&self, command: &mut Command, size: Option<usize>) -> Result<Option<String>> {
         let mut state = self.state();
-        if state.unfinished.contains(&command.nonce) {
+        if state.unfinished.contains_key(&command.nonce) {
             return Ok(None);
         }
+        let relay = size.map_or(0, |size| self.fan_out(size));
+        command.crowded = state.outbox() + relay > OUTBOX;
         self.stamp(command);
         let ingress = Command {
             kind: "ingress".into(),
@@ -956,9 +982,10 @@ impl Runtime {
         command.seen = decision.first_seen;
         if matches!(
             decision.code.as_str(),
-            "ok" | "oversize" | "horizon" | "subordinated"
+            "ok" | "oversize" | "outbox" | "horizon" | "subordinated"
         ) {
-            state.unfinished.insert(command.nonce.clone());
+            let relay = if command.crowded { 0 } else { relay };
+            state.unfinished.insert(command.nonce.clone(), relay);
         }
         Ok(Some(decision.code))
     }
@@ -981,10 +1008,10 @@ impl Runtime {
             let (mut state, _) = self
                 .changed
                 .wait_timeout_while(self.state(), wait, |state| {
-                    state.unfinished.contains(&command.nonce)
+                    state.unfinished.contains_key(&command.nonce)
                 })
                 .expect("guardian policy state");
-            if state.unfinished.contains(&command.nonce) {
+            if state.unfinished.contains_key(&command.nonce) {
                 return Ok(Some(Reply::limited(1)));
             }
             self.stamp(&mut receipt);
@@ -1021,7 +1048,7 @@ impl Runtime {
     ) -> Result<Option<(Decision, Option<Value>)>> {
         let mut package = None;
         let index = acceptance_index(req);
-        let judged = !matches!(gate, "oversize" | "horizon");
+        let judged = !matches!(gate, "oversize" | "outbox" | "horizon");
         if !command.refresh {
             if judged {
                 let _permit = match command.peer {
@@ -1126,7 +1153,7 @@ impl Runtime {
         Ok(Some((decision, faults)))
     }
 
-    /// Queue the request for every peer, if the core says so.
+    /// Queue the request for every peer, if the core says so, in the space that it reserved.
     fn relay(
         &self,
         state: &mut State,
@@ -1136,6 +1163,9 @@ impl Runtime {
     ) {
         if decision.relay {
             let payload = payload.expect("an oversize request is never relayed");
+            if let Some(reserved) = state.unfinished.get_mut(&command.nonce) {
+                *reserved = 0;
+            }
             self.queue(state, "request", &command.nonce, payload, command.expiry);
         }
     }
@@ -1528,6 +1558,7 @@ fn refusal(reason: &str, faults: Option<Value>) -> Reply {
         "identity" => ("PSBT_INCONSISTENT", "candidate_identity"),
         "capacity" => ("CANDIDATE_CAPACITY", "candidate_registry_capacity"),
         "history" => ("HISTORY_CAPACITY", "retained_history_capacity"),
+        "outbox" => ("HISTORY_CAPACITY", "relay_outbox_capacity"),
         "subordinated" => ("REFRESH_SUBORDINATED", "refresh_subordination"),
         "refresh_age" => ("REFRESH_TOO_SOON", "refresh_min_interval"),
         "refresh_fee" => ("REFRESH_FEE_EXCEEDS_CAP", "refresh_fee_cap"),
@@ -1540,6 +1571,7 @@ fn refusal(reason: &str, faults: Option<Value>) -> Reply {
         "hot_ledger" => "Hot reservation capacity of 4096 entries reached",
         "identity" => "commitment belongs to a resident pair",
         "history" => "retained history reservation unavailable",
+        "outbox" => "relay outbox reservation unavailable",
         _ => "validation failed",
     };
     let mut body = json!({"code": code, "check": format!("{role}{check}"), "detail": detail});
@@ -2219,6 +2251,14 @@ impl Runtime {
             return Ok(None);
         };
         let initiate = !candidate.released;
+        // `DUR-29`: without room for every partial this pass authorizes none, and a later one can.
+        let partials = spend.digests.len() * self.fan_out(PARTIAL_LENGTH);
+        if initiate && state.outbox() + partials > OUTBOX {
+            if let Some(candidate) = state.candidates.get_mut(id) {
+                candidate.refuse(id, "outbox");
+            }
+            return Ok(None);
+        }
         let mut current = command.clone();
         self.stamp(&mut current);
         let decision = state.apply(&current, initiate)?;
