@@ -1,5 +1,5 @@
 schema_revision: 5
-spec_commit: 40fe75e87225ab93bb4b323191dae645662b8065
+spec_commit: 5e4d4a7e03173f391b6536a8a3605444ba6c7e3e
 target: btc-policy-node-rs
 requirements:
   - id: CHN-19

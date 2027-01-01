@@ -37,7 +37,12 @@ Read the rest of what it prints:
   two of three keys, each in a different place and none at home. Every way to spend from it has to wait for a relative lock of at least
   2016 blocks, about fourteen days: a coercer who holds you can have whatever you can reach, and the lock gives help the
   time to come. Write `wsh(and_v(v:multi(2,A,B,C),older(2016)))` with the three keys. The program checks none of this.
-- `duress_delay_secs` has no default and is at least 1. It is a ceiling and not a guarantee. The report gives the floor of this vault beside it, and the one
+- `hold_secs` and `duress_delay_secs` are six hours each (21600) when `ceremony.json` leaves them out, and you can give
+  each its own value. `max_commitment_age_secs` has no default and has to cover the Hold and `combine_slack_secs`: at
+  least 21780 then. Contacts who watch the escape wallet learn of the coins that
+  arrive there and not of the Duress PIN, so help comes about six hours after it if the sweep goes through,
+  or sooner when an earlier Hot spend shortens the quiet time.
+- `duress_delay_secs` is at least 1. It is a ceiling and not a guarantee. The report gives the floor of this vault beside it, and the one
   kind of Hot spend that can bring Lockdown forward below that floor.
 
 ## The option for hardware signers

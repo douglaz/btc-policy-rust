@@ -246,8 +246,8 @@ fn pin_message(weak: bool, pin: &[u8], salt: &[u8; 16]) -> Result<Zeroizing<[u8;
 
 impl Slot {
     /// Fill this slot in its place.
-    fn enroll(&mut self, pin: &[u8], role: u8, weak: bool) -> Result<(), String> {
-        self.salt = random()?;
+    fn enroll(&mut self, pin: &[u8], role: u8, weak: bool, salt: [u8; 16]) -> Result<(), String> {
+        self.salt = salt;
         wiped(|| {
             let data = pin_message(weak, pin, &self.salt)?;
             self.verifier = tagged_hash("btc-policy/pin-verifier/v0", &*data);
@@ -259,6 +259,14 @@ impl Slot {
 
 impl Pins {
     pub fn enroll(normal: &[u8], duress: &[u8], weak: bool) -> Result<Self, String> {
+        Self::with_salts(normal, duress, weak, [random()?, random()?])
+    }
+
+    /// Two equal salts come only from a broken random generator, which also drew the keys (`MAN-21`).
+    fn with_salts(normal: &[u8], duress: &[u8], weak: bool, salts: [[u8; 16]; 2]) -> Result<Self, String> {
+        if salts[0] == salts[1] {
+            return Err("the random generator gave one salt twice".into());
+        }
         if [normal, duress]
             .iter()
             .any(|pin| pin.is_empty() || pin.len() > 64)
@@ -269,7 +277,7 @@ impl Pins {
         let mut slots = Locked::<[Slot; 2]>::new()?;
         let first = random::<1>()?[0] & 1;
         for (role, pin) in [(0, normal), (1, duress)] {
-            slots[usize::from(role ^ first)].enroll(pin, role, weak)?;
+            slots[usize::from(role ^ first)].enroll(pin, role, weak, salts[usize::from(role)])?;
         }
         Ok(Self { slots, weak })
     }
@@ -330,6 +338,13 @@ mod tests {
         for text in [short, "", &zero, &order, &text.replace(&text[..1], "g"), &format!("{text}00")] {
             assert!(Key::from_hex(text.as_bytes()).is_err(), "{} bytes", text.len());
         }
+    }
+
+    #[test]
+    fn equal_salts_enroll_no_pins() {
+        let enroll = |salts| Pins::with_salts(b"1234", b"9876", true, salts);
+        assert!(enroll([[1; 16], [2; 16]]).is_ok());
+        assert!(enroll([[1; 16], [1; 16]]).is_err());
     }
 
     #[test]

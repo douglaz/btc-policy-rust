@@ -105,20 +105,28 @@ impl Timelock {
 /// The rest of what `MAN-29` has the assembly say. `config` is any node's, since these values are one.
 pub(crate) fn advice(config: &GuardianConfig) -> String {
     let (delay, epsilon) = (config.duress_delay_secs, config.epsilon());
-    let floor = delay.min(config.hold_secs.saturating_sub(epsilon));
+    let hold = config.hold_secs;
+    let floor = delay.min(hold.saturating_sub(epsilon));
+    let clock = |secs: u64| format!("{} h {:02} min", secs / 3_600, secs / 60 % 60);
     format!(
         "WARNING: an escape wallet that shares a seed with another key of this vault turns duress into theft. \
          It has to be a multisig, with its keys made and kept apart from every other key, each in a different \
          place and none at home. No single key may be able to spend from it, and every way to spend from it has to \
          wait for a relative lock of at least 2016 blocks, about fourteen days (less is allowed on a test \
          network): a coercer who holds you can have whatever you can reach, and the lock gives help the time to come. This program does not check that.\n\
+         hold_secs {hold} ({}) is how long every Hot spend waits. duress_delay_secs {delay} ({}) is how long \
+         the vault is set to stay quiet after a Duress PIN. Contacts who watch the escape wallet learn of coins that \
+         arrive there. No sweep is sent before the quiet time is over, and nobody is told when the Duress PIN is \
+         used. So help comes only after that, and only if the sweep goes through. The ceremony input can set each of the two.\n\
          duress_delay_secs {delay} is a ceiling and not a guarantee. A Hot spend that was accepted before the \
          first Duress PIN, was not broadcast, and whose fire window is still open when the guardian arms, brings \
          Lockdown forward to its fire time less epsilon_secs ({epsilon}), or to that moment if this is past. It \
          does so whether or not it can still be sent.\n\
          Without such a spend, and unless the guardian's clock is set back, Lockdown is due no earlier than \
          {floor} s after the first Duress PIN arrives: the smaller of duress_delay_secs and hold_secs less \
-         epsilon_secs.\n"
+         epsilon_secs.\n",
+        clock(hold),
+        clock(delay)
     )
 }
 

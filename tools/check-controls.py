@@ -402,6 +402,22 @@ RUST_CONTROLS = [
         "scripted::spend::a_cpfp_escape_is_composed_only_where_no_standalone_one_passes",
     ),
     (
+        "equal-salts-enroll-pins",
+        "policy-crypto",
+        "policy-crypto/src/rev5.rs",
+        "if salts[0] == salts[1] {",
+        "if false {",
+        "rev5::tests::equal_salts_enroll_no_pins",
+    ),
+    (
+        "left-out-wait-is-one-hour",
+        "policy-operator",
+        "policy-operator/src/rev5.rs",
+        "    21_600\n",
+        "    3_600\n",
+        "ceremony.rs::a_wait_that_the_input_leaves_out_is_six_hours",
+    ),
+    (
         "vault-without-a-duress-delay",
         "policy-operator",
         "policy-fed/src/rev5/manifest.rs",

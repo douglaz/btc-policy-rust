@@ -52,6 +52,11 @@ struct Spec {
     pin_attempt_budget: PinBudget,
 }
 
+/// The standard wait of `MAN-27`: what a template gets for the Hold or the duress delay when the input leaves it out.
+fn standard_wait() -> u64 {
+    21_600
+}
+
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 struct SpecPolicy {
@@ -65,10 +70,12 @@ struct SpecPolicy {
     policy_version: u32,
     refresh_min_interval_secs: u64,
     refresh_max_feerate: u64,
+    #[serde(default = "standard_wait")]
     hold_secs: u64,
     max_commitment_age_secs: u64,
     #[serde(default, deserialize_with = "present")]
     combine_slack_secs: Option<u64>,
+    #[serde(default = "standard_wait")]
     duress_delay_secs: u64,
     #[serde(default, deserialize_with = "present")]
     epsilon_secs: Option<u64>,
@@ -704,6 +711,8 @@ mod tests {
         rejects::<SpecPolicy>(
             policy.clone(),
             &[
+                "hold_secs",
+                "duress_delay_secs",
                 "combine_slack_secs",
                 "epsilon_secs",
                 "delivery_horizon_secs",

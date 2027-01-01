@@ -934,13 +934,50 @@ fn each_timing_relation_holds_at_both_ceremony_steps() {
     let mainnet = Ceremony::new().mainnet();
     mainnet.refuses_change(operator(179), "test networks only");
     ceremony.refuses_change(
-        |spec| drop(spec["policy"].as_object_mut().unwrap().remove("duress_delay_secs")),
-        "duress_delay_secs",
-    );
-    ceremony.refuses_change(
         |spec| spec["pin_attempt_budget"] = json!({"max_attempts": 1025}),
         "pin_attempt_budget",
     );
+}
+
+/// `MAN-27`: each of the two waits is six hours where the input leaves it out, whatever the other one says, and
+/// every template states both, sealed or not. A guardian takes none without them (`CNF-171`).
+#[test]
+fn a_wait_that_the_input_leaves_out_is_six_hours() {
+    let mut ceremony = Ceremony::new();
+    ceremony.spec["policy"]["hot_window_secs"] = json!(172_800);
+    let waits = |hold: Option<u64>, delay: Option<u64>, age: u64| {
+        move |spec: &mut Value| {
+            let policy = spec["policy"].as_object_mut().unwrap();
+            for (name, value) in [("hold_secs", hold), ("duress_delay_secs", delay)] {
+                policy.remove(name);
+                policy.extend(value.map(|value| (name.to_string(), json!(value))));
+            }
+            policy.insert("max_commitment_age_secs".into(), json!(age));
+        }
+    };
+    for (index, (hold, delay)) in [(None, None), (None, Some(3_600)), (Some(86_400), None)]
+        .into_iter()
+        .enumerate()
+    {
+        let (held, kept) = (hold.unwrap_or(21_600), delay.unwrap_or(21_600));
+        let mut spec = ceremony.spec.clone();
+        waits(hold, delay, held + 180)(&mut spec);
+        let out = ceremony.assemble(&spec.to_string(), &format!("waits-{index}")).unwrap();
+        ceremony.endorse(&out);
+        seal(&out, false).unwrap();
+        for node in 0..3 {
+            for name in [format!("node-{node}.unsigned.toml"), format!("sealed/node-{node}.toml")] {
+                let text = fs::read_to_string(out.join(name)).unwrap();
+                GuardianConfig::parse(&text).unwrap();
+                for line in [format!("\nhold_secs = {held}\n"), format!("\nduress_delay_secs = {kept}\n")] {
+                    assert!(text.contains(&line), "{line}: {text}");
+                    let refused = GuardianConfig::parse(&text.replace(&line, "\n")).err().unwrap();
+                    assert!(refused.contains("invalid guardian TOML"), "{line}: {refused}");
+                }
+            }
+        }
+    }
+    ceremony.refuses_change(waits(None, None, 21_779), "hold_secs");
 }
 
 #[test]
@@ -1308,7 +1345,7 @@ fn the_operator_confirms_the_recovery_timelock() {
         }
         let (code, report, _) = ceremony.run_assemble("077", &[], &format!("{answer}\n"), &out);
         assert_eq!(code, Some(0));
-        for part in [lock, "turns duress into theft", "a relative lock of at least 2016 blocks", "duress_delay_secs 1 is a ceiling", "earlier than 0 s after"] {
+        for part in [lock, "turns duress into theft", "a relative lock of at least 2016 blocks", "hold_secs 15 (0 h 00 min)", "learn of coins that arrive there. No sweep is sent before the quiet time is over, and nobody is told when the Duress PIN is used. So help comes only after that, and only if the sweep goes through.", "duress_delay_secs 1 is a ceiling", "earlier than 0 s after"] {
             assert!(report.contains(part), "{part}: {report}");
         }
         assert_eq!(out.join(record).exists(), answer != "yes");
