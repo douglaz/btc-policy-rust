@@ -5,7 +5,7 @@ Traceability for the guardian, the operator's program and the verifier. See also
 [vault setup guide](vault-setup.md).
 
 The clause numbers refer to specification commit
-`9dc7cf121dcf1829b84551294344b6a60b8ffabe`. A clause without an entry here or in
+`12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6`. A clause without an entry here or in
 `conformance/` is not claimed.
 
 ## Codec, backup and Recovery

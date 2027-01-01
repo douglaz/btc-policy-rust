@@ -263,14 +263,15 @@ impl Slot {
 }
 
 pub enum EnrollmentError {
-    Invalid,
+    /// The PINs or their salts are refused.
+    Invalid(&'static str),
     Host(String),
 }
 
 impl From<EnrollmentError> for String {
     fn from(error: EnrollmentError) -> Self {
         match error {
-            EnrollmentError::Invalid => "invalid PIN enrollment".into(),
+            EnrollmentError::Invalid(detail) => detail.into(),
             EnrollmentError::Host(detail) => detail,
         }
     }
@@ -302,13 +303,13 @@ impl Pins {
         mut in_time: impl FnMut() -> bool,
     ) -> Result<Self, EnrollmentError> {
         if salts[0] == salts[1] {
-            return Err(EnrollmentError::Host("the random generator gave one salt twice".into()));
+            return Err(EnrollmentError::Invalid("the random generator gave one salt twice"));
         }
         if [normal, duress]
             .iter()
             .any(|pin| pin.is_empty() || pin.len() > 64)
         {
-            return Err(EnrollmentError::Invalid);
+            return Err(EnrollmentError::Invalid("a PIN is empty or too long"));
         }
         let mut equal = (normal.len() as u8).ct_eq(&(duress.len() as u8));
         for index in 0..64 {
@@ -316,7 +317,7 @@ impl Pins {
             equal &= digit(normal).ct_eq(&digit(duress));
         }
         if bool::from(equal) {
-            return Err(EnrollmentError::Invalid);
+            return Err(EnrollmentError::Invalid("the Normal and Duress PINs must differ"));
         }
         let mut slots = Locked::<[Slot; 2]>::new().map_err(EnrollmentError::Host)?;
         let first = random::<1>().map_err(EnrollmentError::Host)?[0] & 1;
@@ -388,7 +389,7 @@ mod tests {
     fn equal_salts_enroll_no_pins() {
         let enroll = |salts| Pins::with_salts(b"1234", b"9876", true, salts, || true);
         assert!(enroll([[1; 16], [2; 16]]).is_ok());
-        assert!(enroll([[1; 16], [1; 16]]).is_err());
+        assert!(matches!(enroll([[1; 16], [1; 16]]), Err(EnrollmentError::Invalid(_))));
     }
 
     #[test]

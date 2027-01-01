@@ -1,4 +1,0 @@
-9dc7cf121dcf1829b84551294344b6a60b8ffabe
-The public head replaces the ceremony with files by a setup through the coordinator (ADR-0040). This
-version still has the ceremony with files of the commit that the records name. The new setup is being
-built and comes with the next version.

@@ -546,7 +546,7 @@ impl Session {
         drop(request);
         on_time()?;
         let pins = pins.map_err(|error| match error {
-            EnrollmentError::Invalid => fault("pins", "the Normal and Duress PINs must differ"),
+            EnrollmentError::Invalid(detail) => fault("pins", detail),
             EnrollmentError::Host(detail) => fault("backend", detail),
         })?;
         if read
