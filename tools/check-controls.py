@@ -359,7 +359,7 @@ RUST_CONTROLS = [
         "policy-fed/src/rev5/manifest.rs",
         "if self.network == \"bitcoin\" {",
         "if false {",
-        "each_timing_relation_holds_at_both_ceremony_steps",
+        "ceremony.rs::each_timing_relation_holds_at_both_ceremony_steps",
     ),
     (
         "cpfp-escape-on-mainnet",
@@ -367,7 +367,7 @@ RUST_CONTROLS = [
         "policy-btc/src/compose.rs",
         "\"bitcoin\" => &[Form::Standalone],",
         "\"bitcoin\" => &[Form::Standalone, Form::Cpfp],",
-        "a_cpfp_escape_is_composed_only_where_no_standalone_one_passes",
+        "scripted::spend::a_cpfp_escape_is_composed_only_where_no_standalone_one_passes",
     ),
     (
         "vault-without-a-duress-delay",
@@ -375,7 +375,7 @@ RUST_CONTROLS = [
         "policy-fed/src/rev5/manifest.rs",
         "(1..=age).contains(&cfg.duress_delay_secs)",
         "(0..=age).contains(&cfg.duress_delay_secs)",
-        "each_timing_relation_holds_at_both_ceremony_steps",
+        "ceremony.rs::each_timing_relation_holds_at_both_ceremony_steps",
     ),
     (
         "full-queue-takes-another-relay",
