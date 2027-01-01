@@ -166,17 +166,41 @@ fn failed_handshakes_do_not_start_the_serving_clock() {
 }
 
 #[test]
-fn both_setup_output_parents_get_the_shared_parent_setting() {
-    let allowed = ["--out", "vault", "--read-credential-out", "read-access"].map(OsString::from);
-    let args = Args::read_with(&allowed, &["--out", "--read-credential-out"], "", &[]).unwrap();
-    let calls = std::cell::Cell::new(0);
-    let verdict = output_paths(&args, true, |_, allowed| {
-        assert!(allowed);
-        calls.set(calls.get() + 1);
-        Ok(calls.get() == 2)
+fn only_the_public_output_takes_the_shared_parent_setting() {
+    let given = ["--out", "vault", "--read-credential-out", "read-access"].map(OsString::from);
+    let args = Args::read_with(&given, &["--out", "--read-credential-out"], "", &[]).unwrap();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let (_, bearer, shared) = output_paths(&args, true, |_, allowed| {
+        seen.borrow_mut().push(allowed);
+        Ok(allowed)
     })
     .unwrap();
-    assert_eq!(calls.get(), 2);
-    assert_eq!(verdict.1.map(|(_, shared)| shared), Some(true));
-    assert!(!verdict.2);
+    assert_eq!(*seen.borrow(), [true, false]);
+    assert!(shared && bearer.is_some());
+    let refused = output_paths(&args, true, |_, allowed| {
+        allowed.then_some(true).ok_or_else(|| "no modes".to_owned())
+    });
+    assert!(matches!(refused, Err(Stop::Refused(text)) if text.contains("does not cover it")));
+}
+
+/// `MAN-20`: the request that carries the PINs out lies in locked pages.
+#[test]
+fn a_preparation_is_encoded_into_locked_pages() {
+    let pin = SecretText::hex(&random::<32>().unwrap());
+    let request = Preparation {
+        check: "",
+        attempt: "",
+        endorsements: &[],
+        normal_pin: pin.text(),
+        duress_pin: "other",
+        read_credential: None,
+    };
+    let (body, length) = request.encode().unwrap();
+    let text = pin.text().as_bytes();
+    let at = body.0[..length]
+        .windows(text.len())
+        .position(|window| window == text)
+        .unwrap();
+    let place = body.0[at..].as_ptr() as usize;
+    assert!(crate::copies::copies(text).contains(&(place, true)));
 }

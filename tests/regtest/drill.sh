@@ -14,6 +14,7 @@ echo "=== [2/4] Live Bitcoin Core: coordinator setup ==="
 cargo build --locked -p policy-node -p policy-operator
 target=$(cargo metadata --locked --no-deps --format-version 1 |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+cargo test -p policy-node --locked --test guardian_start --no-run
 python3 -B tests/regtest/setup.py "$target/debug" "${BITCOIND_BIN:-bitcoind}"
 unshare --user --map-root-user --net --fork --kill-child bash -euc '
     ip link set lo up
@@ -21,6 +22,7 @@ unshare --user --map-root-user --net --fork --kill-child bash -euc '
     for host in "${hosts[@]}"; do
         ip addr add "$host/32" dev lo
     done
+    cargo test -p policy-node --locked --offline --test guardian_start -- --ignored
     exec python3 -B tests/regtest/setup.py "$1" "$2" "${hosts[@]}"
 ' isolated-regtest "$target/debug" "${BITCOIND_BIN:-bitcoind}"
 

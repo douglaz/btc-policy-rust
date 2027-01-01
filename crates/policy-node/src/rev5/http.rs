@@ -170,11 +170,7 @@ fn read_request(
         if field.is_empty() {
             break;
         }
-        let (name, value) = field.split_once(':').ok_or_else(bad)?;
-        if !header_name(name) || !header_value(value) {
-            return Err(bad());
-        }
-        let value = value.trim_matches([' ', '\t']);
+        let (name, value) = header(&field).ok_or_else(bad)?;
         if name.eq_ignore_ascii_case("transfer-encoding") {
             if write || *version != "HTTP/1.1" || chunked || !value.eq_ignore_ascii_case("chunked")
             {
@@ -367,8 +363,7 @@ fn setup_headers(
         if field.is_empty() {
             break;
         }
-        let (name, value) = field.split_once(':').filter(|(name, value)| header_name(name) && header_value(value)).ok_or_else(bad)?;
-        let value = value.trim_matches([' ', '\t']);
+        let (name, value) = header(&field).ok_or_else(bad)?;
         if name.eq_ignore_ascii_case("content-type") {
             wrong_framing |= content.replace(value == "application/json").is_some();
         }
@@ -400,8 +395,11 @@ fn header_name(name: &str) -> bool {
     })
 }
 
-fn header_value(value: &str) -> bool {
-    value.bytes().all(|byte| !byte.is_ascii_control())
+/// A field's name, and its value without the white space around it.
+fn header(field: &str) -> Option<(&str, &str)> {
+    let (name, value) = field.split_once(':')?;
+    let value = value.trim_matches([' ', '\t']);
+    (header_name(name) && !value.bytes().any(|byte| byte.is_ascii_control())).then_some((name, value))
 }
 
 struct PrepareBody([u8; setup::PREPARE_LIMIT]);
@@ -607,6 +605,23 @@ mod tests {
         assert!(copies(&*pin).iter().all(|copy| own.contains(copy)));
     }
 
+    /// `MAN-20`: the PINs of a preparation arrive in locked pages, not in pages that are only wiped.
+    #[test]
+    fn a_preparation_is_read_into_locked_pages() {
+        use crate::copies::copies;
+        struct Arrival(Zeroizing<[u8; 32]>, bool);
+        impl Read for Arrival {
+            fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+                into[..32].copy_from_slice(&*self.0);
+                self.1 = copies(&*self.0).contains(&(into.as_ptr() as usize, true));
+                Ok(32)
+            }
+        }
+        let mut body = Arrival(Zeroizing::new(policy_crypto::rev5::random::<32>().unwrap()), false);
+        assert!(read_setup_body(&mut body, setup::PREPARE_PATH, 32).is_err());
+        assert!(body.1);
+    }
+
     #[test]
     fn each_failure_has_its_own_status_and_body() {
         let request = |path: &str, size: usize| {
@@ -732,10 +747,15 @@ mod tests {
             let request = format!("GET /healthz HTTP/1.1\r\n{name}: value\r\n\r\n");
             assert_eq!(answer(request.as_bytes()).0, status, "{name:?}");
         }
-        for value in ["a\u{1}b", "a\u{7f}b", "a\tb"] {
-            let request = format!("GET /healthz HTTP/1.1\r\nX-Test: {value}\r\n\r\n");
-            assert_eq!(answer(request.as_bytes()).0, 400);
+        for (value, status) in
+            [("a\u{1}b", 400), ("a\u{7f}b", 400), ("a\tb", 400), ("\ta\t ", 200)]
+        {
+            let request = format!("GET /healthz HTTP/1.1\r\nX-Test:{value}\r\n\r\n");
+            assert_eq!(answer(request.as_bytes()).0, status, "{value:?}");
         }
+        let request = b"POST /setup/pair HTTP/1.1\r\nContent-Type:\tapplication/json\t\r\nContent-Length: 2\r\n\r\n";
+        let mut reader = io::BufReader::new(&request[..]);
+        assert!(setup_headers(&mut reader, |_| true).is_ok_and(|(_, length)| length == 2));
     }
 
     #[test]

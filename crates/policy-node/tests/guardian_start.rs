@@ -259,10 +259,11 @@ fn setup_values(
     spec["coordinator_auth_pubkey"] = json!(hex::encode(key.public_key()));
     let mut members = vec![(guardian.bundle(key), guardian.code.endpoints.clone())];
     let extra_ports = free_ports(2);
+    let (host, _) = guardian.code.endpoints[0].rsplit_once(':').unwrap();
     members.extend(others.iter().zip(extra_ports).map(|((key, parent), port)| {
         (
             fixture::bundle(key, *parent),
-            vec![format!("127.0.0.1:{port}")],
+            vec![format!("{host}:{port}")],
         )
     }));
     let (manifest, config) = fixture::unsigned(&spec, members).unwrap();
@@ -614,6 +615,33 @@ fn only_the_latest_endorsement_and_preparation_can_start() {
     assert!(screen.contains(&setup::check_code(&setup::check_digest(&config.render()))));
     assert!(screen.contains("Bitcoin Core address"));
     assert!(!screen.contains("normal-fixture-pin") && !screen.contains("different-fixture-pin"));
+}
+
+/// `MAN-46`: the credential that the coordinator sends at the preparation has no other role. Only a vault
+/// with routable endpoints has one, so this needs an address of a private network.
+#[test]
+#[ignore = "tests/regtest/drill.sh runs this where 192.0.2.11 exists"]
+fn a_preparation_refuses_a_read_credential_with_another_role() {
+    let backend = Backend::new();
+    let endpoint = format!("192.0.2.11:{}", free_ports(1)[0]);
+    let guardian = Guardian::new(&endpoint, backend.addr, &["--allow-weak-kdf"]);
+    let key = Key::generate().unwrap();
+    let dial = guardian.dial(&key);
+    let (manifest, mut config, others) = setup_values(&guardian, &key);
+    config.read_auth = true;
+    let (check, signatures) = endorse(&guardian, &dial, &manifest, &config, &others);
+    let attempt = "61".repeat(32);
+    let prepare = |credential: String| {
+        let request = json!({
+            "check": check, "attempt": attempt, "endorsements": signatures, "read_credential": credential,
+            "normal_pin": "normal-fixture-pin", "duress_pin": "different-fixture-pin",
+        });
+        guardian.ask(&dial, setup::PREPARE_PATH, &request)
+    };
+    for reused in [&key.public_key()[1..], key.secret_bytes()] {
+        refused(prepare(hex::encode(reused)), "read-credential");
+    }
+    assert_eq!(prepare("ab".repeat(32)), (Some(200), json!({"ready": attempt})));
 }
 
 #[test]

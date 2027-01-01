@@ -216,7 +216,6 @@ fn altered(text: &str, change: impl Fn(&mut Vec<u8>)) -> String {
     format!("{origin}]{}", base58check_encode(&bytes))
 }
 
-/// The JSON pointer of every value in the setup input.
 /// `CNF-187`: the check of the sealed file, by both readers of a whole set. The index is refreshed, so
 /// that only the content can be refused.
 #[test]
@@ -938,5 +937,5 @@ fn a_read_credential_output_requires_the_same_parent_checks_as_the_set() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("owner-controlled namespace"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be yours, closed to other writers"));
 }

@@ -291,6 +291,13 @@ fn setup_publishes_one_complete_set_and_retries_until_every_guardian_serves() {
     assert_eq!(federation.progress.lock().unwrap().starts, [0; 3]);
     cancelled.store(false, Ordering::Release);
 
+    let (code, shown, screen) = run(&output, "another first pass", &|_| {});
+    assert_eq!(code, 0, "{screen}");
+    assert!(shown.contains("Vault is ready."));
+    assert_eq!(federation.progress.lock().unwrap().starts, [1, 2, 1]);
+    assert!(check_backup(&output.join("sealed"), None).is_ok());
+    // Last, because a guardian can still be at a start of this run when it has ended.
+    federation.progress.lock().unwrap().starts = [0; 3];
     federation.progress.lock().unwrap().interrupt = Some(Arc::clone(&cancelled));
     let after = root.join("signal-after");
     let (code, shown, screen) = run(&after, "late signal", &|_| {});
@@ -300,19 +307,64 @@ fn setup_publishes_one_complete_set_and_retries_until_every_guardian_serves() {
     assert!(screen.contains("DO NOT FUND THIS VAULT"));
     assert!(screen.contains(after.join("sealed").to_str().unwrap()));
     {
-        let mut state = federation.progress.lock().unwrap();
+        let state = federation.progress.lock().unwrap();
         assert_ne!(state.starts, [0; 3]);
-        state.starts = [0; 3];
-        state.interrupt = None;
     }
-    cancelled.store(false, Ordering::Release);
-    let (code, shown, screen) = run(&output, "another first pass", &|_| {});
-    assert_eq!(code, 0, "{screen}");
-    assert!(shown.contains("Vault is ready."));
-    assert_eq!(federation.progress.lock().unwrap().starts, [1, 2, 1]);
-    assert!(check_backup(&output.join("sealed"), None).is_ok());
     fs::remove_dir_all(root).unwrap();
     encoded.zeroize();
+}
+
+/// `MAN-36`: a guardian that another run has started answers this run's start with no setup at all. Its
+/// health still names the other run, and this run must not say that nothing was started.
+#[test]
+fn a_run_that_reaches_no_setup_still_finds_the_run_that_won() {
+    let mut members = [(); 3].map(|()| fixture::member());
+    members.sort_by_key(|(key, _)| key.public_key());
+    let listeners = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let endpoints: Vec<_> = listeners
+        .iter()
+        .map(|listener| vec![listener.local_addr().unwrap().to_string()])
+        .collect();
+    let bundles = members
+        .iter()
+        .zip(&endpoints)
+        .map(|((key, parent), place)| (fixture::bundle(key, *parent), place.clone()))
+        .collect();
+    let (manifest, _) = fixture::unsigned(&fixture::sample(), bundles).unwrap();
+    let checked = manifest.validate(false).unwrap();
+    let serving = Guardians::new(&manifest, &checked, None, vec![]).unwrap();
+    let key = Key::generate().unwrap();
+    let peer = tls::public_key(&random().unwrap()).unwrap();
+    let dial = [(); 3].map(|()| tls::setup_coordinator(&[7; 32], &key, peer).unwrap());
+    let pairing = Guardians::for_setup(endpoints, dial.to_vec());
+    for listener in listeners {
+        thread::spawn(move || {
+            while let Ok((socket, _)) = listener.accept() {
+                let mut first = [0];
+                if socket.peek(&mut first).ok() == Some(1) && first[0] == b'G' {
+                    let mut socket = BufReader::new(socket);
+                    let _ = read_request(&mut socket);
+                    let _ = write_reply(socket.get_mut(), 200, json!({
+                        "serving": true, "locked_down": false, "last_deadline_tick": null,
+                        "setup_attempt": "11".repeat(32), "vault_wallet_serving": false,
+                    }));
+                }
+            }
+        });
+    }
+    let first_send = OnceLock::new();
+    let hash = hex::encode(setup::attempt_digest(&[42; 32]));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let lost = start_all(
+        &[0, 1, 2], &pairing, &serving, b"{}", &[42; 32], &hash, &first_send, &cancelled,
+    )
+    .unwrap_err();
+    assert!(lost.competing && lost.message.contains("another attempt"), "{}", lost.message);
+    assert!(first_send.get().is_none());
+    let progress = super::Progress { competing: true, sealed: true, ..Default::default() };
+    let text = failure_guidance(&progress, Path::new("vault"), None);
+    assert!(text.starts_with("Another setup reached a guardian."), "{text}");
+    assert!(!text.contains("No guardian was started"));
 }
 
 #[test]

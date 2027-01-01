@@ -153,7 +153,12 @@ impl Guardians {
         let halted = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
         let name = &self.endpoints[node][endpoint];
         let found = socket::resolve(name, open_until, halted).unwrap_or_default();
-        let opened = found.into_iter().find_map(|address| self.open(node, address, open_until, cancelled));
+        // A silent address of a name must leave time for the next one.
+        let opened = (1..=found.len() as u32).rev().zip(found).find_map(|(left, address)| {
+            let now = Instant::now();
+            let share = open_until.saturating_duration_since(now) / left;
+            self.open(node, address, now + share, cancelled)
+        });
         let Some(mut stream) = opened else {
             return Exchange::NotSent;
         };

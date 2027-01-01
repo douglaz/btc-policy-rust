@@ -96,9 +96,10 @@ If another run reached a guardian, stop the fleet only if no run has reported
 that the vault is ready. A guardian that serves has used its only start.
 
 Use parent directories you own and other users cannot write for the vault and
-the read credential file. FAT and exFAT lack these directory permissions. `--allow-shared-parent` accepts that risk and prints
-the override. Keep that output with the public records. The read credential
-file still requires owner-only mode.
+the read credential file. FAT and exFAT lack these directory permissions.
+For the vault's public files, `--allow-shared-parent` accepts that risk and
+prints the override. Keep that output with the public records. The folder of
+the read credential file has no such exception.
 
 ## The option for hardware signers
 

@@ -4,7 +4,7 @@ use crate::guardian::{Call, Exchange, Guardians};
 use crate::independence;
 use crate::recover::{refuse_used_path, say, status, Args, At, Stop};
 use crate::rev5::{
-    check_backup, check_sizes, create_file, public_namespace, publish_on, tell_shared,
+    check_backup, check_sizes, create_secret_text, public_namespace, publish_on, tell_shared,
 };
 use crate::submit::{Io, KEY_FILE};
 use crate::terminal;
@@ -104,9 +104,7 @@ fn command(args: &[OsString], io: &mut Io<'_>, cancelled: &Arc<AtomicBool>) -> R
     let result = run(
         &args,
         &out,
-        bearer
-            .as_ref()
-            .map(|(path, shared)| (path.as_path(), *shared)),
+        bearer.as_deref(),
         shared,
         io,
         &mut progress,
@@ -118,7 +116,7 @@ fn command(args: &[OsString], io: &mut Io<'_>, cancelled: &Arc<AtomicBool>) -> R
             &failure_guidance(
                 &progress,
                 &out,
-                bearer.as_ref().map(|(path, _)| path.as_path()),
+                bearer.as_deref(),
             ),
         )?;
         interrupted(cancelled)?;
@@ -128,7 +126,7 @@ fn command(args: &[OsString], io: &mut Io<'_>, cancelled: &Arc<AtomicBool>) -> R
 }
 
 fn failure_guidance(progress: &Progress, out: &Path, bearer: Option<&Path>) -> String {
-    let mut next = if progress.started && progress.competing {
+    let mut next = if progress.competing {
         "Another setup reached a guardian. Stop every guardian and begin again only if no other run has said that the vault is ready.\n".to_owned()
     } else if progress.started {
         "Stop every guardian and begin again with new guardians and a new output folder.\n"
@@ -138,7 +136,7 @@ fn failure_guidance(progress: &Progress, out: &Path, bearer: Option<&Path>) -> S
     } else {
         RETRY_SETUP.to_owned()
     };
-    if !progress.started {
+    if !progress.started && !progress.competing {
         next.insert_str(0, "No guardian was started.\n");
     }
     if progress.sealed {
@@ -157,7 +155,7 @@ fn output_paths(
     args: &Args<'_>,
     allowed: bool,
     check_namespace: impl Fn(&Path, bool) -> Result<bool, String>,
-) -> Result<(PathBuf, Option<(PathBuf, bool)>, bool), Stop> {
+) -> Result<(PathBuf, Option<PathBuf>, bool), Stop> {
     let out = new_path("--out", Path::new(args.need("--out")?))?;
     let shared = check_namespace(out.parent().expect("absolute output path"), allowed)?;
     let bearer = args
@@ -169,11 +167,11 @@ fn output_paths(
             if path.starts_with(&out) {
                 return Err("--read-credential-out must lie outside --out".into());
             }
-            let shared = check_namespace(
-                path.parent().expect("absolute read credential path"),
-                allowed,
-            )?;
-            Ok((path, shared))
+            check_namespace(path.parent().expect("absolute read credential path"), false).map_err(|_| {
+                "the folder of --read-credential-out must be yours, closed to other writers, and on a \
+                 filesystem that keeps modes. --allow-shared-parent does not cover it"
+            })?;
+            Ok(path)
         })
         .transpose()?;
     Ok((out, bearer, shared))
@@ -206,7 +204,7 @@ struct Progress {
 fn run(
     args: &Args<'_>,
     out: &Path,
-    bearer_path: Option<(&Path, bool)>,
+    bearer_path: Option<&Path>,
     shared: bool,
     io: &mut Io<'_>,
     progress: &mut Progress,
@@ -234,7 +232,7 @@ fn run(
     }
     let lock = Timelock::new(&spec.network, spec.recovery_timelock);
     lock.ask(io.input, io.err, cancelled)?;
-    tell_shared(shared || bearer_path.is_some_and(|(_, shared)| shared))?;
+    tell_shared(shared)?;
     let codes = std::mem::take(&mut spec.guardians);
     let (pairing, members) = pair(codes, &public, &key, io, cancelled)?;
     spec.members = members;
@@ -351,12 +349,7 @@ fn run(
             duress_pin: duress.text(),
             read_credential: read.as_ref().map(SecretText::text),
         };
-        let mut body = Locked::<PrepareBody>::new()?;
-        let available = body.0.len();
-        let mut target = &mut body.0[..];
-        serde_json::to_writer(&mut target, &request)
-            .map_err(|_| "could not encode bounded preparation")?;
-        let length = available - target.len();
+        let (body, length) = request.encode()?;
         let reply = answer(
             &pairing,
             place,
@@ -406,8 +399,8 @@ fn run(
         .map_err(|error| format!("could not publish sealed set: {error}"))?;
     }
     progress.sealed = true;
-    if let Some((path, shared)) = bearer_path {
-        write_bearers(path, shared, &bearers)
+    if let Some(path) = bearer_path {
+        write_bearers(path, &bearers)
             .map_err(|error| format!("read credential file at {}: {error}", path.display()))?;
         progress.bearers = true;
     }
@@ -475,6 +468,18 @@ struct Preparation<'a> {
     duress_pin: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     read_credential: Option<&'a str>,
+}
+
+impl Preparation<'_> {
+    /// The request in locked pages, and its length.
+    fn encode(&self) -> Result<(Locked<PrepareBody>, usize), String> {
+        let mut body = Locked::<PrepareBody>::new()?;
+        let mut target = &mut body.0[..];
+        serde_json::to_writer(&mut target, self)
+            .map_err(|_| "could not encode bounded preparation")?;
+        let length = setup::PREPARE_LIMIT - target.len();
+        Ok((body, length))
+    }
 }
 
 struct PrepareBody([u8; setup::PREPARE_LIMIT]);
@@ -576,11 +581,7 @@ fn wait(io: &mut Io<'_>, guardian: usize, phase: &str) -> Result<(), Stop> {
     )
 }
 
-fn write_bearers(
-    path: &Path,
-    shared: bool,
-    bearers: &[Option<Zeroizing<[u8; 32]>>],
-) -> Result<(), String> {
+fn write_bearers(path: &Path, bearers: &[Option<Zeroizing<[u8; 32]>>]) -> Result<(), String> {
     let mut text = Zeroizing::new(String::with_capacity(bearers.len() * 68));
     use std::fmt::Write;
     for (node, value) in bearers.iter().enumerate() {
@@ -589,15 +590,9 @@ fn write_bearers(
         writeln!(text, "{node} {}", hex.text()).expect("write to a string");
     }
     // These credentials are written only to the owner-only file named by MAN-46.
-    if public_namespace(
-        path.parent()
-            .ok_or("read credential needs a parent folder")?,
-        shared,
-    )? != shared
-    {
-        return Err("the read credential filesystem changed during setup".into());
-    }
-    create_file(path, &text)
+    let parent = path.parent().ok_or("read credential needs a parent folder")?;
+    public_namespace(parent, false)?;
+    create_secret_text(path, &text)
 }
 
 enum Answer {
@@ -778,9 +773,6 @@ fn start_all(
                             )
                         },
                         |until, round| {
-                            if first_send.get().is_none() {
-                                return Answer::Unanswered;
-                            }
                             exchange(
                                 serving,
                                 id,

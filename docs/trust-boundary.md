@@ -79,11 +79,12 @@ worker stays.
 
 These are **not** locked:
 
-- request bodies and the queue of relayed requests, which hold PINs. They are wiped after use, and
-  so is the read buffer in front of a body;
-- the decoded PINs while the guardian prepares, and the Argon2 matrix, 64 MiB for each hash. Both are wiped;
-- the TLS and kernel socket buffers. During setup the programs erase allocations
-  that the TLS library frees on the exchange thread. The kernel owns its socket
+- the request bodies of a serving guardian and the queue of relayed requests, which hold PINs. They are
+  wiped after use, and so is the read buffer in front of a body. During setup the request with the PINs
+  and the decoded PINs have locked pages, in the guardian and in the coordinator;
+- the Argon2 matrix, 64 MiB for each hash. It is wiped;
+- the TLS and kernel socket buffers, which hold the PINs in clear for a moment. During setup the programs
+  erase allocations that the TLS library frees on the exchange thread. The kernel owns its socket
   buffers. Serving traffic uses the regular transport buffers;
 - the Ed25519 key of the guardian's certificate, which each start draws anew and the channel key
   signs, the read credential, and the credentials of the backend and of the escape operator.

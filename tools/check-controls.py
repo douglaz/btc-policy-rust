@@ -322,6 +322,22 @@ RUST_CONTROLS = [
         "guardian_start.rs::only_the_latest_endorsement_and_preparation_can_start",
     ),
     (
+        "preparation-read-into-pageable-memory",
+        "policy-node",
+        "policy-node/src/rev5/http.rs",
+        "policy_ffi::locked::Locked::<PrepareBody>::new()",
+        "Ok::<_, String>(Box::<PrepareBody>::default())",
+        "rev5::http::tests::a_preparation_is_read_into_locked_pages",
+    ),
+    (
+        "lost-run-says-nothing-was-started",
+        "policy-operator",
+        "policy-operator/src/setup.rs",
+        "!progress.started && !progress.competing",
+        "!progress.started",
+        "setup::federation_tests::a_run_that_reaches_no_setup_still_finds_the_run_that_won",
+    ),
+    (
         "pairing-certificate-not-pinned",
         "policy-fed",
         "policy-fed/src/rev5/tls.rs",

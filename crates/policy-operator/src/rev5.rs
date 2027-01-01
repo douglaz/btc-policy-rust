@@ -31,10 +31,24 @@ object_only!(Backup, Index);
 
 /// Make a new file with this text. If it cannot be written whole, it does not stay.
 pub(crate) fn create_file(path: &Path, text: &str) -> Result<(), String> {
-    create_file_on(path, text, false)
+    create_file_on(path, text, Mode::Asked)
 }
 
-fn create_file_on(path: &Path, text: &str, shared: bool) -> Result<(), String> {
+/// Make a new file for a secret, on a filesystem that shows the mode it was given (`MAN-46`).
+pub(crate) fn create_secret_text(path: &Path, text: &str) -> Result<(), String> {
+    create_file_on(path, text, Mode::Proved)
+}
+
+/// What a new file needs of its mode 0600: nothing on a medium that keeps none, or to ask for it, or to
+/// see it as well.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Unkept,
+    Asked,
+    Proved,
+}
+
+fn create_file_on(path: &Path, text: &str, mode: Mode) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -43,12 +57,12 @@ fn create_file_on(path: &Path, text: &str, shared: bool) -> Result<(), String> {
         .open(path)
         .map_err(|err| err.to_string())?;
     // The umask may have taken bits from the mode above.
-    let restricted = if shared {
+    let restricted = if mode == Mode::Unkept {
         Ok(())
     } else {
         file.set_permissions(Permissions::from_mode(0o600))
             .and_then(|()| {
-                if file.metadata()?.mode() & 0o777 != 0o600 {
+                if mode == Mode::Proved && file.metadata()?.mode() & 0o777 != 0o600 {
                     return Err(std::io::Error::other("the filesystem did not give the file mode 0600"));
                 }
                 Ok(())
@@ -77,7 +91,7 @@ fn tell(stream: impl AsFd, text: &str) -> Result<(), String> {
 pub(crate) fn create_secret(path: &Path, secret: &[u8; 32]) -> Result<(), String> {
     let mut text = Zeroizing::new([b'\n'; 65]);
     hex::encode_to_slice(secret, &mut text[..64]).map_err(|err| err.to_string())?;
-    create_file(path, std::str::from_utf8(&*text).expect("hexadecimal digits"))
+    create_secret_text(path, std::str::from_utf8(&*text).expect("hexadecimal digits"))
 }
 
 pub fn key_new(path: &Path) -> Result<(), String> {
@@ -161,8 +175,9 @@ pub(crate) fn publish_on(directory: &Path, files: Vec<(String, String)>, shared:
             }
         }
     }
+    let mode = if shared { Mode::Unkept } else { Mode::Asked };
     for (name, text) in files {
-        create_file_on(&directory.join(name), &text, shared)?;
+        create_file_on(&directory.join(name), &text, mode)?;
     }
     let header = fs::File::open(directory).map_err(|err| err.to_string())?;
     header.sync_all().map_err(|err| err.to_string())?;
