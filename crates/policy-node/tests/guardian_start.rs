@@ -85,10 +85,15 @@ impl Guardian {
 
     /// The exit code of one ceremony request, and what it printed.
     fn ask(&self, mode: &str, file: &Path) -> (i32, String) {
+        self.ask_with(mode, file, &[])
+    }
+
+    fn ask_with(&self, mode: &str, file: &Path, flags: &[&str]) -> (i32, String) {
         let output = Command::new(BIN)
             .args(["--v2", mode])
             .arg(&self.folder)
             .arg(file)
+            .args(flags)
             .output()
             .unwrap();
         let text = [output.stdout, output.stderr].concat();
@@ -313,6 +318,12 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         let (code, message) = guardian.ask("--endorse", &asked);
         assert_eq!(code, 0, "{message}");
     };
+    // `MAN-38`: this guardian has the test cost of a PIN and durable storage, so it serves no mainnet vault.
+    fs::write(&asked, unsigned.replacen("\"signet\"", "\"bitcoin\"", 1)).unwrap();
+    for (flags, status) in [(&[][..], 135), (&["--pilot-mainnet"][..], 149)] {
+        let (code, message) = guardian.ask_with("--endorse", &asked, flags);
+        assert_eq!(code, status, "{message}");
+    }
     for name in ["hold_secs = ", "duress_delay_secs = ", "max_attempts = ", "backoff_schedule = ["] {
         let changed = |text: &str| {
             let (before, after) = text.split_once(&format!("\n{name}")).expect(name);

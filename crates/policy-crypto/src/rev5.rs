@@ -274,6 +274,11 @@ impl Pins {
         Ok(Self { slots, weak })
     }
 
+    /// Whether the slots have the test cost (`MAN-38`).
+    pub fn weak(&self) -> bool {
+        self.weak
+    }
+
     pub fn classify(&self, pin: &[u8]) -> Result<PinVerdict, String> {
         wiped(|| self.compare(pin))
     }

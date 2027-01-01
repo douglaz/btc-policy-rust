@@ -330,6 +330,14 @@ RUST_CONTROLS = [
         "guardian_start.rs::a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage",
     ),
     (
+        "test-guardian-on-mainnet",
+        "policy-node",
+        "policy-node/src/rev5.rs",
+        "(self.pins.weak() || self.allow_durable)",
+        "false",
+        "guardian_start.rs::a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage",
+    ),
+    (
         "first-endorsed-template-kept",
         "policy-node",
         "policy-node/src/rev5.rs",

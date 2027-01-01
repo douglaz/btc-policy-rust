@@ -56,6 +56,14 @@ impl Held {
                 "network bitcoin needs the explicit pilot setting --pilot-mainnet".into(),
             ));
         }
+        // MAN-38: both overrides are for tests, and the weak one may come from an inherited variable.
+        if cfg.network == "bitcoin" && (self.pins.weak() || self.allow_durable) {
+            return Err(fail(
+                149,
+                "network bitcoin takes no guardian whose ceremony had a test override: \
+                 a weak PIN digest cost or durable storage",
+            ));
+        }
         let manifest = cfg.manifest().map_err(|err| (64, err))?;
         let checked = manifest.validate(endorsed).map_err(|err| {
             let code = if err.starts_with("node-endpoint:") {
