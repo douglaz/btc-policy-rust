@@ -15,6 +15,9 @@ suite from the repository root.
 nix develop --no-update-lock-file --command bash tools/check-all.sh
 ```
 
+Before you publish a change, also run `tools/check-spec-pin.sh`. It needs the network, and it fails when the public
+[specification](https://github.com/douglaz/btc-policy-spec) has rules newer than the ones that `conformance/` names.
+
 The vault guardian is `btc-policy-node-rs --v2`. The [ceremony files](docs/revision-five-ceremony.md)
 and the [transport guide](docs/revision-five-transport.md) describe how to set it up.
 
