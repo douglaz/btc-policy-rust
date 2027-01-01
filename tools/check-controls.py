@@ -341,8 +341,8 @@ RUST_CONTROLS = [
         "first-endorsed-template-kept",
         "policy-node",
         "policy-node/src/rev5.rs",
-        "        self.endorsed = Some(values);\n",
-        "        self.endorsed.get_or_insert(values);\n",
+        "        self.endorsed = Some(cfg.unsigned_template());\n",
+        "        self.endorsed.get_or_insert(cfg.unsigned_template());\n",
         "guardian_start.rs::a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage",
     ),
     (

@@ -9,6 +9,17 @@ use std::fmt::Write;
 impl GuardianConfig {
     /// The canonical text for these values.
     pub fn render(&self) -> String {
+        self.text(false)
+    }
+
+    /// The canonical text of the unsigned template for these values: all but what may differ between
+    /// the template that a guardian endorsed and the configuration that it starts on (`MAN-36`).
+    pub fn unsigned_template(&self) -> String {
+        self.text(true)
+    }
+
+    fn text(&self, unsigned: bool) -> String {
+        let own = |value, blank| quote(if unsigned { blank } else { value });
         let mut text = String::from(
             "# btc-policy-node configuration template. It holds no secret.\n\
              # Replace each REPLACE-ON-THE-GUARDIAN value on the guardian.\n",
@@ -74,12 +85,15 @@ impl GuardianConfig {
             &mut text,
             &[
                 ("rpc_addr", Some(quote(&self.chain_backend.rpc_addr))),
-                ("auth", Some(quote(&self.chain_backend.auth))),
+                ("auth", Some(own(&self.chain_backend.auth, RPC_PLACEHOLDER))),
             ],
         );
         if let Some(auth) = &self.read_auth {
             text.push_str("\n[read_auth]\n");
-            table(&mut text, &[("bearer_hex", Some(quote(&auth.bearer_hex)))]);
+            table(
+                &mut text,
+                &[("bearer_hex", Some(own(&auth.bearer_hex, READ_PLACEHOLDER)))],
+            );
         }
         if let Some(operator) = &self.escape_operator {
             text.push_str("\n[escape_operator]\n");
@@ -88,7 +102,10 @@ impl GuardianConfig {
                 &[
                     ("recipient", number(&operator.recipient)),
                     ("endpoint", Some(quote(&operator.endpoint))),
-                    ("credential_hex", Some(quote(&operator.credential_hex))),
+                    (
+                        "credential_hex",
+                        Some(own(&operator.credential_hex, OPERATOR_PLACEHOLDER)),
+                    ),
                     (
                         "tls_pubkey_hex",
                         operator.tls_pubkey_hex.as_deref().map(quote),
@@ -118,7 +135,7 @@ impl GuardianConfig {
                     ("channel_pubkey", Some(quote(&member.channel_pubkey))),
                     (
                         "channel_endorsement",
-                        Some(quote(&member.channel_endorsement)),
+                        Some(own(&member.channel_endorsement, "")),
                     ),
                     ("endpoints", Some(array(&member.endpoints))),
                 ],

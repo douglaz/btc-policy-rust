@@ -51,6 +51,10 @@ impl Guardian {
     }
 
     fn enroll_with(folder: PathBuf, input: Stdio) -> Self {
+        Self::enroll_as(folder, input, &["--allow-weak-kdf", "--allow-durable-config"])
+    }
+
+    fn enroll_as(folder: PathBuf, input: Stdio, flags: &[&str]) -> Self {
         let socket = folder.join("ceremony.sock");
         assert!(
             socket.as_os_str().len() < 108,
@@ -62,7 +66,7 @@ impl Guardian {
         let process = Command::new(BIN)
             .args(["--v2", "--ceremony"])
             .arg(&folder)
-            .args(["--allow-weak-kdf", "--allow-durable-config"])
+            .args(flags)
             .stdin(input)
             .stdout(Stdio::null())
             .stderr(File::create(folder.join("stderr")).unwrap())
@@ -304,8 +308,8 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         assert_eq!((code, message.contains(reason)), (64, true), "{message}");
     }
 
-    // `MAN-36`: no signature covers these values, so the guardian holds a start to the template it
-    // endorsed last.
+    // `MAN-36`: no signature covers the values outside the manifest hash, so the guardian holds a start
+    // to the template it endorsed last.
     let unsigned = fs::read_to_string(assembly.join("node-0.unsigned.toml")).unwrap();
     let said = fs::read_to_string(guardian.folder.join("stderr")).unwrap();
     let shown = "endorsed with hold_secs 86400, max_commitment_age_secs 172800, combine_slack_secs 3600, \
@@ -324,7 +328,20 @@ fn a_guardian_refuses_a_noncanonical_start_and_outlives_a_shortage() {
         let (code, message) = guardian.ask_with("--endorse", &asked, flags);
         assert_eq!(code, status, "{message}");
     }
-    for name in ["hold_secs = ", "duress_delay_secs = ", "max_attempts = ", "backoff_schedule = ["] {
+    let mainnet = root.0.join("mainnet.toml");
+    fs::write(&mainnet, filled.replacen("\"signet\"", "\"bitcoin\"", 1)).unwrap();
+    fs::set_permissions(&mainnet, Permissions::from_mode(0o600)).unwrap();
+    let (code, message) = guardian.ask_with("--start", &mainnet, &["--pilot-mainnet"]);
+    assert_eq!(code, 149, "{message}");
+    // Each override alone is enough. The weak cost needs a RAM disk, which a test may not have.
+    let (reader, mut input) = std::io::pipe().unwrap();
+    input.write_all(b"1111\n2222\n").unwrap();
+    let durable = Guardian::enroll_as(root.0.join("durable"), reader.into(), &["--allow-durable-config"]);
+    for (mode, file) in [("--endorse", &asked), ("--start", &mainnet)] {
+        let (code, message) = durable.ask_with(mode, file, &["--pilot-mainnet"]);
+        assert_eq!(code, 149, "{message}");
+    }
+    for name in ["hold_secs = ", "duress_delay_secs = ", "max_attempts = ", "backoff_schedule = [", "rpc_addr = \"127.0.0.1:"] {
         let changed = |text: &str| {
             let (before, after) = text.split_once(&format!("\n{name}")).expect(name);
             let digits = after.find(|each: char| !each.is_ascii_digit()).unwrap();

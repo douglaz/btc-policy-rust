@@ -4,7 +4,7 @@ mod runtime;
 mod transport;
 
 use policy_crypto::rev5::{child_mac, Key, Pins};
-use policy_fed::rev5::{read_public_file, GuardianConfig, LocalValues, CONFIG_LIMIT, MAX_BODY};
+use policy_fed::rev5::{read_public_file, GuardianConfig, CONFIG_LIMIT, MAX_BODY};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -24,8 +24,8 @@ struct Held {
     channel: Key,
     pins: Pins,
     allow_durable: bool,
-    /// What the last endorsed template says outside the manifest hash (`MAN-30`).
-    endorsed: Option<LocalValues>,
+    /// The text of the last template that this guardian endorsed (`MAN-30`). It names no secret.
+    endorsed: Option<String>,
 }
 
 impl Held {
@@ -99,17 +99,16 @@ impl Held {
         let digest = manifest.endorsement_digest(own).map_err(|err| (64, err))?;
         let signature = self.signing.sign(&digest).map_err(|err| (128, err))?;
         // The Operator compares this line with what they chose: no signature covers it.
-        let values = cfg.local_values();
-        log::ERR.say(format!("endorsed with {values}"));
-        self.endorsed = Some(values);
+        log::ERR.say(format!("endorsed with {}", cfg.local_values()));
+        self.endorsed = Some(cfg.unsigned_template());
         Ok(hex::encode(signature))
     }
 
     fn check_endorsed(&self, cfg: &GuardianConfig) -> Result<()> {
-        if self.endorsed.as_ref() != Some(&cfg.local_values()) {
+        if self.endorsed != Some(cfg.unsigned_template()) {
             return Err(fail(
                 148,
-                "a timing value or the PIN attempt budget differs from the template this guardian endorsed last",
+                "a value other than a credential differs from the template this guardian endorsed last",
             ));
         }
         Ok(())
@@ -126,6 +125,12 @@ fn configure_stream(stream: &UnixStream, patience: Duration) -> io::Result<()> {
     let timeout = Some(patience);
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)
+}
+
+/// Whether this process's own user runs the program at the other end (`MAN-43`).
+fn same_user(stream: &UnixStream) -> bool {
+    rustix::net::sockopt::socket_peercred(stream)
+        .is_ok_and(|peer| peer.uid == rustix::process::geteuid())
 }
 
 fn receive(stream: &UnixStream, patience: Duration) -> io::Result<Zeroizing<Vec<u8>>> {
@@ -165,6 +170,9 @@ fn client(folder: &Path, path: &Path, start: bool, pilot: bool) -> Result<String
     }
     let mut socket =
         UnixStream::connect(folder.join("ceremony.sock")).map_err(|err| fail(141, err))?;
+    if !same_user(&socket) {
+        return Err(fail(141, "another user's program answers on the ceremony socket"));
+    }
     configure_stream(&socket, CEREMONY).map_err(|err| fail(141, err))?;
     socket
         .write_all(&request)
@@ -336,6 +344,10 @@ fn enroll(folder: &Path, weak: bool, allow_durable: bool) -> Result<String> {
                 continue;
             }
         };
+        // MAN-43: another user gets no answer.
+        if !same_user(&stream) {
+            continue;
+        }
         let request = receive(&stream, CEREMONY);
         let response = match request.as_ref().map(|bytes| bytes.as_slice()) {
             Ok([b'e', pilot @ (0 | 1), text @ ..]) => held.endorse(text, *pilot == 1),

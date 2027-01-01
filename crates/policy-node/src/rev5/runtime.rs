@@ -315,7 +315,6 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
     let input = std::str::from_utf8(&text).map_err(|err| fail(101, err))?;
     let config = GuardianConfig::parse(input).map_err(|err| fail(64, err))?;
     let manifest = held.check_local(&config, true, pilot)?;
-    held.check_endorsed(&config)?;
     let checked = manifest.validate(true).map_err(|err| fail(64, err))?;
     let backend = config.backend().map_err(|err| fail(64, err))?;
     if !backend.ip().to_canonical().is_loopback() {
@@ -338,6 +337,7 @@ pub(super) fn prepare(held: &Held, path: &Path, pilot: bool) -> StartResult<Read
         link,
         tls: tls.as_ref().and_then(|tls| tls.operator.clone()),
     });
+    held.check_endorsed(&config)?;
     let (network, addr) = network(&config, &manifest, &checked, held, tls)?;
     let local = config.channel.node_id;
     let rpc = rpc_from_auth(&config.chain_backend.rpc_addr, &config.chain_backend.auth)

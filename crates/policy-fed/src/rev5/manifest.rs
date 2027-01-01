@@ -540,7 +540,7 @@ pub struct EscapeOperator {
     pub tls_pubkey_hex: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(remote = "Self", default, deny_unknown_fields)]
 pub struct PinBudget {
     pub max_attempts: usize,
@@ -588,32 +588,6 @@ pub struct ConfigMember {
     pub endpoints: Vec<String>,
 }
 
-/// The values of a configuration that the manifest hash does not cover and that the guardian binds to
-/// the template it endorsed (`MAN-30`, `MAN-36`): the six timing values of `MAN-7` and the PIN attempt
-/// budget.
-#[derive(PartialEq)]
-pub struct LocalValues {
-    timing: [(&'static str, u64); 6],
-    budget: PinBudget,
-}
-
-/// The one line that shows these values to the Operator.
-impl std::fmt::Display for LocalValues {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (name, value) in self.timing {
-            write!(out, "{name} {value}, ")?;
-        }
-        write!(
-            out,
-            "max_attempts {}, window_secs {}, backoff_schedule {:?}, lockout_secs {}",
-            self.budget.max_attempts,
-            self.budget.window_secs,
-            self.budget.backoff_schedule,
-            self.budget.lockout_secs
-        )
-    }
-}
-
 /// The escape operator this node may hand a below-relay-fee Escape to.
 pub struct OperatorLink {
     pub recipient: u32,
@@ -624,18 +598,25 @@ pub struct OperatorLink {
 }
 
 impl GuardianConfig {
-    pub fn local_values(&self) -> LocalValues {
-        LocalValues {
-            timing: [
-                ("hold_secs", self.hold_secs),
-                ("max_commitment_age_secs", self.max_commitment_age_secs),
-                ("combine_slack_secs", self.combine_slack()),
-                ("duress_delay_secs", self.duress_delay_secs),
-                ("epsilon_secs", self.epsilon()),
-                ("delivery_horizon_secs", self.delivery_horizon()),
-            ],
-            budget: self.pin_attempt_budget.clone(),
-        }
+    /// The values that a guardian shows when it endorses a template, because the manifest hash does
+    /// not cover them (`MAN-30`), in one line.
+    pub fn local_values(&self) -> String {
+        let budget = &self.pin_attempt_budget;
+        format!(
+            "hold_secs {}, max_commitment_age_secs {}, combine_slack_secs {}, duress_delay_secs {}, \
+             epsilon_secs {}, delivery_horizon_secs {}, max_attempts {}, window_secs {}, \
+             backoff_schedule {:?}, lockout_secs {}",
+            self.hold_secs,
+            self.max_commitment_age_secs,
+            self.combine_slack(),
+            self.duress_delay_secs,
+            self.epsilon(),
+            self.delivery_horizon(),
+            budget.max_attempts,
+            budget.window_secs,
+            budget.backoff_schedule,
+            budget.lockout_secs
+        )
     }
 
     pub fn combine_slack(&self) -> u64 {
