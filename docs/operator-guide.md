@@ -765,8 +765,9 @@ other, and then `recover finalize`. It asks no Bitcoin Core, so do the checks of
 
 **For test networks only.** The machine below signs by itself, so it needs enough escape keys online to spend. The keys of
 a vault with real money have to be where not even you can collect them alone, so on mainnet the ceremony and the guardians
-refuse an `[escape_operator]` table. There an Escape has only its own fee, fixed when you sign the payment: the estimate of
-that day, or the sealed `escape_feerate_floor` if it is higher. So choose that floor at the ceremony for a worse market than
+refuse an `[escape_operator]` table. There an Escape has only its own fee, fixed when `spend plan`
+writes the payment: the rate of that moment (the estimate, or what Bitcoin Core's mempool asks if that is more), or the sealed
+`escape_feerate_floor` if it is higher. So choose that floor at the ceremony for a worse market than
 today's. When fees are too high for the vault's size, `spend plan` refuses the payment instead of writing an Escape that
 nobody would pay for.
 
@@ -774,7 +775,8 @@ A payment carries one Escape at one fee. If fees rise before it is needed, Bitco
 pays too little, and a guardian cannot send it. A guardian with an `[escape_operator]` table then gives the Escape to
 the escape wallet, which adds a second transaction, the child, that pays for both. That is what `escape-wallet serve`
 does. It runs on the escape wallet's own machine, with that wallet's own Bitcoin Core 31.0 or later, and **never on the
-coordinator's machine**. Without it an Escape waits for lower fees, and what it does not move leaves only through Recovery.
+coordinator's machine**. Without it the guardians keep trying only until `combine_slack_secs` after the release
+time. An Escape that no mempool took by then is not sent again, and its coins leave only through Recovery.
 
 Make its two secrets before the ceremony:
 
