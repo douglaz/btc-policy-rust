@@ -611,23 +611,25 @@ enum Answer {
 fn exchange(
     from: &Guardians,
     node: usize,
-    line: &str,
+    route: (&str, usize),
     body: &[u8],
     deadline: Instant,
     cancelled: &Arc<AtomicBool>,
     before_write: impl Fn() -> Option<Instant>,
 ) -> Answer {
+    let (line, first) = route;
     let call = Call {
         line,
         body,
         cap: REPLY_LIMIT,
     };
     let endpoints = from.endpoints()[node];
-    for endpoint in 0..endpoints {
+    for offset in 0..endpoints {
+        let endpoint = (first + offset) % endpoints;
         let Ok(left) = policy_fed::rev5::socket::remaining(deadline) else {
             break;
         };
-        let share = left / (endpoints - endpoint) as u32;
+        let share = left / (endpoints - offset) as u32;
         let open_until = Instant::now() + share.min(policy_fed::rev5::socket::NET_TIMEOUT);
         let Exchange::Sent(reply) = from.exchange_checked(
             node,
@@ -711,7 +713,7 @@ fn answer(
     let step = line.rsplit('/').next().expect("setup path");
     loop {
         interrupted(cancelled)?;
-        match exchange(from, node, line, body, end, cancelled, || Some(end)) {
+        match exchange(from, node, (line, 0), body, end, cancelled, || Some(end)) {
             Answer::Accepted(reply) => return Ok(reply),
             Answer::Refused(reason) => return Err(format!("guardian {node} {step}: {reason}")),
             Answer::Unrecognized => return Err(unrecognized(node, step)),
@@ -757,11 +759,11 @@ fn start_all(
                 window
                     .observe(
                         place,
-                        |until| {
+                        |until, round| {
                             exchange(
                                 pairing,
                                 place,
-                                "POST /setup/start",
+                                ("POST /setup/start", round),
                                 window.body,
                                 until,
                                 cancelled,
@@ -775,13 +777,19 @@ fn start_all(
                                 },
                             )
                         },
-                        |until| {
+                        |until, round| {
                             if first_send.get().is_none() {
                                 return Answer::Unanswered;
                             }
-                            exchange(serving, id, "GET /healthz", &[], until, cancelled, || {
-                                Some(until)
-                            })
+                            exchange(
+                                serving,
+                                id,
+                                ("GET /healthz", round),
+                                &[],
+                                until,
+                                cancelled,
+                                || Some(until),
+                            )
                         },
                     )
                     .inspect_err(|_| window.stopped.store(true, Ordering::Release))
@@ -838,23 +846,22 @@ impl StartWindow<'_> {
     fn observe(
         &self,
         place: usize,
-        mut start: impl FnMut(Instant) -> Answer,
-        mut health: impl FnMut(Instant) -> Answer,
+        mut start: impl FnMut(Instant, usize) -> Answer,
+        mut health: impl FnMut(Instant, usize) -> Answer,
     ) -> Result<(), StartFailure> {
         let fail = |reason: &str, competing| StartFailure {
             message: format!("guardian {place} start: {reason}"),
             competing,
         };
-        let mut first = true;
+        let mut round = 0;
         let mut started = false;
         while Instant::now() < self.until()
             && !self.cancelled.load(Ordering::Acquire)
-            && (first || !self.stopped.load(Ordering::Acquire))
+            && (round == 0 || !self.stopped.load(Ordering::Acquire))
         {
-            first = false;
             if !started {
                 let until = self.until().min(Instant::now() + ANSWER_WAIT);
-                match start(until) {
+                match start(until, round) {
                     Answer::Accepted(reply)
                         if field(&reply, "started")
                             .as_ref()
@@ -870,7 +877,7 @@ impl StartWindow<'_> {
                 }
             }
             let until = self.until().min(Instant::now() + Duration::from_secs(5));
-            if let Answer::Accepted(reply) = health(until) {
+            if let Answer::Accepted(reply) = health(until, round) {
                 if let Ok(health) = artifact_json::<Health>(&reply) {
                     if health.serving {
                         return if health.setup_attempt == self.hash {
@@ -881,6 +888,7 @@ impl StartWindow<'_> {
                     }
                 }
             }
+            round += 1;
             thread::sleep(RETRY.min(self.until().saturating_duration_since(Instant::now())));
         }
         if self.cancelled.load(Ordering::Acquire) {

@@ -32,14 +32,14 @@ fn a_start_refuses_missing_and_competing_attempts() {
     };
     let other = "11".repeat(32);
     let rejected = window()
-        .observe(3, |_| Answer::Unanswered, |_| health(Some(&other)))
+        .observe(3, |_, _| Answer::Unanswered, |_, _| health(Some(&other)))
         .unwrap_err();
     assert!(rejected.competing && rejected.message.contains("another attempt"));
     let refused = window()
         .observe(
             3,
-            |_| Answer::Refused("attempt"),
-            |_| panic!("start was refused"),
+            |_, _| Answer::Refused("attempt"),
+            |_, _| panic!("start was refused"),
         )
         .unwrap_err();
     assert!(refused.competing && refused.message.ends_with(": attempt"));
@@ -47,8 +47,8 @@ fn a_start_refuses_missing_and_competing_attempts() {
     let invalid = window()
         .observe(
             3,
-            |_| Answer::Accepted(Zeroizing::new("not a JSON reply".into())),
-            |_| panic!("a complete invalid reply must fail without a health read"),
+            |_, _| Answer::Accepted(Zeroizing::new("not a JSON reply".into())),
+            |_, _| panic!("a complete invalid reply must fail without a health read"),
         )
         .unwrap_err();
     assert!(!invalid.competing && invalid.message.ends_with(": unrecognized answer"));
@@ -61,11 +61,11 @@ fn a_start_refuses_missing_and_competing_attempts() {
     let missing = expired
         .observe(
             3,
-            |_| {
+            |_, _| {
                 sent += 1;
                 Answer::Accepted(Zeroizing::new(json!({"started": attempt}).to_string()))
             },
-            |_| health(None),
+            |_, _| health(None),
         )
         .unwrap_err();
     assert_eq!(sent, 1);
@@ -76,11 +76,11 @@ fn a_start_refuses_missing_and_competing_attempts() {
     window()
         .observe(
             3,
-            |_| {
+            |_, _| {
                 sent += 1;
                 Answer::Busy
             },
-            |_| Answer::Unanswered,
+            |_, _| Answer::Unanswered,
         )
         .unwrap();
     assert_eq!(sent, 1, "another worker's failure must not skip this start");
@@ -149,10 +149,18 @@ fn failed_handshakes_do_not_start_the_serving_clock() {
     let cancel = Arc::new(AtomicBool::new(false));
     let first = OnceLock::new();
     let end = Instant::now() + Duration::from_millis(60);
-    let result = exchange(&access, 0, "POST /setup/start", b"{}", end, &cancel, || {
-        first.set(Instant::now()).unwrap();
-        Some(end)
-    });
+    let result = exchange(
+        &access,
+        0,
+        ("POST /setup/start", 0),
+        b"{}",
+        end,
+        &cancel,
+        || {
+            first.set(Instant::now()).unwrap();
+            Some(end)
+        },
+    );
     assert!(matches!(result, Answer::Unanswered));
     assert!(first.get().is_none());
 }

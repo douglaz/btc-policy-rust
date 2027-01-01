@@ -362,10 +362,110 @@ fn a_silent_first_tls_endpoint_leaves_time_for_the_next_exchange() {
         ("GET /healthz", b"".as_slice()),
     ] {
         let deadline = Instant::now() + Duration::from_millis(1_200);
-        let answer = exchange(&guardians, 0, line, bytes, deadline, &cancelled, || {
-            Some(deadline)
-        });
+        let answer = exchange(
+            &guardians,
+            0,
+            (line, 0),
+            bytes,
+            deadline,
+            &cancelled,
+            || Some(deadline),
+        );
         assert!(matches!(answer, Answer::Accepted(_)));
     }
     worker.join().unwrap();
+}
+
+#[test]
+fn a_loopback_health_retry_uses_the_next_endpoint() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let answering = TcpListener::bind("127.0.0.1:0").unwrap();
+    answering.set_nonblocking(true).unwrap();
+    let mut members = [(); 3].map(|()| fixture::member());
+    members.sort_by_key(|(key, _)| key.public_key());
+    let destinations = [
+        vec![
+            silent.local_addr().unwrap().to_string(),
+            answering.local_addr().unwrap().to_string(),
+        ],
+        vec!["127.0.0.1:19001".to_owned()],
+        vec!["127.0.0.1:19002".to_owned()],
+    ];
+    let bundles = members
+        .iter()
+        .zip(destinations)
+        .map(|((key, parent), endpoints)| (fixture::bundle(key, *parent), endpoints))
+        .collect();
+    let (manifest, _) = fixture::unsigned(&fixture::sample(), bundles).unwrap();
+    let checked = manifest.validate(false).unwrap();
+    let access = Guardians::new(&manifest, &checked, None, vec![]).unwrap();
+    let hash = "ea".repeat(32);
+    let observed = hash.clone();
+    let peer = thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            if let Ok((socket, _)) = answering.accept() {
+                break BufReader::new(socket);
+            }
+            assert!(
+                Instant::now() < until,
+                "the second health endpoint did not get a request"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        stream
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(read_request(&mut stream).unwrap().0, "/healthz");
+        write_reply(
+            stream.get_mut(),
+            200,
+            json!({
+                "serving": true, "locked_down": false, "last_deadline_tick": null,
+                "setup_attempt": observed, "vault_wallet_serving": false,
+            }),
+        )
+        .unwrap();
+    });
+    let attempt = "00".repeat(32);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let window = StartWindow {
+        body: b"",
+        attempt: &attempt,
+        hash: &hash,
+        deadline: Instant::now() + Duration::from_secs(2),
+        first_send: &OnceLock::new(),
+        cancelled: &cancelled,
+        stopped: &AtomicBool::new(false),
+    };
+    let mut probes = 0;
+    window
+        .observe(
+            0,
+            |_, round| {
+                assert_eq!(round, 0, "a known start only needs health reads");
+                Answer::Accepted(Zeroizing::new(json!({"started": attempt}).to_string()))
+            },
+            |_, round| {
+                probes += 1;
+                assert!(
+                    round < 2,
+                    "the second endpoint should have settled the start"
+                );
+                let end = Instant::now() + Duration::from_millis(200);
+                exchange(
+                    &access,
+                    0,
+                    ("GET /healthz", round),
+                    &[],
+                    end,
+                    &cancelled,
+                    || Some(end),
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(probes, 2);
+    peer.join().unwrap();
 }
