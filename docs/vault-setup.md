@@ -92,8 +92,7 @@ An interruption while publishing can leave a staging directory and no
 the next run. Before any guardian has started, setup can be retried with the
 same coordinator key and the living guardians' original pairing codes.
 After a failed start, follow the command's directions for the whole fleet.
-If another run reached a guardian, stop the fleet only if no run has reported
-that the vault is ready. A guardian that serves has used its only start.
+Stop the fleet only if no other run has reported that the vault is ready. A guardian that serves has used its only start.
 
 Use parent directories you own and other users cannot write for the vault and
 the read credential file. FAT and exFAT lack these directory permissions.

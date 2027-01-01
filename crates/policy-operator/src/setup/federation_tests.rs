@@ -304,6 +304,7 @@ fn setup_publishes_one_complete_set_and_retries_until_every_guardian_serves() {
     assert_eq!(code, 1, "{screen}");
     assert!(!shown.contains("Vault is ready."));
     assert!(screen.contains("Stop every guardian"), "{screen}");
+    assert!(screen.contains("only if no other run has said"), "{screen}");
     assert!(screen.contains("DO NOT FUND THIS VAULT"));
     assert!(screen.contains(after.join("sealed").to_str().unwrap()));
     {

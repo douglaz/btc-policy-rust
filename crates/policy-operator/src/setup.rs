@@ -127,9 +127,9 @@ fn command(args: &[OsString], io: &mut Io<'_>, cancelled: &Arc<AtomicBool>) -> R
 
 fn failure_guidance(progress: &Progress, out: &Path, bearer: Option<&Path>) -> String {
     let mut next = if progress.competing {
-        "Another setup reached a guardian. Stop every guardian and begin again only if no other run has said that the vault is ready.\n".to_owned()
+        "Another setup reached a guardian. Stop every guardian and begin again with new guardians only if no other run has said that the vault is ready.\n".to_owned()
     } else if progress.started {
-        "Stop every guardian and begin again with new guardians and a new output folder.\n"
+        "Stop every guardian and begin again with new guardians and a new output folder, but only if no other run has said that the vault is ready.\n"
             .to_owned()
     } else if progress.writing {
         "Inspect the output for a partial set or public records. Run setup again with the same coordinator key and a new output folder.\n".to_owned()
