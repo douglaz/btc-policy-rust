@@ -1009,10 +1009,10 @@ impl Runtime {
     /// pass takes the space of its whole relay too (`STO-16`).
     fn claim(&self, command: &mut Command, size: Option<usize>) -> Result<Option<String>> {
         let mut state = self.state();
+        self.expire(&mut state);
         if state.unfinished.contains_key(&command.nonce) {
             return Ok(None);
         }
-        self.expire(&mut state);
         let relay = size.map_or(0, |size| self.fan_out(size));
         command.crowded = state.outbox() + relay > OUTBOX;
         self.stamp(command);
@@ -1201,8 +1201,8 @@ impl Runtime {
         Ok(Some((decision, faults)))
     }
 
-    /// Queue the request for every peer, if the core says so, in the space that it reserved. Nothing is
-    /// left of that after its deadline.
+    /// Queue the request for every peer, if the core says so, in the space that it reserved. A request
+    /// that lost its space at its deadline takes it again if there is room: the clock can go back.
     fn relay(
         &self,
         state: &mut State,
@@ -1211,14 +1211,16 @@ impl Runtime {
         payload: Option<Zeroizing<Vec<u8>>>,
     ) {
         if decision.relay {
+            let payload = payload.expect("an oversize request is never relayed");
             let hold = state.unfinished.get_mut(&command.nonce);
-            let Some(hold) = hold.filter(|hold| hold.relay > 0) else {
+            let Some((id, held)) = hold.map(|hold| (hold.id, std::mem::take(&mut hold.relay))) else {
                 decision.relay = false;
                 return;
             };
-            let id = hold.id;
-            hold.relay = 0;
-            let payload = payload.expect("an oversize request is never relayed");
+            if held == 0 && state.outbox() + self.fan_out(payload.len()) > OUTBOX {
+                decision.relay = false;
+                return;
+            }
             self.queue(state, "request", id, payload, command.expiry);
         }
     }

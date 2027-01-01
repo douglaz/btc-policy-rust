@@ -1939,8 +1939,8 @@ fn the_outbound_queue_empties_on_the_last_delivery() {
     }
 }
 
-/// `STO-16`: what is past its deadline holds no space, whether it waits in the queue or is still being
-/// ruled on, and the row of an old relay ends no later request of the same nonce.
+/// `STO-16`: what is past its deadline holds no space and no nonce, whether it waits in the queue or is
+/// still being ruled on, and the row of an old relay ends no later request of the same nonce.
 #[test]
 fn expired_work_gives_its_space_back_and_ends_no_later_request() {
     let script = Arc::new(Script::default());
@@ -1962,7 +1962,7 @@ fn expired_work_gives_its_space_back_and_ends_no_later_request() {
         (id, decision)
     };
     assert_eq!(claim("b", 1000), "ok", "the expired request holds no space");
-    // Its ruling comes late, and there is no relay any more.
+    // Its ruling comes late, and there is no room for its relay any more.
     decision.relay = true;
     let mut late = runtime.command("admit");
     (late.nonce, late.expiry) = ("old".into(), wall() + 100);
@@ -1978,6 +1978,15 @@ fn expired_work_gives_its_space_back_and_ends_no_later_request() {
     runtime.expire(&mut state);
     assert!(state.sends.is_empty() && state.unfinished.contains_key("old"));
     assert_eq!(state.outbox(), 2 * runtime.fan_out(1000));
+    // A relay whose space was given back is queued if there is room, and its end frees the nonce.
+    state.unfinished.get_mut("old").unwrap().relay = 0;
+    decision.relay = true;
+    runtime.relay(&mut state, &mut decision, &late, Some(Zeroizing::new(vec![0; 1000])));
+    assert!(decision.relay && state.sends.len() == runtime.manifest.nodes.len() - 1);
+    assert_eq!(state.outbox(), 2 * runtime.fan_out(1000));
+    state.sends.iter_mut().for_each(|job| job.until = 0);
+    drop(state);
+    assert_eq!(claim("old", 1000), "ok", "an expired relay holds no nonce");
 }
 
 /// `CNF-164`, `DUR-29`: a due Escape gets no partial while the queue lacks one byte of room for it,

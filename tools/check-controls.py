@@ -373,8 +373,8 @@ RUST_CONTROLS = [
         "relay-charged-beside-its-own-reservation",
         "policy-node",
         "policy-node/src/rev5/runtime.rs",
-        "            let id = hold.id;\n            hold.relay = 0;\n",
-        "            let id = hold.id;\n",
+        "std::mem::take(&mut hold.relay)",
+        "hold.relay",
         "rev5::runtime::drills::a_full_outbound_queue_refuses_a_request_before_its_pin",
     ),
     (
@@ -383,6 +383,14 @@ RUST_CONTROLS = [
         "policy-node/src/rev5/runtime.rs",
         "            hold.relay = 0;\n        }\n",
         "            hold.relay += 0;\n        }\n",
+        "rev5::runtime::drills::expired_work_gives_its_space_back_and_ends_no_later_request",
+    ),
+    (
+        "expired-relay-keeps-its-nonce",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "        self.expire(&mut state);\n        if state.unfinished.contains_key(&command.nonce) {\n            return Ok(None);\n        }\n",
+        "        if state.unfinished.contains_key(&command.nonce) {\n            return Ok(None);\n        }\n        self.expire(&mut state);\n",
         "rev5::runtime::drills::expired_work_gives_its_space_back_and_ends_no_later_request",
     ),
     (
