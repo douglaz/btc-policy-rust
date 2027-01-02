@@ -6,7 +6,7 @@ Traceability for the guardian, the operator's program and the verifier. See also
 
 The clause numbers refer to specification commit
 `95948d6b0b1c398d00aecedd447164509f687efe`. A clause without an entry here or in
-`conformance/` is not claimed. The rows for `SPN-45`, `WIR-1`, `WIR-5` and `MAN-39` already
+`conformance/` is not claimed. The rows for `SPN-45`, `WIR-1`, `WIR-5`, `MAN-28` and `MAN-39` already
 follow commit `124c302aa5dc847542e0275754f43cadce09e6c8`.
 
 ## Codec, backup and Recovery
@@ -46,7 +46,7 @@ Core signs for the holders.
 | `WIR-14`, `MAN-8` backend address | `policy-fed::rev5::manifest`, `policy-node::rev5` | `setup.rs`, `guardian_start.rs` |
 | `MAN-42` escape operator key, and no escape operator on mainnet | `policy-fed::rev5::{manifest,tls}` | `setup.rs`; the key also in `guardian_start.rs`; control `escape-operator-on-mainnet` |
 | `MAN-27`, `CNF-171` the standard wait: a Hold or a duress delay that the input leaves out is 21600 seconds in the public configuration | `policy-operator::setup::input` (`SpecPolicy`) | `setup.rs::the_configuration_applies_the_timing_ranges_and_defaults`; control `left-out-wait-is-one-hour` |
-| `MAN-28`, `MAN-29` independence record | `policy-operator::independence` | `setup.rs` |
+| `MAN-28`, `CNF-78` independence of the escape keys from the vault's keys, from the Hot wallet and from one another, by x coordinate, with the record | `policy-operator::independence`, `policy-fed::rev5::{manifest,wallet_policy}`, `policy-btc::destination` (`key_trails`) | `setup.rs::escape_independence_checks_later_cosigners_and_the_inclusive_range`; controls `escape-cosigners-not-compared`, `negated-key-passes-for-another`. One cosigner whose extended key is the child of another's, under another fingerprint, passes when no compared key meets, and the record names that limit |
 | `MAN-39`, `MAN-26` the descriptor grammar: one reader for setup, the guardian, offline verification, `escape-wallet serve` and the proof of `backup`. A Taproot leaf is not judged by its spending policy | `policy-btc::destination` (`Wallet`), over `miniscript` 13.2.0 | `destination::tests::scripts_are_those_of_bitcoin_core`, whose descriptors, scripts and addresses Bitcoin Core made, and `the_whole_public_grammar_is_read_and_nothing_else`; controls `taproot-leaf-judged-by-the-library`, `equal-multipath-alternatives-taken`. Refused although the grammar has them: a script over 520 bytes in `sh` or 3600 in `wsh`, which is the limit of relay, an uncompressed key, and a hardened step after an extended key |
 | `WIR-38`, `WIR-39`, `WIR-42` certificates | `policy-fed::rev5::tls` | `tls` tests over the published vectors |
 | `API-2`, `API-3`, `API-5` query strings and reads with a body | `policy-node::rev5::http` | `http` tests |

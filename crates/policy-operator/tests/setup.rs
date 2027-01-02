@@ -760,16 +760,13 @@ fn the_operator_confirms_the_recovery_timelock_before_it_pairs() {
 fn escape_independence_checks_later_cosigners_and_the_inclusive_range() {
     use policy_crypto::rev5::public_child;
     let mut fixture = Fixture::new();
+    let extended = |point: [u8; 33], chain: [u8; 32]| {
+        base58check_encode(&[&[4, 53, 135, 207][..], &[0; 9], &chain, &point].concat())
+    };
+    let fresh = |chain| extended(Key::generate().unwrap().public_key(), [chain; 32]);
     let parent = Key::generate().unwrap().public_key();
     let chain = [19; 32];
-    let bytes = [&[4, 53, 135, 207][..], &[0; 9], &chain, &parent].concat();
-    let xpub = base58check_encode(&bytes);
-    let fresh = Key::generate().unwrap().public_key();
-    let bytes = [&[4, 53, 135, 207][..], &[0; 9], &[20; 32], &fresh].concat();
-    let first = base58check_encode(&bytes);
-    let third = Key::generate().unwrap().public_key();
-    let bytes = [&[4, 53, 135, 207][..], &[0; 9], &[21; 32], &third].concat();
-    let third = base58check_encode(&bytes);
+    let (first, xpub, third) = (fresh(20), extended(parent, chain), fresh(21));
     fixture.spec["escape_descriptor"] = json!(format!(
         "wsh(or_i(pk([11111111]{first}/*),and_v(v:pk([22222222]{xpub}/*),pk([33333333]{third}/1/*))))"
     ));
@@ -810,6 +807,32 @@ fn escape_independence_checks_later_cosigners_and_the_inclusive_range() {
         "escape_descriptor",
         json!(escape.replace("[22222222]", "")),
     );
+    // A key and its negation are one for whoever can sign.
+    let negated = |mut point: [u8; 33]| {
+        point[0] ^= 1;
+        point
+    };
+    let second = public_child(&parent, &chain, 2).unwrap().0;
+    update(fixture.spec.clone(), "user_pubkey", json!(hex::encode(negated(second))));
+    // Two cosigners, each under its own fingerprint.
+    let (point, chain) = public_child(&parent, &chain, 1).unwrap();
+    let below = extended(point, chain);
+    for (one, other) in [
+        (format!("{xpub}/*"), format!("{xpub}/*")),
+        (format!("{xpub}/*"), format!("{}/*", extended(negated(parent), [7; 32]))),
+        (format!("{xpub}/1/*"), format!("{below}/*")),
+        (format!("{xpub}/<0;1>/*"), format!("{below}/<4;5>/*")),
+    ] {
+        let pair = format!("wsh(sortedmulti(2,[44444444]{first}/*,[11111111]{one},[22222222]{other}))");
+        update(fixture.spec.clone(), "escape_descriptor", json!(pair));
+    }
+    // The sets of these two do not meet, and the record says what that leaves open.
+    fixture.spec["escape_descriptor"] =
+        json!(format!("wsh(sortedmulti(2,[11111111]{xpub}/0/*,[22222222]{below}/*))"));
+    let (manifest, config) = support::unsigned(&fixture.spec, fixture.bundles()).unwrap();
+    config.validate(false).unwrap();
+    let record = independence::report(&manifest, &[]).unwrap();
+    assert!(record.contains("Whoever holds the parent's private key then holds both"));
 }
 
 #[test]

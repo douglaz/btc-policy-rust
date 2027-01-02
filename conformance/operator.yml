@@ -478,6 +478,17 @@ requirements:
     controls:
       - taproot-leaf-judged-by-the-library
       - equal-multipath-alternatives-taken
+  - id: MAN-28
+    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    status: verified
+    limits: an extended key that is an unhardened child of another cosigner's is not found when the two name different fingerprints and no compared key meets; independence.txt says so
+    implementation: crates/policy-operator/src/independence.rs
+    tests:
+      - crates/policy-operator/tests/setup.rs
+      - crates/policy-btc/src/destination.rs
+    controls:
+      - escape-cosigners-not-compared
+      - negated-key-passes-for-another
   - id: MAN-47
     spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
     status: verified

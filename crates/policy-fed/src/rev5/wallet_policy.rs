@@ -4,7 +4,7 @@
 use super::{artifact_json, read_artifact, Manifest};
 use crate::object_only;
 use policy_btc::account::Account;
-use policy_btc::rev5::{key_trails, pubkey, Vault};
+use policy_btc::rev5::{key_trails, pubkey, x_only, Vault};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -101,7 +101,7 @@ pub fn compare_accounts(manifest: &Manifest, accounts: &[Account]) -> Result<Str
             .expect("write to a string");
         for (place, key) in ["parent", "child /0", "child /0/0"].into_iter().zip(account.keys) {
             writeln!(report, "    {place} {}", hex::encode(key)).expect("write to a string");
-            if let Some(other) = keys.insert(key, role.clone()) {
+            if let Some(other) = keys.insert(x_only(&key), role.clone()) {
                 return Err(format!("{role} shares a public key with {other}"));
             }
         }
@@ -109,7 +109,7 @@ pub fn compare_accounts(manifest: &Manifest, accounts: &[Account]) -> Result<Str
             return Err(format!("{role} shares a master fingerprint with {other}"));
         }
     }
-    if let Some(role) = keys.get(&pubkey(&manifest.coordinator_auth_pubkey)?) {
+    if let Some(role) = keys.get(&x_only(&pubkey(&manifest.coordinator_auth_pubkey)?)) {
         return Err(format!("the coordinator auth key is a public key of {role}"));
     }
     let hot = manifest.hot_allowlist.iter().enumerate();
@@ -117,7 +117,7 @@ pub fn compare_accounts(manifest: &Manifest, accounts: &[Account]) -> Result<Str
     for (wallet, descriptor) in wallets.chain([("escape cosigner".into(), &manifest.escape_descriptor)]) {
         let trails = key_trails(descriptor, manifest.network == "bitcoin", manifest.max_derivation_index)?;
         for (index, trail) in trails.iter().enumerate() {
-            if let Some(role) = trail.keys.iter().find_map(|(_, key)| keys.get(key)) {
+            if let Some(role) = trail.keys.iter().find_map(|(_, key)| keys.get(&x_only(key))) {
                 return Err(format!("{wallet} {index} shares a public key with {role}"));
             }
             let Some(role) = trail.origin.and_then(|origin| origins.get(&origin)) else {

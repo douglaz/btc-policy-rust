@@ -159,6 +159,22 @@ RUST_CONTROLS = [
         "destination::tests::the_whole_public_grammar_is_read_and_nothing_else",
     ),
     (
+        "escape-cosigners-not-compared",
+        "policy-operator",
+        "policy-operator/src/independence.rs",
+        "        roles.extend(trail.keys.iter().map(|(_, key)| (x_only(key), role.clone())));\n",
+        "",
+        "setup.rs::escape_independence_checks_later_cosigners_and_the_inclusive_range",
+    ),
+    (
+        "negated-key-passes-for-another",
+        "policy-operator",
+        "policy-btc/src/destination.rs",
+        '    point[1..].try_into().expect("a compressed key")\n',
+        '    let mut x: [u8; 32] = point[1..].try_into().expect("a compressed key");\n    x[0] ^= point[0];\n    x\n',
+        "setup.rs::escape_independence_checks_later_cosigners_and_the_inclusive_range",
+    ),
+    (
         "peer-history-number-is-printed",
         "policy-operator",
         "policy-operator/src/poll.rs",

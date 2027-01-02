@@ -1,6 +1,6 @@
 //! The escape-key independence check and its record (`MAN-28`).
 
-use policy_btc::rev5::{key_trails, pubkey, KeyTrail, Place, Vault};
+use policy_btc::rev5::{key_trails, pubkey, x_only, KeyTrail, Place, Vault};
 use policy_btc::account::Account;
 use policy_fed::rev5::{compare_accounts, Manifest};
 use std::collections::BTreeMap;
@@ -10,6 +10,8 @@ const LIMITS: &str = "\
 limits of this check
   It does not claim seed independence. Keys of one seed at unrelated paths cannot be linked.
   Origins are supplied by the operator and prove nothing.
+  One cosigner's extended key can be an unhardened child of the key that another cosigner shows under another
+  fingerprint. Whoever holds the parent's private key then holds both, and the compared keys need not meet.
   An ancestor key that no extended public key discloses cannot be recovered or compared.
   It does not claim that two devices are separate. That cannot be verified here.
   Comparing fingerprints is defence in depth, not proof of independent custody.
@@ -30,7 +32,7 @@ fn list_keys(report: &mut String, trail: &KeyTrail) {
     }
 }
 
-/// Compare every escape cosigner with the vault's keys and the Hot wallet, and return the text of
+/// Compare every escape cosigner with the vault's keys, the Hot wallet and the cosigners before it, and return the text of
 /// `independence.txt`. A refused share is an error, so a record always says `PASS`.
 pub fn report(manifest: &Manifest, accounts: &[Account]) -> Result<String, String> {
     let mainnet = manifest.network == "bitcoin";
@@ -56,7 +58,7 @@ pub fn report(manifest: &Manifest, accounts: &[Account]) -> Result<String, Strin
     }
     let mut roles: BTreeMap<_, _> = compared
         .into_iter()
-        .map(|(role, key)| (key, role))
+        .map(|(role, key)| (x_only(&key), role))
         .collect();
     let mut origins = BTreeMap::new();
     for (wallet, descriptor) in manifest.hot_allowlist.iter().enumerate() {
@@ -76,7 +78,7 @@ pub fn report(manifest: &Manifest, accounts: &[Account]) -> Result<String, Strin
             .expect("write to a string");
             list_keys(&mut report, trail);
             for (_, key) in &trail.keys {
-                roles.entry(*key).or_insert_with(|| role.clone());
+                roles.entry(x_only(key)).or_insert_with(|| role.clone());
             }
             origins.extend(trail.origin.map(|origin| (origin, role)));
         }
@@ -97,9 +99,10 @@ pub fn report(manifest: &Manifest, accounts: &[Account]) -> Result<String, Strin
                 "{role} is not a ranged extended public key with origin"
             ));
         };
-        if let Some(other) = trail.keys.iter().find_map(|(_, key)| roles.get(key)) {
+        if let Some(other) = trail.keys.iter().find_map(|(_, key)| roles.get(&x_only(key))) {
             return Err(format!("{role} shares a public key with {other}"));
         }
+        roles.extend(trail.keys.iter().map(|(_, key)| (x_only(key), role.clone())));
         if let Some(other) = origins.insert(origin, role.clone()) {
             return Err(format!("{role} shares a master fingerprint with {other}"));
         }
