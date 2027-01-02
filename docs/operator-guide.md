@@ -76,7 +76,7 @@ that has sent nothing yet, make an empty one: `install -m 600 /dev/null vault.jo
 `status` treats every pending request as unknown.
 
 `status` writes one line for each guardian, a line for the federation, and then `status: ok` or
-`status: ATTENTION`. What is not well is in capital letters:
+`status: ATTENTION`. What is not well is in capital letters, apart from two lines without them:
 
 | In a line | What to do |
 |---|---|
@@ -87,6 +87,7 @@ that has sent nothing yet, make an empty one: `install -m 600 /dev/null vault.jo
 | `VAULT WALLET NOT SERVING` | See "The vault wallet" below. Signing does not depend on it |
 | `DELIVERY FAILING to node` | Look at the link between these two guardians |
 | `NOT IN THE RECORD` | A request that this coordinator did not send. Run `pending`, and read the next paragraph |
+| `history: 80 percent or more used`, `95 percent or more used` or `not reported` | See "A vault has room for a limited number of payments" in section 5 |
 | `ALERTS` | Look at the vault's coins with your own Bitcoin Core (`balance`). One guardian alone can invent an alert |
 
 `pending` shows what each guardian holds and whether all of them hold the same. **A pending id that your record
@@ -445,7 +446,7 @@ You need the whole sealed folder, your own synchronized Bitcoin Core on this mac
 key file, and a signer that holds the user key.
 
 **A vault has room for a limited number of payments.** Each guardian keeps its own history of
-Spends and Refreshes whose user signatures it checked, even when a later check refused the request.
+Spends and Refreshes whose user signatures were valid, even when a later check refused the request.
 `status` shows how much each guardian has used. `watch` raises `HISTORY_NEARLY_FULL` at 80 percent,
 updates it at 95 percent and tells you when a guardian gives no usable figure. Check `status` when
 you get this alarm. If it says the vault needs a successor soon, set up the next vault and run

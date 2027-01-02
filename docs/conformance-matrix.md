@@ -5,7 +5,7 @@ Traceability for the guardian, the operator's program and the verifier. See also
 [vault setup guide](vault-setup.md).
 
 The clause numbers refer to specification commit
-`12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6`. A clause without an entry here or in
+`95948d6b0b1c398d00aecedd447164509f687efe`. A clause without an entry here or in
 `conformance/` is not claimed.
 
 ## Codec, backup and Recovery
@@ -72,7 +72,7 @@ live tests use `BTC_POLICY_REGTEST_BITCOIND=1` and Bitcoin Core.
 | `STO-5`, `STO-15`, `CNF-48` process-lifetime latch and one start | `policy-node::rev5::{setup,runtime}` | `guardian_start.rs`, `drills`; control `lockdown-latch-not-published` | The operating environment must enforce reboot-death |
 | `STO-13`: a shortage during serving is retried | `policy-node::rev5`, `rev5::transport::Trouble` | `drills`; `guardian_start.rs` on a real process; control `failed-accept-ends-the-guardian` | A connection may be dropped during a thread shortage |
 | `SPN-39`, `DUR-31` repeated Escape broadcast | `PolicyCore/Revision5.lean`, `policy-node::rev5::runtime` | `revision5_only_the_window_ends_an_escape`, `revision5_settled_blocks_hot`; `drills`; controls `settlement-ends-an-escape`, `lost-escape-abandoned`, `non-due-escape-gets-backend-work` | A reorganization can require cache repair before another broadcast |
-| `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | `vault_wallet_serving` is true only while the wallet served the published cache |
+| `API-19` health report | `policy-fed::rev5::Health` | `health` tests over the published fixtures; `drills`; mixed regtest | `vault_wallet_serving` is true only while the wallet served the published cache. `history_used` is stored under the state lock when an admission keeps its charge, and read without it |
 | `OPR-50` Operator backend framing and deadlines | `policy-btc::BitcoinRpcClient`, `policy-btc::scan` | `tests`; live Core `drills`; controls `operator-uses-the-guardians-framing`, `operator-takes-bytes-past-the-declared-length`, `operator-takes-a-reply-without-a-length` | Backend exchanges only |
 | `OPR-82` Operator inventory and tip bracket | `policy-btc::inventory` | `scripted`; `policy-operator/tests/interrupt.rs`; controls `operator-skips-the-merkle-root`, `third-bracket-refuses-a-new-tip` | |
 
