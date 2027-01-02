@@ -68,7 +68,8 @@ coins reaching the escape wallet after Lockdown. The setup also prints the
 consensus wait of every `older` in the escape descriptor. For example, 2,016
 means 2,016 blocks, 4,194,305 means 512 seconds, and 65,536 enforces no wait.
 On mainnet the setup refuses an escape wallet that one key can spend, or that
-can be spent without a wait of fourteen days.
+can be spent without a wait of fourteen days. The operator guide says
+[which wallet to make](operator-guide.md#before-the-setup-the-escape-wallet-to-make).
 
 For a routable vault, request `read_auth` and give `--read-credential-out
 NEW_PATH` if you want read access without the coordinator key. The output is

@@ -6,6 +6,41 @@ and the [transport guide](revision-five-transport.md) how to run its guardians.
 
 Every command takes a vault on mainnet except `test-sign`. All of them are tested on a live chain on regtest only.
 
+## Before the setup: the escape wallet to make
+
+When somebody forces you to pay and you use the Duress PIN, the guardians send the coins to your escape wallet. It protects
+them only if you cannot spend from it yourself at that moment. So make one that needs two of three keys and a wait of fourteen days:
+
+```text
+wsh(and_v(v:older(2016),multi(2,[11111111/48'/0'/0'/2']xpubA…/0/*,[22222222/48'/0'/0'/2']xpubB…/0/*,[33333333/48'/0'/0'/2']xpubC…/0/*)))
+```
+
+Write it on one line without spaces, with your own three keys. The eight characters at the start of each key are the
+fingerprint that its device shows. This wallet passes the check of the setup on mainnet.
+
+- **`multi(2,…)`**: any two of the three keys sign together. Nobody can take the coins with one key, and you can lose one.
+- **`older(2016)`**: a coin has to lie in this wallet for 2016 blocks, about fourteen days, before any keys can move it. That
+  is the time for your contacts to get help.
+- **Three devices**: make each key on a device of its own, with new seed words, and use it for nothing else. Keep the three keys
+  and their backups apart, each in another place, and none at home.
+
+On mainnet the setup, every guardian and the offline check of the sealed folder refuse a wallet, and say why, in two cases:
+
+| The program says | What is wrong | Examples |
+| --- | --- | --- |
+| `one key alone can spend from it` | There is a way to spend with one key, even if it has to wait | `wpkh(…)`, every `tr(…)`, `multi(1,…)` |
+| `it can be spent without a relative lock of fourteen days` | There is a way to spend with no wait or a shorter one | `wsh(sortedmulti(2,…))`, `older(2015)`, `older(65536)`, which looks long and waits for nothing, and `after(…)`, which is a date and not a wait for each coin |
+
+On a test network the setup warns and goes on. The setup also refuses an escape key that it finds anywhere else in the vault, in
+the Hot wallet or a second time in the escape wallet. No program can see who holds a key, where it is, or whether two devices have the same
+seed words. That part is yours.
+
+Before the first deposit, send a small amount to the escape wallet and spend it with two of the keys after the wait.
+
+**A Hold shorter than the duress delay.** If you choose one, the setup shows both times and how much of the quiet time
+is then left, and asks you to type `yes`. The quiet time is the one in which a payment made with the Duress PIN still looks like any
+other payment. With the defaults both are six hours and nothing is asked.
+
 ## 1. The backups (`backup challenge`, `backup verify`)
 
 A backup is good when the copy of the sealed folder, the recovery keys and the escape keys can all be used. Prove it
