@@ -763,24 +763,9 @@ fn a_guardian_applies_the_pilot_and_test_override_at_endorsement() {
         let (_, sample, others) = setup_values(&guardian, &coordinator);
         let bundle = guardian.bundle(&coordinator);
         let mut spec = fixture::sample();
-        spec["network"] = json!("bitcoin");
+        let weak = fixture::on_mainnet(spec["escape_descriptor"].as_str().unwrap());
+        fixture::mainnet(&mut spec);
         spec["coordinator_auth_pubkey"] = json!(sample.coordinator_auth_pubkey);
-        let to_mainnet = |descriptor: &str| {
-            use policy_btc::descriptor::{base58check_decode, base58check_encode};
-            let mut parts = descriptor.split("tpub");
-            parts.next().unwrap().to_owned()
-                + &parts
-                    .map(|tail| {
-                        let (key, path) = tail.split_once('/').unwrap();
-                        let mut bytes = base58check_decode(&format!("tpub{key}")).unwrap();
-                        bytes[..4].copy_from_slice(&[4, 136, 178, 30]);
-                        format!("{}/{path}", base58check_encode(&bytes))
-                    })
-                    .collect::<String>()
-        };
-        spec["escape_descriptor"] = json!(to_mainnet(spec["escape_descriptor"].as_str().unwrap()));
-        let hot = to_mainnet(spec["hot_allowlist"][0].as_str().unwrap());
-        spec["hot_allowlist"][0] = json!(hot);
         let mut members = vec![(bundle, vec![endpoint])];
         members.extend(
             others
@@ -801,8 +786,22 @@ fn a_guardian_applies_the_pilot_and_test_override_at_endorsement() {
         );
         if let Some(reason) = expected {
             refused(outcome, reason);
-        } else {
-            assert_eq!(outcome.0, Some(200), "{:?}", outcome.1);
+            continue;
+        }
+        assert_eq!(outcome.0, Some(200), "{:?}", outcome.1);
+        // `MAN-51`: a guardian judges the escape wallet itself, whatever the setup that sends it does.
+        let mut config = config;
+        let weak = policy_btc::rev5::canonical_destination(&weak, true).unwrap();
+        let strong = std::mem::replace(&mut config.escape_descriptor, weak.clone());
+        *config.allowlist.iter_mut().find(|text| **text == strong).unwrap() = weak;
+        config.channel.expected_manifest_hash = hex::encode(config.manifest().unwrap().digest().unwrap());
+        let body = json!({"configuration": config.render()});
+        refused(guardian.ask(&dial, setup::ENDORSE_PATH, &body), "configuration");
+        let until = Instant::now() + WAIT;
+        let named = |line: &String| line.contains("it can be spent without a relative lock of fourteen days");
+        while !guardian.screen.lock().unwrap().iter().any(named) {
+            assert!(Instant::now() < until, "{:?}", guardian.screen.lock().unwrap());
+            thread::sleep(Duration::from_millis(5));
         }
     }
 }

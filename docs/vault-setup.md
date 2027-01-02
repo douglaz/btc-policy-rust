@@ -66,8 +66,8 @@ default Hold and combine slack, `max_commitment_age_secs` must be at least
 coins reaching the escape wallet after Lockdown. The setup also prints the
 consensus wait of every `older` in the escape descriptor. For example, 2,016
 means 2,016 blocks, 4,194,305 means 512 seconds, and 65,536 enforces no wait.
-Use independently held escape keys. Every way to spend should require
-multiple keys and the required relative lock.
+On mainnet the setup refuses an escape wallet that one key can spend, or that
+can be spent without a wait of fourteen days.
 
 For a routable vault, request `read_auth` and give `--read-credential-out
 NEW_PATH` if you want read access without the coordinator key. The output is

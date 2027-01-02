@@ -6,7 +6,7 @@ mod support;
 
 use policy_btc::account::Account;
 use policy_btc::descriptor::{base58check_decode, base58check_encode};
-use policy_btc::rev5::Vault;
+use policy_btc::rev5::{canonical_destination, Vault};
 use policy_crypto::{
     rev5::{child_mac, random, Key},
     sha256,
@@ -57,12 +57,7 @@ impl Fixture {
     }
 
     fn mainnet(mut self) -> Self {
-        self.spec["escape_descriptor"] =
-            json!(on_mainnet(self.spec["escape_descriptor"].as_str().unwrap()));
-        for descriptor in self.spec["hot_allowlist"].as_array_mut().unwrap() {
-            *descriptor = json!(on_mainnet(descriptor.as_str().unwrap()));
-        }
-        self.spec["network"] = json!("bitcoin");
+        support::mainnet(&mut self.spec);
         self
     }
 
@@ -367,18 +362,6 @@ fn a_changed_wallet_policy_is_refused_and_binds_no_other_command() {
     assert!(!says(
         "\"wallet-policy.json\": it is not a file of the sealed set. Fix: "
     ));
-}
-
-/// The descriptor with the same extended keys in mainnet's spelling.
-fn on_mainnet(descriptor: &str) -> String {
-    let mut parts = descriptor.split("tpub");
-    let head = parts.next().unwrap().to_owned();
-    parts.fold(head, |text, part| {
-        let (key, rest) = part.split_once('/').unwrap();
-        let mut bytes = base58check_decode(&format!("tpub{key}")).unwrap();
-        bytes[..4].copy_from_slice(&[4, 136, 178, 30]);
-        format!("{text}{}/{rest}", base58check_encode(&bytes))
-    })
 }
 
 #[test]
@@ -753,6 +736,34 @@ fn the_operator_confirms_the_recovery_timelock_before_it_pairs() {
         );
         assert!(error.contains(reason), "{error}");
         assert!(!out.exists());
+    }
+}
+
+/// `MAN-51`, `CNF-196`: the table itself is tested beside the reader.
+#[test]
+fn mainnet_names_what_is_wrong_with_an_escape_wallet() {
+    let fixture = Fixture::new().mainnet();
+    let sealed = fixture.sealed("vault");
+    let keys: Vec<_> = fixture.members.iter().map(|(key, _)| key).collect();
+    let good = fixture.spec["escape_descriptor"].as_str().unwrap();
+    for (bad, alone, early) in [
+        (good.replace("multi(2,", "multi(1,"), true, false),
+        (good.replace("older(2016)", "older(2015)"), false, true),
+        (good.replace("older(2016)", "older(65536)").replace("multi(2,", "multi(1,"), true, true),
+    ] {
+        let mut spec = fixture.spec.clone();
+        spec["escape_descriptor"] = json!(bad);
+        let refused = support::validate_input(&spec.to_string()).unwrap_err();
+        let (mut manifest, mut config) = support::unsigned(&fixture.spec, fixture.bundles()).unwrap();
+        manifest.escape_descriptor = canonical_destination(&bad, true).unwrap();
+        manifest.manifest_hash = hex::encode(manifest.digest().unwrap());
+        support::endorse(&mut manifest, &mut config, &keys);
+        fs::write(sealed.join("manifest.json"), manifest.json()).unwrap();
+        for refused in [refused, read_ceremony(&sealed).err().unwrap()] {
+            assert!(refused.contains("mainnet refuses this escape wallet"), "{refused}");
+            assert_eq!(refused.contains("one key alone can spend"), alone, "{refused}");
+            assert_eq!(refused.contains("without a relative lock"), early, "{refused}");
+        }
     }
 }
 

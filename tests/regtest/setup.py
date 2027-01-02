@@ -127,7 +127,11 @@ def configure(binary, key, out, spec, guardians, *, accept=True, read_out=None, 
             assert "escape descriptor older(65536) enforces no wait" in shown
         for member in guardians:
             assert CHECK.fullmatch(seen(member.screen, CHECK.fullmatch))[1] == code
-        seen(screen, lambda line: "compare this check code" in line)
+        warned = []
+        seen(screen, lambda line: warned.append(line) or "compare this check code" in line)
+        if "older(65536)" in spec["escape_descriptor"]:
+            found = "it can be spent without a relative lock of fourteen days"
+            assert f"WARNING: mainnet refuses this escape wallet: {found}." in warned
         proc.stdin.write("yes\n" if accept else "no\n")
         proc.stdin.flush()
         if accept:

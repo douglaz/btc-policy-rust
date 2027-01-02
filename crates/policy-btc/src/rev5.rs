@@ -154,7 +154,7 @@ fn total(outputs: &[TxOut]) -> u128 {
 }
 
 pub use crate::destination::{
-    always_locked, canonical_destination, destination, first_script, key_trails, relative_locks, x_only, Destination, KeyTrail,
+    always_locked, canonical_destination, destination, escape_weakness, first_script, key_trails, relative_locks, x_only, Destination, KeyTrail,
     Place,
 };
 

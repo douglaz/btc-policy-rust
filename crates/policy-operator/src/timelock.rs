@@ -108,7 +108,8 @@ pub(crate) const ESCAPE_WARNING: &str =
      It has to be a multisig, with its keys made and kept apart from every other key, each in a different \
      place and none at home. No single key may be able to spend from it, and every way to spend from it has to \
      wait for a relative lock of at least 2016 blocks, about fourteen days (less is allowed on a test \
-     network): a coercer who holds you can have whatever you can reach, and the lock gives help the time to come. This program does not check that.\n";
+     network): a coercer who holds you can have whatever you can reach, and the lock gives help the time to come. On mainnet this program \
+     refuses an escape wallet that fails one of these two. It cannot check who holds a key, or where.\n";
 
 /// Explain both waits and the conditions under which the duress schedule can shorten.
 pub(crate) fn advice(config: &GuardianConfig) -> String {

@@ -489,6 +489,19 @@ requirements:
     controls:
       - escape-cosigners-not-compared
       - negated-key-passes-for-another
+  - id: MAN-51
+    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    status: verified
+    limits: the check says nothing about who holds a key or where; it refuses ways that Bitcoin does not let anyone use
+    implementation: crates/policy-btc/src/destination.rs
+    tests:
+      - crates/policy-btc/src/destination.rs
+      - crates/policy-operator/tests/setup.rs
+      - crates/policy-node/tests/guardian_start.rs
+    controls:
+      - third-branch-of-andor-ignored
+      - older-compared-as-a-plain-number
+      - guardian-skips-the-escape-wallet-check
   - id: MAN-47
     spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
     status: verified

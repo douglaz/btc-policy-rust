@@ -606,6 +606,26 @@ pub fn always_locked(text: &str, mainnet: bool) -> Result<bool, String> {
     Ok(!wallet.open(|_| true, |condition| matches!(condition, Condition::Hash)))
 }
 
+/// What is wrong with this escape wallet by `MAN-51`, if anything: whether one cosigner alone can spend from it, and
+/// whether it can be spent without a relative lock of fourteen days.
+pub fn escape_weakness(text: &str, mainnet: bool) -> Result<Option<String>, String> {
+    let wallet = Wallet::read(text, mainnet)?;
+    let alone = wallet.keys.iter().any(|one| wallet.open(|key| key == one, |_| true));
+    let early = wallet.open(
+        |_| true,
+        |condition| match condition {
+            Condition::Older(lock) => lock & 0xffff < if lock & (1 << 22) == 0 { 2016 } else { 2363 },
+            Condition::After | Condition::Hash => true,
+        },
+    );
+    let found = [
+        (alone, "one key alone can spend from it"),
+        (early, "it can be spent without a relative lock of fourteen days"),
+    ];
+    let found: Vec<_> = found.into_iter().filter(|(yes, _)| *yes).map(|(_, words)| words).collect();
+    Ok((!found.is_empty()).then(|| found.join(", and ")))
+}
+
 /// The last child index of a scan. A hardened index has no public derivation.
 fn last_index(max_index: u32) -> u32 {
     max_index.min(0x7fff_ffff)
@@ -864,6 +884,69 @@ mod tests {
         let long = format!("04{}", "11".repeat(64));
         for text in [format!("pk({long})"), format!("wsh(pk({}))", &point[2..]), format!("sh(tr({point}))"), format!("wpkh({point}/0)")] {
             assert!(canonical_destination(&text, false).is_err(), "{text}");
+        }
+    }
+
+    /// `CNF-196`, with the answers in the order of `MAN-51`.
+    #[test]
+    fn a_weak_escape_wallet_is_named() {
+        let forms = |lock: u32| format!("wsh(and_v(v:older({lock}),multi(2,A,B,C)))");
+        let mut cases = vec![];
+        let rows: [(bool, bool, &[&str]); 4] = [
+            (
+                true,
+                true,
+                &[
+                    "wpkh(A)",
+                    "tr(A)",
+                    "tr(A,multi_a(2,B,C))",
+                    "wsh(sortedmulti(2,A,A,B))",
+                    "wsh(t:or_c(pk(A),v:pk(B)))",
+                ],
+            ),
+            (
+                true,
+                false,
+                &[
+                    "wsh(and_v(v:older(2016),pk(A)))",
+                    "wsh(or_i(and_v(v:older(2016),multi(2,A,B)),and_v(v:older(52560),pk(C))))",
+                    "wsh(and_v(v:older(2016),and_v(v:sha256(H),pk(A))))",
+                    "wsh(and_v(v:older(2016),or_b(pk(A),s:pk(B))))",
+                ],
+            ),
+            (
+                false,
+                true,
+                &[
+                    "wsh(sortedmulti(2,A,B,C))",
+                    "sh(wsh(sortedmulti(2,A,B,C)))",
+                    "wsh(and_v(v:after(2000000000),multi(2,A,B,C)))",
+                    "wsh(or_i(and_v(v:older(2016),multi(2,A,B)),multi(2,C,D)))",
+                    "wsh(or_i(multi(2,C,D),and_v(v:older(2016),multi(2,A,B))))",
+                    "wsh(or_d(multi(2,A,B),and_v(v:older(2016),multi(2,C,D))))",
+                    "wsh(andor(multi(2,A,B),older(2016),multi(2,C,D)))",
+                    "wsh(and_v(or_c(pk(A),v:older(2016)),multi(2,B,C)))",
+                    "wsh(thresh(3,pk(A),s:pk(B),s:pk(C),sln:older(2016)))",
+                ],
+            ),
+            (
+                false,
+                false,
+                &[
+                    "wsh(andor(multi(2,A,B,C),older(2016),0))",
+                    "wsh(and_v(v:older(2016),thresh(2,pk(A),s:pk(B),s:pk(C))))",
+                    "wsh(and_v(v:older(2016),t:or_c(multi(2,A,B),v:multi(2,C,D))))",
+                ],
+            ),
+        ];
+        for (alone, early, texts) in rows {
+            cases.extend(texts.iter().map(|text| (alone, early, (*text).to_owned())));
+        }
+        cases.extend([2015, 65536, 67551, 4196666].map(|lock| (false, true, forms(lock))));
+        cases.extend([2016, 65535, 67552, 4196667].map(|lock| (false, false, forms(lock))));
+        for (alone, early, text) in cases {
+            let found = escape_weakness(&letters(&text), false).unwrap().unwrap_or_default();
+            assert_eq!((found.contains("one key"), found.contains("lock")), (alone, early), "{text}");
         }
     }
 

@@ -3,7 +3,7 @@ use super::artifact::{
 };
 use super::{frame, tls, REVISION};
 use crate::object_only;
-use policy_btc::rev5::{destination, hex_bytes, pubkey, x_only, Destination, Vault};
+use policy_btc::rev5::{destination, escape_weakness, hex_bytes, pubkey, x_only, Destination, Vault};
 use policy_crypto::rev5::{tagged_hash, verify};
 use policy_crypto::sha256;
 use serde::{Deserialize, Serialize};
@@ -331,6 +331,9 @@ impl Manifest {
                 return Err(reason.into());
             }
         }
+        if self.network == "bitcoin" {
+            admit_escape(&self.escape_descriptor)?;
+        }
         if endorsed {
             self.verify_endorsements()?;
         }
@@ -433,6 +436,12 @@ impl Manifest {
             .zip(files)
             .collect()
     }
+}
+
+/// `MAN-51`: the escape wallets that mainnet refuses.
+pub fn admit_escape(descriptor: &str) -> Result<(), String> {
+    escape_weakness(descriptor, true)?
+        .map_or(Ok(()), |found| Err(format!("mainnet refuses this escape wallet: {found}")))
 }
 
 fn overlaps(left: &Destination, right: &Destination) -> bool {

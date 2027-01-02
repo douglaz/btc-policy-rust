@@ -9,6 +9,7 @@ use crate::rev5::{
 use crate::submit::{Io, KEY_FILE};
 use crate::terminal;
 use crate::timelock::{advice, Timelock, ESCAPE_WARNING};
+use policy_btc::rev5::{escape_weakness, relative_locks};
 use policy_btc::secret::read_secret;
 use policy_crypto::rev5::{random, random_into, verify, Key};
 use policy_fed::rev5::{
@@ -286,9 +287,12 @@ fn run(
     }
 
     say(io.err, ESCAPE_WARNING)?;
+    if let Some(found) = escape_weakness(&manifest.escape_descriptor, manifest.network == "bitcoin")? {
+        say(io.err, &format!("WARNING: mainnet refuses this escape wallet: {found}.\n"))?;
+    }
     say(io.out, &config.unsigned_text())?;
     say(io.out, &advice(&config))?;
-    let locks = policy_btc::rev5::relative_locks(
+    let locks = relative_locks(
         &manifest.escape_descriptor,
         manifest.network == "bitcoin",
     )?;

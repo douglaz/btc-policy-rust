@@ -5,7 +5,7 @@ use policy_btc::rev5::{canonical_destination, pubkey, vault_descriptor, Vault};
 use policy_crypto::sha256;
 use policy_fed::object_only;
 use policy_fed::rev5::{
-    check_configuration, check_policy, closed_json, compare_accounts, object, quote, render_policy,
+    admit_escape, check_configuration, check_policy, closed_json, compare_accounts, object, quote, render_policy,
     setup::{Bundle, SecretText},
     size_limit, ChannelConfig, ConfigMember, EscapeOperator, GuardianConfig, Manifest, Member,
     PinBudget, REVISION, WALLET_POLICY,
@@ -122,6 +122,9 @@ impl Spec {
         spec.hot_allowlist.sort();
         spec.hot_allowlist.dedup();
         spec.option()?;
+        if spec.network == "bitcoin" {
+            admit_escape(&spec.escape_descriptor)?;
+        }
         Ok(spec)
     }
 

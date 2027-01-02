@@ -5,6 +5,7 @@
 #[path = "../../src/setup/input.rs"]
 mod input;
 
+use policy_btc::descriptor::{base58check_decode, base58check_encode};
 use policy_crypto::rev5::{child_mac, Key};
 use policy_fed::rev5::{setup::Bundle, GuardianConfig, Manifest};
 use serde_json::{json, Value};
@@ -19,6 +20,29 @@ pub fn sample() -> Value {
     input["policy"]["max_derivation_index"] = json!(1);
     input.as_object_mut().unwrap().remove("escape_operator");
     input
+}
+
+/// The descriptor with the same extended keys in mainnet's spelling.
+pub fn on_mainnet(descriptor: &str) -> String {
+    let mut parts = descriptor.split("tpub");
+    let head = parts.next().unwrap().to_owned();
+    parts.fold(head, |text, part| {
+        let (key, rest) = part.split_once('/').unwrap();
+        let mut bytes = base58check_decode(&format!("tpub{key}")).unwrap();
+        bytes[..4].copy_from_slice(&[4, 136, 178, 30]);
+        format!("{text}{}/{rest}", base58check_encode(&bytes))
+    })
+}
+
+/// The same input for mainnet, with the lock that it asks of an escape wallet (`MAN-51`).
+pub fn mainnet(spec: &mut Value) {
+    let keys = spec["escape_descriptor"].as_str().unwrap().replace("wsh(sortedmulti(", "");
+    let keys = on_mainnet(keys.trim_end_matches("))"));
+    spec["escape_descriptor"] = json!(format!("wsh(and_v(v:older(2016),multi({keys})))"));
+    for descriptor in spec["hot_allowlist"].as_array_mut().unwrap() {
+        *descriptor = json!(on_mainnet(descriptor.as_str().unwrap()));
+    }
+    spec["network"] = json!("bitcoin");
 }
 
 pub fn validate_input(text: &str) -> Result<(), String> {
