@@ -117,6 +117,7 @@ others, so it has no `PATH`. It has 10 seconds (`--hook-secs`), and then it is k
 | `LOCKED_DOWN` | A second PIN was used. Only the Escape and Recovery are left. If it was not you, act as after a coercion (`OPS-11` to `OPS-16`) |
 | `QUORUM_LOSSES_REDUCED`, `GUARDIAN_UNREACHABLE_OR_STALE` | Look at the host. `alerts not read` means that the guardian can sign, but this watch hears of no spend from it. A guardian that has died does not come back (`OPS-5`) |
 | `AUTOMATIC_ESCAPE_UNAVAILABLE` | Look at that guardian's Bitcoin Core. Seconds after a new block are waited for already |
+| `HISTORY_NEARLY_FULL` | The guardian reports 80 percent or more, 95 percent or more, or no usable history figure. Check `status` for the successor warning. The alarm stays at its last level while the guardian is unreachable and clears when it reports less than 80 percent used |
 | `EVENT_GAP` | The guardian has dropped alerts that nobody read. Look at the coins with `balance` |
 | `PEER_DELIVERY_FAILING` | Look at the link between the two guardians. A cut federation cannot sign (`OPS-75`) |
 | `CHANNEL_FRESHNESS_REJECT_BURST` | Look at the clocks of the guardians |

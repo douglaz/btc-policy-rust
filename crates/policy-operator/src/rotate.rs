@@ -401,7 +401,7 @@ fn plan(args: &[OsString], io: &mut Io<'_>) -> Result<(), Stop> {
     let next = args.path("--successor").map(|path| successor(&live, &path)).transpose()?;
     if !sweep_first && next.is_none() {
         return Err("this trigger needs the next vault before any coin moves: give its sealed folder with --successor. \
-                    If somebody else may have a key or a PIN, the trigger is `compromise`"
+                    If somebody else may have a key or a PIN, the trigger is compromise"
             .into());
     }
 

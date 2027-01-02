@@ -87,6 +87,11 @@ mod tests {
             assert_eq!(health.history_used, (!tail.is_empty()).then_some(0));
             assert_eq!(serde_json::to_string(&health).unwrap(), text);
         }
+        // The WIR-9 decoder fixture has the same history field with Lockdown set.
+        let locked = format!("{head}{sync}{used}}}").replace("locked_down\":false", "locked_down\":true");
+        let health: Health = serde_json::from_str(&locked).unwrap();
+        assert!(health.locked_down);
+        assert_eq!(serde_json::to_string(&health).unwrap(), locked);
     }
 
     #[test]
