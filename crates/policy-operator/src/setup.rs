@@ -233,6 +233,12 @@ fn run(
     }
     let lock = Timelock::new(&spec.network, spec.recovery_timelock);
     lock.ask(io.input, io.err, cancelled)?;
+    if let Some(question) = spec.short_hold() {
+        say(io.err, &question)?;
+        if !terminal::setup_typed(io.input, "yes", cancelled) {
+            return Err("the short Hold was not confirmed. No guardian was paired".into());
+        }
+    }
     tell_shared(shared)?;
     let codes = std::mem::take(&mut spec.guardians);
     let (pairing, members) = pair(codes, &public, &key, io, cancelled)?;

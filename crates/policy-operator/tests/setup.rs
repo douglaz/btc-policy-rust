@@ -707,10 +707,7 @@ fn the_operator_confirms_the_recovery_timelock_before_it_pairs() {
     fs::write(&credential, hex::encode(key.secret_bytes())).unwrap();
     fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
     let out = fixture.root.join("out");
-    for (typed, reason) in [
-        ("yes\n", "was not confirmed"),
-        ("90.00 days\n", "invalid pairing"),
-    ] {
+    let setup = |typed: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_btc-policy-operator-rs"))
             .args(["setup", "--key"])
             .arg(&credential)
@@ -723,19 +720,45 @@ fn the_operator_confirms_the_recovery_timelock_before_it_pairs() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        command
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(typed.as_bytes())
-            .unwrap();
+        command.stdin.take().unwrap().write_all(typed.as_bytes()).unwrap();
         let output = command.wait_with_output().unwrap();
-        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!out.exists());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for (typed, reason) in [
+        ("yes\n", "was not confirmed"),
+        ("90.00 days\n", "invalid pairing"),
+    ] {
+        let error = setup(typed);
         assert!(
             error.contains("90.00 days (7776256 s, 15188 units of 512 seconds, raw value 4209492)")
         );
         assert!(error.contains(reason), "{error}");
-        assert!(!out.exists());
+    }
+
+    // `MAN-29`: a Hold below the duress delay is asked about on every network, and never refused.
+    let mut signet = Fixture::new();
+    for name in ["recovery_timelock", "coordinator_auth_pubkey", "guardians"] {
+        signet.spec[name] = fixture.spec[name].clone();
+    }
+    signet.spec["network"] = json!("signet");
+    for (spec, lock) in [(&mut fixture.spec, "90.00 days\n"), (&mut signet.spec, "yes\n")] {
+        spec["policy"]["duress_delay_secs"] = json!(21_600);
+        for (hold, asked) in [
+            (120, Some("120 (0 h 02 min 00 s) is below duress_delay_secs 21600 (6 h 00 min 00 s)")),
+            (120, Some("What remains of it is 0 h 01 min 00 s.")),
+            (30, Some("What remains of it is 0 h 00 min 00 s.")),
+            (21_600, None),
+        ] {
+            spec["policy"]["hold_secs"] = json!(hold);
+            fs::write(&input, spec.to_string()).unwrap();
+            for (answer, reason) in [("yes\n", "invalid pairing"), ("no\n", "No guardian was paired")] {
+                let error = setup(&format!("{lock}{answer}"));
+                let reason = if asked.is_some() { reason } else { "invalid pairing" };
+                assert!(error.contains(reason), "{error}");
+                assert!(asked.map_or(!error.contains("quiet time"), |words| error.contains(words)), "{error}");
+            }
+        }
     }
 }
 

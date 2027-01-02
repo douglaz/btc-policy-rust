@@ -45,7 +45,8 @@ The command asks for the public values and every pairing code. For automation,
 `--input` accepts the complete WIR-14 JSON on a separate input stream. Keep
 pairing codes off disk by supplying that input through an anonymous pipe. The
 recovery timelock is displayed in days, 512-second units and its raw value.
-Confirm it before pairing.
+Confirm it before pairing. If the Hold is shorter than the duress delay, the
+setup shows both and the quiet time that remains, and asks for a second `yes`.
 
 After pairing, every guardian endorses the same public configuration and
 shows its values and a check code. Read the values at one guardian and

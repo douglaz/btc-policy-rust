@@ -8,7 +8,7 @@ use policy_fed::rev5::{
     admit_escape, check_configuration, check_policy, closed_json, compare_accounts, object, quote, render_policy,
     setup::{Bundle, SecretText},
     size_limit, ChannelConfig, ConfigMember, EscapeOperator, GuardianConfig, Manifest, Member,
-    PinBudget, REVISION, WALLET_POLICY,
+    PinBudget, EPSILON, REVISION, WALLET_POLICY,
 };
 use serde::{Deserialize, Deserializer};
 
@@ -126,6 +126,23 @@ impl Spec {
             admit_escape(&spec.escape_descriptor)?;
         }
         Ok(spec)
+    }
+
+    /// `MAN-29`: with a Hold below the duress delay a payment made with the Duress PIN can end the quiet time early.
+    pub(super) fn short_hold(&self) -> Option<String> {
+        let policy = &self.policy;
+        let (hold, delay) = (policy.hold_secs, policy.duress_delay_secs);
+        let clock = |secs: u64| format!("{} h {:02} min {:02} s", secs / 3_600, secs / 60 % 60, secs % 60);
+        (hold < delay).then(|| {
+            format!(
+                "WARNING: hold_secs {hold} ({}) is below duress_delay_secs {delay} ({}). A payment made with the \
+                 Duress PIN can end the quiet time before the whole delay has run. What remains of it is {}.\n\
+                 Type yes to go on:\n",
+                clock(hold),
+                clock(delay),
+                clock(hold.saturating_sub(policy.epsilon_secs.unwrap_or(EPSILON)))
+            )
+        })
     }
 
     /// `MAN-47`: the option is taken whole or not at all. With it, the definite keys are derived here.

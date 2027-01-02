@@ -199,6 +199,14 @@ RUST_CONTROLS = [
         "setup.rs::escape_independence_checks_later_cosigners_and_the_inclusive_range",
     ),
     (
+        "short-hold-not-asked-about",
+        "policy-operator",
+        "policy-operator/src/setup.rs",
+        "spec.short_hold() {",
+        "spec.short_hold().filter(|_| false) {",
+        "setup.rs::the_operator_confirms_the_recovery_timelock_before_it_pairs",
+    ),
+    (
         "peer-history-number-is-printed",
         "policy-operator",
         "policy-operator/src/poll.rs",

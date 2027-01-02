@@ -1,5 +1,5 @@
 schema_revision: 5
-spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
+spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
 target: btc-policy-operator-rs
 requirements:
   - id: OPR-50
@@ -502,6 +502,16 @@ requirements:
       - third-branch-of-andor-ignored
       - older-compared-as-a-plain-number
       - guardian-skips-the-escape-wallet-check
+  - id: MAN-29
+    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    status: verified
+    implementation: crates/policy-operator/src/setup.rs
+    tests:
+      - crates/policy-operator/tests/setup.rs
+      - crates/policy-operator/src/timelock.rs
+      - tests/regtest/setup.py
+    controls:
+      - short-hold-not-asked-about
   - id: MAN-47
     spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
     status: verified

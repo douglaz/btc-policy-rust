@@ -438,6 +438,9 @@ impl Manifest {
     }
 }
 
+/// The default of `epsilon_secs`.
+pub const EPSILON: u64 = 60;
+
 /// `MAN-51`: the escape wallets that mainnet refuses.
 pub fn admit_escape(descriptor: &str) -> Result<(), String> {
     escape_weakness(descriptor, true)?
@@ -588,7 +591,7 @@ impl GuardianConfig {
     }
 
     pub fn epsilon(&self) -> u64 {
-        self.epsilon_secs.unwrap_or(60)
+        self.epsilon_secs.unwrap_or(EPSILON)
     }
 
     pub fn delivery_horizon(&self) -> u64 {

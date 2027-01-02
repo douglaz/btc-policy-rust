@@ -118,6 +118,10 @@ def configure(binary, key, out, spec, guardians, *, accept=True, read_out=None, 
         seen(screen, lambda line: "to confirm:" in line)
         proc.stdin.write("yes\n")
         proc.stdin.flush()
+        if spec["policy"]["hold_secs"] < spec["policy"]["duress_delay_secs"]:
+            seen(screen, lambda line: "Type yes to go on:" in line)
+            proc.stdin.write("yes\n")
+            proc.stdin.flush()
         shown = []
         def check_line(line):
             shown.append(line)
