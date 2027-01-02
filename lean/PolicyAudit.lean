@@ -5,6 +5,19 @@ import PolicyFfi
 
 open Lean
 
+-- CNF-72. Vary just one accounting counter and test both sides of every boundary.
+open PolicyCore.Revision5 in
+#guard
+  let ceilings : List (Nat × (Nat → History)) :=
+    [(4096, fun n => { records := n }), (262144, fun n => { refs := n }),
+     (65536, fun n => { entries := n }), (262144, fun n => { edges := n }),
+     (134217728, fun n => { bytes := n })]
+  let levels := [(50, 0), (80, 50), (95, 80)]
+  ceilings.all fun (ceiling, counter) =>
+    levels.all fun (level, below) =>
+      let first := (ceiling * level + 99) / 100
+      (counter first).used == level && (counter (first - 1)).used == below
+
 private def allowedAxioms : List Name :=
   [``propext, ``Classical.choice, ``Quot.sound]
 

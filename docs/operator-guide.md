@@ -443,13 +443,13 @@ attacked. The PIN that you type decides which of the two can go out.
 You need the whole sealed folder, your own synchronized Bitcoin Core on this machine, the coordinator's
 key file, and a signer that holds the user key.
 
-**A vault has room for a limited number of payments.** A guardian keeps a record of each Spend whose
-signatures it checked until it dies, also when a later check refuses it, and nothing empties that history.
-It has room for 4,096 of them, and very large transactions can fill its 128 MiB first. A full guardian
-refuses `HISTORY_CAPACITY` with check `retained_history_capacity`. A Refresh takes none of these records,
-but it takes its share of the 128 MiB and of 65,536 places, which transactions and the ancestry kept for them
-fill together. A guardian of the other implementation has 4,096 records for both: three for each payment and
-two for each Refresh, so it is full after 1,365 payments. Count both, and move to another vault (section 10) in good time.
+**A vault has room for a limited number of payments.** Each guardian keeps its own history of
+Spends and Refreshes whose user signatures it checked, even when a later check refused the request.
+`status` shows how much each guardian has used. `watch` raises `HISTORY_NEARLY_FULL` at 80 percent,
+updates it at 95 percent and tells you when a guardian gives no usable figure. Check `status` when
+you get this alarm. If it says the vault needs a successor soon, set up the next vault and run
+`rotate plan --trigger full-history --successor <DIR>` (section 10). Start before 95 percent.
+Rotation needs room for its own requests, and a guardian can refuse one even at a lower level.
 
 ### Step 1: plan
 
@@ -877,6 +877,7 @@ A vault whose Hot allowlist is empty has no Hot spend and so no sweep. Its coins
 | `compromise` | Somebody else may have a key, a PIN or a guardian, or a guardian release is known to be compromised | The sweep |
 | `patch`, `dead-node`, `key-change` | Planned work | The next vault |
 | `forgotten-pin`, `lost-recovery-key` | A secret is gone and nobody else has it | The next vault |
+| `full-history` | Status says the vault needs a successor soon | The next vault |
 
 ### Step 1: plan
 

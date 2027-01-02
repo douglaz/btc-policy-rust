@@ -31,7 +31,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(test)]
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -231,6 +231,7 @@ pub(super) fn prepare(
     let state = State {
         engine,
         locked: Arc::new(AtomicBool::new(false)),
+        history_used: Arc::new(AtomicU8::new(0)),
         poisoned: Arc::new(AtomicBool::new(false)),
         outbound: BTreeMap::new(),
         candidates: BTreeMap::new(),
@@ -365,6 +366,7 @@ struct Link {
 struct State {
     engine: Engine,
     locked: Arc<AtomicBool>,
+    history_used: Arc<AtomicU8>,
     poisoned: Arc<AtomicBool>,
     outbound: BTreeMap<u16, TcpStream>,
     candidates: BTreeMap<String, Candidate>,
@@ -479,6 +481,9 @@ impl State {
             .step(command, true)
             .map_err(|err| err.to_string())
             .inspect_err(|_| self.poison(command))?;
+        if command.kind == "admit" {
+            self.history_used.store(decision.history_used, Ordering::Release);
+        }
         let changed = match command.kind.as_str() {
             "admit" | "release" | "settle" | "sent" => true,
             // Only the decision moves a window or selects. A peer that repeats its copy under
@@ -537,6 +542,7 @@ struct Runtime {
     operator: Option<Operator>,
     poisoned: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
+    history_used: Arc<AtomicU8>,
     /// The deadline driver's last tick, to 10 seconds. Zero before the first.
     heartbeat: AtomicU64,
     setup_attempt: String,
@@ -2247,6 +2253,7 @@ fn assembled(held: Held, ready: Ready) -> (Arc<Runtime>, Workers) {
         operator,
         poisoned: Arc::clone(&state.poisoned),
         locked: Arc::clone(&state.locked),
+        history_used: Arc::clone(&state.history_used),
         heartbeat: AtomicU64::new(0),
         setup_attempt,
         sync: AtomicU32::new(ChainSync::default().pack()),

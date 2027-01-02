@@ -217,6 +217,7 @@ impl Runtime {
             setup_attempt: self.setup_attempt.clone(),
             vault_wallet_serving: self.wallet_serving.load(Ordering::Acquire),
             vault_chain_sync: Some(ChainSync::unpack(self.sync.load(Ordering::Acquire)).into()),
+            history_used: Some(self.history_used.load(Ordering::Acquire)),
             peers: matches!(self.network, Network::Routable { .. }).then(|| {
                 let links = self.links.iter().enumerate();
                 links

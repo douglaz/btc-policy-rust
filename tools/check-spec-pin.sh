@@ -14,7 +14,7 @@ for record in "$ROOT"/conformance/*.yml; do
     exit 1
   fi
 done
-mapfile -t pins < <(sed -nE 's/^[[:space:]]*(spec|specification)_commit:[[:space:]]*//p' "$ROOT"/conformance/*.yml | sort -u)
+mapfile -t pins < <(sed -nE 's/^(spec|specification)_commit:[[:space:]]*//p' "$ROOT"/conformance/*.yml | sort -u)
 if [[ ${#pins[@]} -ne 1 || ! "${pins[0]}" =~ ^[0-9a-f]{40}$ ]]; then
   echo "conformance/ must name one specification commit, found: ${pins[*]:-none}" >&2
   exit 1

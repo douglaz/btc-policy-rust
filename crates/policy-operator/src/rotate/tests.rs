@@ -341,7 +341,7 @@ fn a_compromise_sweeps_first_and_deletes_only_what_the_chain_has_settled() {
 fn a_routine_rotation_waits_for_its_successor_and_keeps_the_watch() {
     let (desk, next) = (Desk::new(&[400_000]), fresh());
     let (successor, journal) = (next.path("vault/sealed"), desk.path("journal"));
-    let plan = ["plan", "--trigger", "patch"];
+    let plan = ["plan", "--trigger", "full-history"];
     let (status, _, err) = run(&desk, "audit", &plan, "");
     assert!(status == 1 && err.contains("needs the next vault before any coin moves"), "{err}");
     assert!(!Path::new(&desk.path("audit")).exists());

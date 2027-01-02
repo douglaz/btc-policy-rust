@@ -1642,12 +1642,8 @@ fn both_pin_paths_retain_the_same_escape_material_slot() {
     }
 }
 
-/// `STO-7`: a request is charged for its own transactions, and one without room leaves nothing behind.
-#[test]
-fn a_spend_without_room_in_the_history_is_refused() {
-    let script = Arc::new(Script::default());
-    let federation = script.federation(SLACK);
-    let runtime = &federation.members[0].0;
+/// Seed only the kernel accounting. Production requests still go through the HTTP handler.
+fn seed_history(runtime: &Runtime, history: policy_ffi::rev5::History) {
     let filler = Command {
         nonce: "filler".into(),
         id: "filler".into(),
@@ -1656,14 +1652,67 @@ fn a_spend_without_room_in_the_history_is_refused() {
         present: true,
         size: 1000,
         age: 1000,
-        history: policy_ffi::rev5::History {
-            bytes: 128 * 1024 * 1024 - 3000,
-            ..Default::default()
-        },
+        history,
         ..runtime.command("admit")
     };
-    let filled = runtime.state().apply(&filler, true).unwrap();
-    assert_eq!(filled.code, "accepted");
+    assert_eq!(runtime.state().apply(&filler, true).unwrap().code, "accepted");
+}
+
+#[test]
+fn a_history_charge_is_published_under_both_pins() {
+    LONGER.set(1000);
+    let federation = Arc::new(Script::default()).prepared(SLACK);
+    let mut reports = Vec::new();
+    for ((runtime, ..), pin) in federation.members.iter().zip([NORMAL_PIN, DURESS_PIN]) {
+        let health = || runtime.observe(Route::Health).unwrap().body;
+        let used = || serde_json::from_slice::<Value>(&health()).unwrap()["history_used"].clone();
+        assert_eq!(used(), 0);
+        seed_history(runtime, policy_ffi::rev5::History {
+            records: 2047,
+            ..Default::default()
+        });
+        let expiry = wall() + 1100;
+        let (escape, _) = federation.psbt(COIN, &federation.escape, ESCAPE_FEE);
+        let ask = |valued| {
+            let (spend, _) = federation.psbt_with(COIN, &federation.hot, HOT_FEE, valued);
+            let body = federation.request("spend", json!({"spend": spend, "escape": escape, "pin": pin}), expiry);
+            Request::parse(body.as_bytes()).unwrap()
+        };
+        let send = |request: &Request, peer| {
+            let reply = runtime.request(request, peer, false).unwrap();
+            serde_json::from_slice::<Value>(&reply.body).unwrap()
+        };
+        let refused = send(&ask(false), None);
+        assert_eq!(refused["refusal"]["code"], "USER_SIG_INVALID", "{refused}");
+        assert_eq!(used(), 0);
+        let signed = ask(true);
+        let accepted = send(&signed, None);
+        assert!(accepted["accepted"].is_object(), "{accepted}");
+        assert_eq!(used(), 50);
+        let before = health();
+        runtime.finish(&mut runtime.state(), signed.nonce());
+        let receipt = send(&signed, Some(1 - runtime.local));
+        assert_eq!(receipt["status"], "ACCEPTED", "{receipt}");
+        assert_eq!(health(), before);
+        let state = runtime.state();
+        assert_eq!(health(), before, "health does not take the store lock");
+        let after_cutoff = Command { now: expiry + 1, ..runtime.command("tick") };
+        assert_eq!(state.engine.step(&after_cutoff, false).unwrap().locked_down, pin == DURESS_PIN);
+        reports.push(before);
+    }
+    assert_eq!(reports[0], reports[1]);
+}
+
+/// `STO-7`: a request is charged for its own transactions, and one without room leaves nothing behind.
+#[test]
+fn a_spend_without_room_in_the_history_is_refused() {
+    let script = Arc::new(Script::default());
+    let federation = script.federation(SLACK);
+    let runtime = &federation.members[0].0;
+    seed_history(runtime, policy_ffi::rev5::History {
+        bytes: 128 * 1024 * 1024 - 3000,
+        ..Default::default()
+    });
     let (reply, _) = federation.ask(COIN, NORMAL_PIN);
     assert_eq!(reply["refusal"]["code"], "HISTORY_CAPACITY", "{reply}");
     assert_eq!(reply["refusal"]["check"], "retained_history_capacity");

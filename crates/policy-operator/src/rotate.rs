@@ -38,7 +38,7 @@ Usage:
     --valid-secs <POSITIVE_U64> --watch-grace-secs <POSITIVE_U64> [--node <INDEX>]
   btc-policy-operator-rs rotate complete --sealed <DIR> --record <PATH> --core <IP:PORT>
     --core-auth <PATH> [--journal <PATH>] [--request <COMMITMENT_ID>] [--successor <DIR>]
-Triggers: duress, compromise, patch, dead-node, key-change, forgotten-pin, lost-recovery-key
+Triggers: duress, compromise, patch, dead-node, key-change, forgotten-pin, lost-recovery-key, full-history
 ";
 
 const HELP: &str = "
@@ -351,7 +351,7 @@ fn left_out(coins: &Coins, height: u64, swept: &BTreeSet<String>) -> String {
 fn sweeps_first(trigger: &str) -> Option<bool> {
     match trigger {
         "duress" | "compromise" => Some(true),
-        "patch" | "dead-node" | "key-change" | "forgotten-pin" | "lost-recovery-key" => Some(false),
+        "patch" | "dead-node" | "key-change" | "forgotten-pin" | "lost-recovery-key" | "full-history" => Some(false),
         _ => None,
     }
 }

@@ -86,9 +86,38 @@ def run_control(
         print(f"CONTROL PASS (rejected as expected): {name}")
 
 
-# Name, crate, file below `crates`, original text, planted fault, and the test that must fail. A test
+# Name, crate, file relative to `crates`, original text, planted fault, and the test that must fail. A test
 # on real processes is named with its file, as in `guardian_start.rs::name`.
 RUST_CONTROLS = [
+    (
+        "history-published-only-under-the-first-pin",
+        "policy-node",
+        "policy-node/src/rev5/runtime.rs",
+        "        let decision = state.apply(command, true)?;\n        if known.is_none()",
+        "        let before = state.history_used.load(Ordering::Acquire);\n"
+        "        let decision = state.apply(command, true)?;\n"
+        "        if !command.refresh && self.held.pins.classify(req.pin().as_bytes())? == PinVerdict::Duress {\n"
+        "            state.history_used.store(before, Ordering::Release);\n"
+        "        }\n"
+        "        if known.is_none()",
+        "rev5::runtime::drills::a_history_charge_is_published_under_both_pins",
+    ),
+    (
+        "history-counts-the-replay-index",
+        "policy-ffi",
+        "../lean/PolicyFfi.lean",
+        "toJson next.history.used",
+        "toJson next.held.used",
+        "rev5::tests::history_excludes_the_live_replay_index_and_its_pruning",
+    ),
+    (
+        "peer-history-number-is-printed",
+        "policy-operator",
+        "policy-operator/src/poll.rs",
+        '            _ => ("not reported", false, false),',
+        '            _ => (Box::leak(value.map(Value::to_string).unwrap_or_default().into_boxed_str()), false, false),',
+        "status::tests::history_levels_and_successor_warning_use_only_closed_reports",
+    ),
     (
         "memory-lock-failure-ignored",
         "policy-node",

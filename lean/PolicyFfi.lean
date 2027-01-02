@@ -61,7 +61,8 @@ def rev5Step (state : State) (bytes : ByteArray) : State × ByteArray :=
   match jsonFromBytes bytes >>= fromJson? with
   | .ok input =>
     let (next, reply) := step state input
-    (next, (toJson reply).compress.toUTF8)
+    let report := (toJson reply).setObjVal! "historyUsed" (toJson next.history.used)
+    (next, report.compress.toUTF8)
   | .error _ => (state, ByteArray.empty)
 
 end PolicyFfi

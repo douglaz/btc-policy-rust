@@ -14,7 +14,7 @@ const NOW: u64 = 1_800_000_000;
 pub(crate) fn good(path: &str) -> Value {
     match path {
         "/healthz" => json!({"serving": true, "locked_down": false, "last_deadline_tick": NOW - 7,
-            "setup_attempt": "ea0092a24c0a9e9940082122aa2bd91b1b46d683838fbaea3d8c230b5c56a34b", "vault_wallet_serving": true, "vault_chain_sync": chain("ready", None)}),
+            "setup_attempt": "ea0092a24c0a9e9940082122aa2bd91b1b46d683838fbaea3d8c230b5c56a34b", "vault_wallet_serving": true, "vault_chain_sync": chain("ready", None), "history_used": 0}),
         "/pending" => json!({"pending": []}),
         _ => json!({"alerts": [], "cursor": 0}),
     }
@@ -62,7 +62,7 @@ fn one_bad_answer_calls_for_attention_and_costs_one_line() {
     assert_eq!(
         well[1],
         "node 1: serving, not locked down, heartbeat 7 s ago, vault wallet serving, chain view ready for \
-         Automatic Escape, pending 0, no alerts"
+         Automatic Escape, history: less than 50 percent used, pending 0, no alerts"
     );
 
     let health = |name: &str, value: Value| {
@@ -133,6 +133,49 @@ fn one_bad_answer_calls_for_attention_and_costs_one_line() {
     for args in [["status", "--journal", "/none"], ["pending", "--journal", "/none"]] {
         let (status, _, errors) = desk.run(&args, "", ("", ""));
         assert!(status == 1 && errors.contains("the record /none does not exist"), "{errors}");
+    }
+}
+
+#[test]
+fn history_levels_and_successor_warning_use_only_closed_reports() {
+    let desk = Desk::new(&[]);
+    for (used, other, remaining, exit, text, successor) in [
+        (json!(0), "ok", 0, 0, "history: less than 50 percent used", false),
+        (json!(50), "ok", 0, 0, "history: 50 percent or more used", false),
+        (json!(80), "ok", 0, 3, "history: 80 percent or more used", false),
+        (json!(95), "ok", 0, 3, "history: 95 percent or more used", false),
+        (json!(80), "ok", 80, 3, "history: 80 percent or more used", true),
+        (json!(80), "down", 0, 3, "history: 80 percent or more used", true),
+        (json!(80), "locked", 0, 3, "history: 80 percent or more used", true),
+        (json!(50), "down", 100, 3, "history: 50 percent or more used", false),
+        (json!(79), "ok", 0, 3, "history: not reported", false),
+        (json!(100), "ok", 0, 3, "history: not reported", false),
+        (json!("80"), "ok", 0, 3, "history: not reported", false),
+        (Value::Null, "ok", 0, 3, "history: not reported", false),
+    ] {
+        desk.clock.reset();
+        desk.reads(move |node, path| {
+            let mut reply = good(path);
+            if path == "/healthz" {
+                match node {
+                    0 if used.is_null() => { reply.as_object_mut().unwrap().remove("history_used"); }
+                    0 => reply["history_used"] = used.clone(),
+                    1 if other == "down" => return None,
+                    1 => reply["locked_down"] = json!(other == "locked"),
+                    2 if remaining == 100 => return None,
+                    _ => reply["history_used"] = json!(remaining),
+                }
+            }
+            Some((200, reply.to_string()))
+        });
+        let (status, out, err) = desk.run(&["status"], "", ("", ""));
+        assert_eq!((status, err.as_str()), (exit, ""), "{out}");
+        let first = out.lines().next().unwrap();
+        assert!(first.split(", ").any(|part| part == text), "{out}");
+        if text == "history: not reported" {
+            assert!(!["79", "100", "80"].iter().any(|number| first.contains(number)), "{out}");
+        }
+        assert_eq!(out.contains("The vault needs a successor soon"), successor, "{out}");
     }
 }
 

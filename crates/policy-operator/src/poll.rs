@@ -55,6 +55,7 @@ pub(crate) struct Health {
     pub(crate) wallet: bool,
     /// Nothing for a report that is absent or that `API-19` does not admit.
     pub(crate) chain: Option<VaultChainSync>,
+    pub(crate) history: HistoryUsed,
     /// Whether the link to each other guardian fails. A loopback vault has no such report.
     pub(crate) links: BTreeMap<usize, bool>,
 }
@@ -62,6 +63,26 @@ pub(crate) struct Health {
 impl Health {
     pub(crate) fn chain_ready(&self) -> bool {
         self.chain.as_ref().is_some_and(|sync| sync.automatic_escape_chain_ready)
+    }
+}
+
+/// The closed report and whether it counts as room for the successor warning.
+pub(crate) struct HistoryUsed {
+    pub(crate) level: &'static str,
+    pub(crate) below_warning: bool,
+    pub(crate) nearly_full: bool,
+}
+
+impl HistoryUsed {
+    fn read(value: Option<&Value>) -> Self {
+        let (level, below_warning, nearly_full) = match value.and_then(Value::as_u64) {
+            Some(0) => ("less than 50 percent", true, false),
+            Some(50) => ("50 percent or more", true, false),
+            Some(80) => ("80 percent or more", false, true),
+            Some(95) => ("95 percent or more", false, true),
+            _ => ("not reported", false, false),
+        };
+        Self { level, below_warning, nearly_full }
     }
 }
 
@@ -338,6 +359,7 @@ pub(crate) fn read_health(answer: &Value, peers: &[usize]) -> Option<Health> {
         },
         wallet: flag("vault_wallet_serving")?,
         chain: answer.get("vault_chain_sync").and_then(read_chain),
+        history: HistoryUsed::read(answer.get("history_used")),
         links,
     })
 }

@@ -1,5 +1,5 @@
 schema_revision: 5
-spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
+spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
 target: btc-policy-node-rs
 requirements:
   - id: DUR-1
@@ -237,7 +237,7 @@ requirements:
       - arm-hook-finds-no-pair
       - backend-asked-before-the-arm-hook
   - id: STO-7
-    spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
+    spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
     status: partial
     limits: >-
       the five history ceilings and gate 20a only. The candidate registry has no bound in bytes, and
@@ -258,6 +258,7 @@ requirements:
       - refused-request-gives-its-charge-back
       - request-charged-without-its-own-bytes
       - whole-history-copied-for-one-write
+      - history-counts-the-replay-index
   - id: DUR-22
     spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
     status: partial
@@ -274,8 +275,9 @@ requirements:
     tests:
       - crates/policy-node/src/rev5/runtime/drills.rs
   - id: API-19
+    spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
     status: verified
-    limits: vault_wallet_serving is true only while the wallet served the published cache
+    limits: vault_wallet_serving is true only while the wallet served the published cache; history lives for the process lifetime
     implementation: crates/policy-fed/src/rev5/health.rs
     tests:
       - crates/policy-fed/src/rev5/health.rs
@@ -284,6 +286,28 @@ requirements:
       - tests/regtest/setup.py
     controls:
       - stale-cache-called-ready
+      - history-published-only-under-the-first-pin
+  - id: API-20
+    spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
+    status: verified
+    limits: CNF-41 covers the same charges under both PINs and a receipt that arms just one twin
+    tests:
+      - crates/policy-node/src/rev5/runtime/drills.rs
+  - id: STO-8
+    spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
+    status: verified
+    limits: the history level is published by the store commit and read without the store lock
+    tests:
+      - crates/policy-node/src/rev5/runtime/drills.rs
+  - id: CNF-72
+    spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
+    status: partial
+    limits: the kernel has no certificate commit to exercise
+    tests:
+      - lean/PolicyAudit.lean
+      - crates/policy-ffi/src/rev5.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+      - crates/policy-fed/src/rev5/health.rs
   - id: POL-19
     status: verified
     implementation: lean/PolicyCore/Revision5.lean

@@ -1,5 +1,5 @@
 schema_revision: 5
-spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
+spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
 target: btc-policy-operator-rs
 requirements:
   - id: OPR-50
@@ -305,7 +305,7 @@ requirements:
       - crates/policy-operator/src/submit/tests.rs
       - crates/policy-operator/src/status/tests.rs
   - id: OPR-52
-    spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
+    spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
     status: verified
     limits: without --journal every pending id counts as unknown; a pending list that stays refused with 429 is asked for again within the time of one read and is unread after it
     implementation: crates/policy-operator/src/poll.rs
@@ -316,6 +316,7 @@ requirements:
       - silent-guardian-counts-as-live
       - old-heartbeat-counts-as-live
       - first-health-answer-decides
+      - peer-history-number-is-printed
       - read-credential-without-tls
   - id: OPR-53
     spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
@@ -379,7 +380,7 @@ requirements:
     tests:
       - crates/policy-operator/src/recover/tests.rs
   - id: OPR-87
-    spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
+    spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
     status: verified
     limits: when the record cannot be read during a run, the watch says so and goes on with what it read of it before; a run without alarms whose last summary line was lost exits 1
     implementation: crates/policy-operator/src/watch.rs
@@ -573,7 +574,7 @@ requirements:
       - successor-with-a-shorter-lock
       - hot-spend-offered-without-a-hot-wallet
   - id: OPR-66
-    spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
+    spec_commit: 95948d6b0b1c398d00aecedd447164509f687efe
     status: partial
     limits: the program cannot find a watch that was given another record or none, or a file of --log, and tells the Operator to end and delete them; a rotation after a compromise that ends without a sweep has no moment of deletion; where a block cannot be read, the output says that the end of the sweep is unknown and the exit status is 1, unless an earlier run saw the Escape confirmed and no block that was given has the payment of a pair with the same coins
     implementation: crates/policy-operator/src/rotate.rs

@@ -132,6 +132,7 @@ pub struct Reply {
     pub remaining: u64,
     pub release_until: u64,
     pub locked_down: bool,
+    pub history_used: u8,
     pub pending: Vec<String>,
     pub delay: u64,
     pub relay: bool,
@@ -472,6 +473,32 @@ mod tests {
             coins: vec!["coin".into(), "other".into()],
             ..spend(id)
         }
+    }
+
+    #[test]
+    fn history_excludes_the_live_replay_index_and_its_pruning() {
+        let node = engine();
+        let half = 64 * 1024 * 1024;
+        let mut fresh = refresh("charged", 1);
+        fresh.history.bytes = half - 1;
+        fresh.key_bytes = 1024;
+        let accepted = node.step(&fresh, true).unwrap();
+        assert_eq!((accepted.code.as_str(), accepted.history_used), ("accepted", 0));
+
+        let replay = Command { nonce: "replay".into(), ..fresh.clone() };
+        let repeated = node.step(&replay, true).unwrap();
+        assert_eq!((repeated.code.as_str(), repeated.history_used), ("repeated", 0));
+        let pruned = Command { kind: "tick".into(), now: fresh.expiry + 1, ..Command::default() };
+        assert_eq!(node.step(&pruned, true).unwrap().history_used, 0);
+
+        let mut later = refresh("later", 1);
+        later.now = pruned.now;
+        later.expiry = later.now + 300;
+        later.key.clone_from(&fresh.key);
+        later.history.bytes = 1;
+        later.early = Some(Violation::Destination);
+        let refused = node.step(&later, true).unwrap();
+        assert_eq!((refused.code.as_str(), refused.history_used), ("destination", 50));
     }
 
     fn relayed(now: u64, command: &Command) -> Command {

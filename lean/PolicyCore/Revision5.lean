@@ -58,6 +58,14 @@ def History.add (a b : History) : History :=
 def History.within (h : History) : Bool :=
   h.records ≤ 4096 && h.refs ≤ 262144 && h.entries ≤ 65536 && h.edges ≤ 262144 && h.bytes ≤ 134217728
 
+/-- The greatest public level reached by any one committed counter (`API-19`). -/
+def History.used (h : History) : Nat :=
+  let reaches := fun level =>
+    4096 * level ≤ h.records * 100 || 262144 * level ≤ h.refs * 100 ||
+    65536 * level ≤ h.entries * 100 || 262144 * level ≤ h.edges * 100 ||
+    134217728 * level ≤ h.bytes * 100
+  if reaches 95 then 95 else if reaches 80 then 80 else if reaches 50 then 50 else 0
+
 structure Command where
   kind : String
   now : Nat

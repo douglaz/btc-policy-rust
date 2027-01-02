@@ -66,6 +66,33 @@ fn short(line: &str) -> String {
 }
 
 #[test]
+fn history_alarm_changes_level_survives_silence_and_clears() {
+    let desk = Desk::new(&[]);
+    script(&desk, |step, node, path, now| {
+        if node != 1 || path != "/healthz" {
+            return None;
+        }
+        let level = match step {
+            1 | 2 => json!(80),
+            3 => json!(95),
+            4 => json!("CHOSEN"),
+            5 => return Some(None),
+            _ => json!(50),
+        };
+        Some(health(now, "history_used", level))
+    });
+    let (status, lines, errors) = run(&desk, &["--count", "7"], ("", ""));
+    assert_eq!((status, errors.as_str()), (3, ""));
+    let history: Vec<_> = lines.iter().filter(|line| line.contains("HISTORY_NEARLY_FULL")).collect();
+    assert_eq!(history, [
+        "raised HISTORY_NEARLY_FULL 1: 80 percent or more",
+        "raised HISTORY_NEARLY_FULL 1: 95 percent or more",
+        "raised HISTORY_NEARLY_FULL 1: not reported",
+        "cleared HISTORY_NEARLY_FULL 1: not reported",
+    ]);
+}
+
+#[test]
 fn every_condition_starts_changes_and_ends_with_a_line() {
     let desk = Desk::new(&[]);
     script(&desk, |step, node, path, now| {

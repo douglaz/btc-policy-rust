@@ -113,6 +113,9 @@ fn describe(rows: &[Row], held: Option<&Held>, stale: u64, needed: usize) -> (St
         well &= good;
     }
     let live = rows.iter().filter(|row| row.down(stale).is_none());
+    let room = live.clone().filter(|row| {
+        row.health.as_ref().is_ok_and(|health| !health.locked_down && health.history.below_warning)
+    }).count();
     let (live, locked) = (live.clone().count(), live.filter(|row| locked(row)).count());
     let nodes = rows.len();
     text += &format!("federation: {live} of {nodes} guardians are live, and {needed} have to sign");
@@ -126,6 +129,11 @@ fn describe(rows: &[Row], held: Option<&Held>, stale: u64, needed: usize) -> (St
     let strangers: BTreeSet<_> = strangers.filter(|id| !known(held, id)).collect();
     if !strangers.is_empty() {
         text += &format!(". {} pending requests are not in the record. See `pending`", count(strangers.len()));
+    }
+    if room < needed && rows.iter().any(|row| {
+        row.health.as_ref().is_ok_and(|health| health.history.nearly_full)
+    }) {
+        text += "\nThe vault needs a successor soon.";
     }
     text += if well { "\nstatus: ok\n" } else { "\nstatus: ATTENTION\n" };
     (text, well)
@@ -162,6 +170,8 @@ fn guardian(row: &Row, held: Option<&Held>, stale: u64) -> (String, bool) {
                 Some(Some(warning)) => tell(false, &warning),
                 Some(None) => tell(true, "chain view ready for Automatic Escape"),
             }
+            let used = if health.history.below_warning || health.history.nearly_full { " used" } else { "" };
+            tell(health.history.below_warning, &format!("history: {}{used}", health.history.level));
             let failing = health.links.iter().filter(|(_, failing)| **failing);
             let failing: Vec<_> = failing.map(|(peer, _)| peer.to_string()).collect();
             if !failing.is_empty() {

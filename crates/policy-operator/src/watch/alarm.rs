@@ -18,6 +18,7 @@ pub(super) enum Class {
     Quorum,
     Guardian,
     Escape,
+    History,
     Gap,
     Peer,
     Burst,
@@ -33,6 +34,7 @@ impl Class {
             Self::Quorum => "QUORUM_LOSSES_REDUCED",
             Self::Guardian => "GUARDIAN_UNREACHABLE_OR_STALE",
             Self::Escape => "AUTOMATIC_ESCAPE_UNAVAILABLE",
+            Self::History => "HISTORY_NEARLY_FULL",
             Self::Gap => "EVENT_GAP",
             Self::Peer => "PEER_DELIVERY_FAILING",
             Self::Burst => "CHANNEL_FRESHNESS_REJECT_BURST",
@@ -169,7 +171,9 @@ impl Memory {
             }
             let peers = (0..rows.len()).filter(|peer| *peer != node);
             let peers = peers.map(|peer| (peer, (Class::Peer, format!("{node},{peer}"))));
+            let history = (Class::History, key.clone());
             let Ok(health) = &row.health else {
+                self.stays(history, conditions);
                 self.stays((Class::LockedDown, key.clone()), conditions);
                 self.stays((Class::Escape, key), conditions);
                 peers.for_each(|(_, about)| self.stays(about, conditions));
@@ -192,6 +196,11 @@ impl Memory {
                      Bitcoin Core"
                 );
                 conditions.insert((Class::Escape, key), alarm(level, summary));
+            }
+            if !health.history.below_warning {
+                let level = health.history.level;
+                let summary = format!("guardian {node}: history is {level}");
+                conditions.insert(history, alarm(level, summary));
             }
             for (peer, about) in peers.filter(|(peer, _)| health.links.get(peer) == Some(&true)) {
                 let summary = format!(

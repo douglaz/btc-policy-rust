@@ -54,6 +54,11 @@ def check_health(health, locked, wallet=None):
     sync = health.get("vault_chain_sync")
     if "vault_chain_sync" not in node.HEALTH:
         health.pop("vault_chain_sync", None)
+    used = health.get("history_used")
+    if "history_used" not in node.HEALTH:
+        health.pop("history_used", None)
+    if used is not None:
+        assert type(used) is int and used in (0, 50, 80, 95), used
     base_check(health, locked, wallet=wallet)
     if sync is not None:
         assert set(sync) == {"state", "percent", "automatic_escape_chain_ready"}, sync
