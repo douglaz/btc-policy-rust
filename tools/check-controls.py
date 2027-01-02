@@ -127,6 +127,14 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::a_length_in_a_longer_form_is_refused_on_both_routes",
     ),
     (
+        "longer-field-type-taken",
+        "policy-node",
+        "policy-btc/src/psbt.rs",
+        "    read_compact_size(&key, &mut 0)?;\n",
+        "",
+        "rev5::runtime::drills::a_length_in_a_longer_form_is_refused_on_both_routes",
+    ),
+    (
         "negative-zero-in-an-artifact",
         "policy-fed",
         "policy-fed/src/rev5/artifact.rs",

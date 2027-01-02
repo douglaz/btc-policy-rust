@@ -181,6 +181,10 @@ impl FromStr for Key {
                 path: origin_path,
             });
         }
+        // The decoder takes the square of the length in time. An extended key has 111 characters.
+        if key.len() > 120 {
+            return Err("not an extended public key".into());
+        }
         let bytes = base58check_decode(key).map_err(|_| "not a Base58Check key")?;
         let mainnet = bytes.starts_with(&version(true));
         if bytes.len() != 78
@@ -518,6 +522,10 @@ impl Wallet {
         }
         let output = Output::read(&spelling(body)?).map_err(|err| format!("destination descriptor: {err}"))?;
         let keys = output.keys().into_iter().map(|key| key.on(mainnet)).collect::<Result<Vec<_>, _>>()?;
+        // The library lets one through inside `pk_h`, where no signature would fit it.
+        if keys.iter().any(|key| key.form == Form::XOnly) && !matches!(output, Output::Descriptor(Descriptor::Tr(_))) {
+            return Err("an x-only key outside Taproot".into());
+        }
         let body = output.body();
         profile(&body)?;
         let mut branches = 1;
@@ -882,7 +890,7 @@ mod tests {
             assert!(key(path).is_err(), "{path}");
         }
         let long = format!("04{}", "11".repeat(64));
-        for text in [format!("pk({long})"), format!("wsh(pk({}))", &point[2..]), format!("sh(tr({point}))"), format!("wpkh({point}/0)")] {
+        for text in [format!("pk({long})"), format!("wsh(pk({}))", &point[2..]), format!("wsh(pkh({}))", &point[2..]), format!("sh(tr({point}))"), format!("wpkh({point}/0)")] {
             assert!(canonical_destination(&text, false).is_err(), "{text}");
         }
     }

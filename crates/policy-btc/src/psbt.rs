@@ -354,6 +354,8 @@ fn read_kv(bytes: &[u8], cursor: &mut usize) -> Result<Option<(Vec<u8>, Vec<u8>)
     let klen = klen as usize;
     let key = bytes[*cursor..*cursor + klen].to_vec();
     *cursor += klen;
+    // The type of a field has one spelling too (`WIR-5`), also when nothing here reads that field.
+    read_compact_size(&key, &mut 0)?;
     let vlen = read_compact_size(bytes, cursor)?;
     if vlen > (bytes.len() - *cursor) as u64 {
         return Err(BtcError::Protocol("truncated PSBT value".into()));
@@ -364,7 +366,7 @@ fn read_kv(bytes: &[u8], cursor: &mut usize) -> Result<Option<(Vec<u8>, Vec<u8>)
     Ok(Some((key, val)))
 }
 
-/// A length or a count. `WIR-5` gives it one spelling, so a longer form than it needs is refused.
+/// A length, a count or the type of a field. `WIR-5` gives it one spelling, so a longer form than it needs is refused.
 pub(crate) fn read_compact_size(bytes: &[u8], cursor: &mut usize) -> Result<u64, BtcError> {
     let truncated = || BtcError::Protocol("truncated compactSize".into());
     let first = *bytes.get(*cursor).ok_or_else(truncated)?;

@@ -1,5 +1,5 @@
 schema_revision: 5
-spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+spec_commit: 70ce6fa5a927a4f05b328646af5bedc0f8cd76e1
 target: btc-policy-node-rs
 requirements:
   - id: DUR-1
@@ -13,7 +13,7 @@ requirements:
     tests:
       - crates/policy-ffi/src/rev5.rs
   - id: SPN-45
-    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    spec_commit: 70ce6fa5a927a4f05b328646af5bedc0f8cd76e1
     status: verified
     implementation: lean/PolicyCore/Revision5.lean
     theorems:
@@ -28,7 +28,7 @@ requirements:
       - refresh-passes-a-pending-spend
       - refresh-does-not-see-a-spend-in-its-preflight
   - id: WIR-5
-    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    spec_commit: 70ce6fa5a927a4f05b328646af5bedc0f8cd76e1
     status: verified
     implementation: crates/policy-btc/src/psbt.rs
     tests:
@@ -37,6 +37,7 @@ requirements:
       - crates/policy-node/src/rev5/runtime/drills.rs
     controls:
       - longer-length-taken
+      - longer-field-type-taken
       - psbt-with-a-json-escape
   - id: API-5
     status: verified

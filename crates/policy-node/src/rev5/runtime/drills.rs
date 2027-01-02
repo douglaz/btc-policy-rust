@@ -2086,6 +2086,7 @@ fn a_length_in_a_longer_form_is_refused_on_both_routes() {
             ("a key's length", (5, 0xfd, None)),
             ("a value's length", (7, 0xfe, None)),
             ("the end of a map", (0, 0xff, None)),
+            ("a field's type", (104, 0xfd, Some(103))),
             ("the length of the coin's script", (114, 0xfd, Some(105))),
         ] {
             let mut fields = fields.clone();

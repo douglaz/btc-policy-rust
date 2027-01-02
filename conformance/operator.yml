@@ -1,5 +1,5 @@
 schema_revision: 5
-spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+spec_commit: 70ce6fa5a927a4f05b328646af5bedc0f8cd76e1
 target: btc-policy-operator-rs
 requirements:
   - id: OPR-50
@@ -468,7 +468,7 @@ requirements:
       - test-signer-takes-a-mainnet-vault
       - test-key-read-before-the-display
   - id: MAN-39
-    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    spec_commit: 70ce6fa5a927a4f05b328646af5bedc0f8cd76e1
     status: partial
     limits: a script over 520 bytes in sh or 3600 bytes in wsh is refused, and no node relays a spend of one; uncompressed keys are refused, and so are hardened steps after an extended key, which no public key can derive
     implementation: crates/policy-btc/src/destination.rs
@@ -479,7 +479,7 @@ requirements:
       - taproot-leaf-judged-by-the-library
       - equal-multipath-alternatives-taken
   - id: MAN-28
-    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    spec_commit: 70ce6fa5a927a4f05b328646af5bedc0f8cd76e1
     status: verified
     limits: an extended key that is an unhardened child of another cosigner's is not found when the two name different fingerprints and no compared key meets; independence.txt says so
     implementation: crates/policy-operator/src/independence.rs
@@ -490,7 +490,7 @@ requirements:
       - escape-cosigners-not-compared
       - negated-key-passes-for-another
   - id: MAN-51
-    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    spec_commit: 70ce6fa5a927a4f05b328646af5bedc0f8cd76e1
     status: verified
     limits: the check says nothing about who holds a key or where; it refuses ways that Bitcoin does not let anyone use
     implementation: crates/policy-btc/src/destination.rs
@@ -503,7 +503,7 @@ requirements:
       - older-compared-as-a-plain-number
       - guardian-skips-the-escape-wallet-check
   - id: MAN-29
-    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    spec_commit: 70ce6fa5a927a4f05b328646af5bedc0f8cd76e1
     status: verified
     implementation: crates/policy-operator/src/setup.rs
     tests:
@@ -551,7 +551,7 @@ requirements:
       - derivation-field-reaches-the-wire
       - global-extended-key-taken
   - id: OPR-92
-    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    spec_commit: 70ce6fa5a927a4f05b328646af5bedc0f8cd76e1
     status: verified
     implementation: crates/policy-operator/src/backup.rs
     tests:
@@ -595,7 +595,7 @@ requirements:
       - known-child-whatever-it-pays
       - stated-fee-is-believed
   - id: OPR-91
-    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    spec_commit: 70ce6fa5a927a4f05b328646af5bedc0f8cd76e1
     status: verified
     limits: no place is kept for the guardians, so strangers on a network can hold all 512 places before the handshake
     implementation: crates/policy-operator/src/escape_wallet.rs
