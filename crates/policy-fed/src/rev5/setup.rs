@@ -407,7 +407,7 @@ mod tests {
             let code = Pairing::read(row["code"].as_str().unwrap()).unwrap();
             assert_eq!(json!(code.endpoints), row["endpoints"]);
             assert_eq!(json!(hex::encode(code.tls_key)), row["tls_key"]);
-            assert!(code.secret.as_ref() == hex::decode(row["secret"].as_str().unwrap()).unwrap());
+            assert!(code.secret[..] == hex::decode(row["secret"].as_str().unwrap()).unwrap());
             assert_eq!(code.code().as_str(), row["code"].as_str().unwrap());
         }
         for row in vectors["codes"]["refused"].as_array().unwrap() {

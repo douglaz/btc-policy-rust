@@ -467,6 +467,17 @@ requirements:
     controls:
       - test-signer-takes-a-mainnet-vault
       - test-key-read-before-the-display
+  - id: MAN-39
+    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    status: partial
+    limits: a script over 520 bytes in sh or 3600 bytes in wsh is refused, and no node relays a spend of one; uncompressed keys are refused, and so are hardened steps after an extended key, which no public key can derive
+    implementation: crates/policy-btc/src/destination.rs
+    tests:
+      - crates/policy-btc/src/destination.rs
+      - crates/policy-btc/tests/data/core-descriptors.json
+    controls:
+      - taproot-leaf-judged-by-the-library
+      - equal-multipath-alternatives-taken
   - id: MAN-47
     spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
     status: verified
@@ -506,7 +517,7 @@ requirements:
       - derivation-field-reaches-the-wire
       - global-extended-key-taken
   - id: OPR-92
-    spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
+    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
     status: verified
     implementation: crates/policy-operator/src/backup.rs
     tests:
@@ -550,7 +561,7 @@ requirements:
       - known-child-whatever-it-pays
       - stated-fee-is-believed
   - id: OPR-91
-    spec_commit: 12ba6e639c9d5fa9f6e08b7fd5c3eede068342e6
+    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
     status: verified
     limits: no place is kept for the guardians, so strangers on a network can hold all 512 places before the handshake
     implementation: crates/policy-operator/src/escape_wallet.rs

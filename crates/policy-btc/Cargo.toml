@@ -10,6 +10,7 @@ ripemd.workspace = true
 rustix.workspace = true
 policy-crypto = { path = "../policy-crypto" }
 hex.workspace = true
+miniscript = "=13.2.0"
 policy-ffi = { path = "../policy-ffi" }
 serde.workspace = true
 serde_json.workspace = true

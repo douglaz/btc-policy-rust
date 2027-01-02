@@ -2,7 +2,7 @@
 //! and spends nothing. The keys stay on their own devices, and their signatures show that they can spend what an
 //! Escape pays once the locks of the descriptor have passed.
 
-use crate::destination::{parse, Expr, Key};
+use crate::destination::{Condition, Key, Wallet};
 use crate::psbt::PsbtV0;
 use crate::recovery::CHALLENGE;
 use crate::rev5::{display_prev, hex_bytes};
@@ -18,8 +18,7 @@ const NO_LOCK: u32 = 0xffff_fffe;
 
 /// The escape wallet of a vault.
 pub struct EscapeWallet {
-    expr: Expr,
-    keys: Vec<Key>,
+    wallet: Wallet,
     last: u32,
 }
 
@@ -45,15 +44,12 @@ struct Challenge {
 impl EscapeWallet {
     /// Nothing for a descriptor that is not `wsh`: this challenge has no form for it.
     pub fn read(descriptor: &str, mainnet: bool, last: u32) -> Result<Option<Self>, String> {
-        let (expr, keys, ..) = parse(descriptor, mainnet)?;
-        Ok(match expr {
-            Expr::Wsh(body) => Some(Self {
-                expr: *body,
-                keys,
-                last,
-            }),
-            _ => None,
-        })
+        // The manifest of a loaded set has passed the same reader, so its text begins with the function.
+        if !descriptor.starts_with("wsh(") {
+            return Ok(None);
+        }
+        let wallet = Wallet::read(descriptor, mainnet)?;
+        Ok(Some(Self { wallet, last }))
     }
 
     /// A challenge made at `stamp`. `nonce` is fresh and random, takes the place of a transaction id and picks the
@@ -66,15 +62,15 @@ impl EscapeWallet {
         let pick = u32::from_be_bytes(nonce[..4].try_into().expect("four bytes"));
         let index = u64::from(pick) % (u64::from(self.last) + 1);
         let index = u32::try_from(index).expect("at most the last index");
-        let children = self.keys.iter().map(|key| key.child_at(index));
+        let children = self.wallet.keys.iter().map(|key| key.child_at(index));
         let (points, fields): (Vec<_>, Vec<_>) = children.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
-        let script = self.expr.script(&points);
+        let script = self.wallet.witness_script(&points)?.ok_or("the escape descriptor is not wsh")?;
         let script_pubkey = [&[0, 32], &Sha256::digest(&script)[..]].concat();
         let pays = |amount| TxOut {
             amount,
             script_pubkey: script_pubkey.clone(),
         };
-        let sequence = self.expr.longest_wait().unwrap_or(NO_LOCK);
+        let sequence = self.wallet.waits().into_iter().max().unwrap_or(NO_LOCK);
         let input = TxInput::from_display_txid_hex(&hex::encode(nonce), 0, sequence).map_err(|err| err.to_string())?;
         let tx = BitcoinTx::new_v2(vec![input], vec![pays(CHALLENGE.1)], stamp);
         let mut psbt = PsbtV0::from_unsigned_tx(&tx);
@@ -117,14 +113,16 @@ impl EscapeWallet {
             let parts = given.partial_sigs.get(point).and_then(|signature| signature.split_last());
             parts.is_some_and(|(kind, der)| u32::from(*kind) == SIGHASH_ALL && verify(point, &digest, der))
         };
-        let signed: Vec<_> = made.points.iter().map(signed).collect();
-        let names = self.keys.iter().zip(&signed).filter(|(_, signed)| **signed);
-        let names: BTreeSet<_> = names.map(|(key, _)| key.origin.map(hex::encode).unwrap_or_default()).collect();
+        let keys = self.wallet.keys.iter().zip(&made.points);
+        let signed: Vec<&Key> = keys.filter(|(_, point)| signed(point)).map(|(key, _)| key).collect();
+        let names: BTreeSet<_> = signed.iter().map(|key| key.origin.map(hex::encode).unwrap_or_default()).collect();
         Ok(Proof {
             txid: tx.txid_display_hex(),
             made: tx.locktime.into(),
             signers: names.into_iter().collect(),
-            enough: signed.contains(&true) && self.expr.satisfied(&signed),
+            // The locks will have passed. A signature shows nothing about the secret of a hash.
+            enough: !signed.is_empty()
+                && self.wallet.open(|key| signed.contains(&key), |condition| !matches!(condition, Condition::Hash)),
         })
     }
 }

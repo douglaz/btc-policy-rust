@@ -229,7 +229,7 @@ impl Session {
         started: &mut Option<Started>,
     ) -> Option<Reply> {
         if let Request::Pair(_, secret) = &request {
-            if !bool::from(secret.as_ref().ct_eq(self.pairing.secret.as_ref())) {
+            if !bool::from(secret[..].ct_eq(&self.pairing.secret[..])) {
                 return None;
             }
         }

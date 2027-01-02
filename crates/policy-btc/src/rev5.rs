@@ -154,7 +154,8 @@ fn total(outputs: &[TxOut]) -> u128 {
 }
 
 pub use crate::destination::{
-    always_locked, canonical_destination, destination, first_script, key_trails, relative_locks, Destination, KeyTrail, Place,
+    always_locked, canonical_destination, destination, first_script, key_trails, relative_locks, x_only, Destination, KeyTrail,
+    Place,
 };
 
 /// One failing input or output of the check that refused a transaction.

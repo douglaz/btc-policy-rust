@@ -3,7 +3,7 @@ use super::artifact::{
 };
 use super::{frame, tls, REVISION};
 use crate::object_only;
-use policy_btc::rev5::{destination, hex_bytes, pubkey, Destination, Vault};
+use policy_btc::rev5::{destination, hex_bytes, pubkey, x_only, Destination, Vault};
 use policy_crypto::rev5::{tagged_hash, verify};
 use policy_crypto::sha256;
 use serde::{Deserialize, Serialize};
@@ -268,8 +268,9 @@ impl Manifest {
             .copied()
             .chain(vault.recovery_keys.iter().copied())
             .chain([vault.script.user_pubkey])
+            .map(|key| x_only(&key))
             .collect();
-        if !roles.insert(coordinator) {
+        if !roles.insert(x_only(&coordinator)) {
             return Err("coordinator key shares a vault role".into());
         }
         let mut all_endpoints = BTreeSet::new();
@@ -321,8 +322,14 @@ impl Manifest {
             }
             hot.extend(candidate.scripts);
         }
-        if !escape.ranged_cosigners || !roles.is_disjoint(&escape.keys) {
-            return Err("Escape destination shares a vault key".into());
+        for (valid, reason) in [
+            (escape.ranged, "every escape key must be a ranged extended public key with an origin"),
+            (escape.apart, "two escape cosigners share a public key or a master fingerprint"),
+            (roles.is_disjoint(&escape.keys), "Escape destination shares a vault key"),
+        ] {
+            if !valid {
+                return Err(reason.into());
+            }
         }
         if endorsed {
             self.verify_endorsements()?;

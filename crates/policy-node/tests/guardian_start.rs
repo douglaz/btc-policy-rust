@@ -219,7 +219,7 @@ impl Guardian {
 
     fn pair(&self, key: &Key, version: u32, own: bool) -> (Option<u16>, Value) {
         let secret = if own {
-            hex::encode(self.code.secret.as_ref())
+            hex::encode(&self.code.secret[..])
         } else {
             "fe".repeat(16)
         };
@@ -356,7 +356,7 @@ fn pairing_is_bound_for_the_life_of_the_guardian() {
             &dial,
             setup::PAIR_PATH,
             &json!({
-                "protocol_version": REVISION, "secret": hex::encode(first.code.secret.as_ref()),
+                "protocol_version": REVISION, "secret": hex::encode(&first.code.secret[..]),
                 "coordinator_auth_pubkey": hex::encode(other.public_key()),
             }),
         ),
@@ -382,7 +382,7 @@ fn pairing_is_bound_for_the_life_of_the_guardian() {
     drop(first);
     let replacement = Guardian::new(&endpoint, backend.addr, &[]);
     assert_ne!(replacement.code.tls_key, initial_key);
-    assert!(replacement.code.secret.as_ref() != initial_secret.as_ref());
+    assert!(replacement.code.secret[..] != initial_secret[..]);
     assert_ne!(
         replacement.bundle(&key).signing_pubkey,
         bundle.signing_pubkey
