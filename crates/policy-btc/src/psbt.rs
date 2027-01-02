@@ -364,39 +364,25 @@ fn read_kv(bytes: &[u8], cursor: &mut usize) -> Result<Option<(Vec<u8>, Vec<u8>)
     Ok(Some((key, val)))
 }
 
+/// A length or a count. `WIR-5` gives it one spelling, so a longer form than it needs is refused.
 pub(crate) fn read_compact_size(bytes: &[u8], cursor: &mut usize) -> Result<u64, BtcError> {
-    if *cursor >= bytes.len() {
-        return Err(BtcError::Protocol("unexpected EOF in compactSize".into()));
-    }
-    let first = bytes[*cursor];
+    let truncated = || BtcError::Protocol("truncated compactSize".into());
+    let first = *bytes.get(*cursor).ok_or_else(truncated)?;
     *cursor += 1;
-    match first {
-        0..=0xfc => Ok(first as u64),
-        0xfd => {
-            if *cursor + 2 > bytes.len() {
-                return Err(BtcError::Protocol("truncated u16 compactSize".into()));
-            }
-            let v = u16::from_le_bytes(bytes[*cursor..*cursor + 2].try_into().unwrap()) as u64;
-            *cursor += 2;
-            Ok(v)
-        }
-        0xfe => {
-            if *cursor + 4 > bytes.len() {
-                return Err(BtcError::Protocol("truncated u32 compactSize".into()));
-            }
-            let v = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap()) as u64;
-            *cursor += 4;
-            Ok(v)
-        }
-        0xff => {
-            if *cursor + 8 > bytes.len() {
-                return Err(BtcError::Protocol("truncated u64 compactSize".into()));
-            }
-            let v = u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap());
-            *cursor += 8;
-            Ok(v)
-        }
+    let (width, least) = match first {
+        0xfd => (2, 0xfd),
+        0xfe => (4, 1 << 16),
+        0xff => (8, 1 << 32),
+        _ => return Ok(first.into()),
+    };
+    let mut value = [0; 8];
+    value[..width].copy_from_slice(bytes.get(*cursor..*cursor + width).ok_or_else(truncated)?);
+    *cursor += width;
+    let value = u64::from_le_bytes(value);
+    if value < least {
+        return Err(BtcError::Protocol("compactSize is longer than it needs to be".into()));
     }
+    Ok(value)
 }
 
 fn scan_legacy_tx_counts(raw: &[u8]) -> Result<(usize, usize), BtcError> {
@@ -458,5 +444,20 @@ mod tests {
         let raw = psbt.serialize();
         let decoded = PsbtV0::deserialize(&raw).unwrap();
         assert_eq!(decoded, psbt);
+    }
+
+    #[test]
+    fn a_length_has_only_its_shortest_form() {
+        let read = |marker: u8, width: usize, value: u64| {
+            let bytes = [&[marker], &value.to_le_bytes()[..width]].concat();
+            let mut cursor = 0;
+            read_compact_size(&bytes, &mut cursor).ok().filter(|_| cursor == bytes.len())
+        };
+        for (marker, width, least) in [(0xfd, 2, 0xfd), (0xfe, 4, 1 << 16), (0xff, 8, 1 << 32)] {
+            assert_eq!(read(marker, width, least), Some(least));
+            assert_eq!(read(marker, width, least - 1), None);
+            assert_eq!(read(marker, width - 1, least), None, "a byte is missing");
+        }
+        assert_eq!(read(0xfc, 0, 0), Some(0xfc));
     }
 }

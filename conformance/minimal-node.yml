@@ -11,6 +11,15 @@ requirements:
       - PolicyProofs.revision5_refresh_refusal_ignores_the_arm
     tests:
       - crates/policy-ffi/src/rev5.rs
+  - id: WIR-5
+    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    status: verified
+    implementation: crates/policy-btc/src/psbt.rs
+    tests:
+      - crates/policy-btc/src/psbt.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+    controls:
+      - longer-length-taken
   - id: API-5
     status: verified
     implementation: crates/policy-node/src/rev5/http.rs

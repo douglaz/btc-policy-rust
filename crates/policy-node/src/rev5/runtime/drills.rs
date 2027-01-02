@@ -2034,6 +2034,76 @@ fn a_decision_during_the_preflight_reads_the_duress_mark() {
     }
 }
 
+/// `WIR-5`, `CNF-75`: a length in a longer form than it needs is refused at decode, in each PSBT of a
+/// request and on both routes alike. The nonce is used up, and nothing is staged or relayed.
+#[test]
+fn a_length_in_a_longer_form_is_refused_on_both_routes() {
+    let script = Arc::new(Script::default());
+    let federation = script.prepared(SLACK);
+    let [runtime, peer] = [0, 1].map(|member| &federation.members[member].0);
+    // Write the length at this place with more bytes, which `holder`, the length of its value, counts.
+    let longer = |encoded: &str, (at, marker, holder): (usize, u8, Option<usize>)| {
+        let mut bytes = STANDARD.decode(encoded).unwrap();
+        let at = if at == 0 { bytes.len() - 1 } else { at };
+        let width = 2 << (marker - 0xfd);
+        let mut form = vec![0; 1 + width];
+        (form[0], form[1]) = (marker, bytes[at]);
+        bytes.splice(at..=at, form);
+        if let Some(holder) = holder {
+            bytes[holder] += width as u8;
+        }
+        STANDARD.encode(bytes)
+    };
+    let sign = |body: String| {
+        let reply = runtime.sign(Zeroizing::new(body.into_bytes())).unwrap();
+        (reply.status, serde_json::from_slice::<Value>(&reply.body).unwrap())
+    };
+    let relay = |body: &str| {
+        let bound = runtime.manifest.max_msg_bytes;
+        let payload = Request::parse(body.as_bytes()).unwrap().padded(bound).unwrap();
+        let mut envelope = Envelope {
+            msg_type: "request".into(),
+            protocol_version: REVISION,
+            wallet_id: runtime.manifest.wallet_id.clone(),
+            manifest_hash: runtime.manifest.manifest_hash.clone(),
+            sender_node_id: peer.local,
+            recipient_node_id: runtime.local,
+            payload_b64: STANDARD.encode(payload.as_slice()),
+            nonce: hex::encode(random::<16>().unwrap()),
+            timestamp: wall(),
+            channel_sig: String::new(),
+        };
+        let encoded = envelope.sign(&peer.held.channel).unwrap();
+        let reply = runtime.channel(&encoded, None).unwrap();
+        (reply.status, serde_json::from_slice::<Value>(&reply.body).unwrap())
+    };
+    let psbt = |to, fee| federation.psbt(COIN, to, fee).0;
+    let spend = json!({"spend": psbt(&federation.hot, HOT_FEE),
+        "escape": psbt(&federation.escape, ESCAPE_FEE), "pin": NORMAL_PIN});
+    let refresh = json!({"refresh": psbt(&federation.vault.script_pubkey, HOT_FEE)});
+    for (kind, fields, name) in [("spend", &spend, "spend"), ("spend", &spend, "escape"), ("refresh", &refresh, "refresh")] {
+        for (what, place) in [
+            ("a key's length", (5, 0xfd, None)),
+            ("a value's length", (7, 0xfe, None)),
+            ("the end of a map", (0, 0xff, None)),
+            ("the length of the coin's script", (114, 0xfd, Some(105))),
+        ] {
+            let mut fields = fields.clone();
+            fields[name] = json!(longer(fields[name].as_str().unwrap(), place));
+            let body = federation.request(kind, fields.clone(), wall() + 100);
+            assert_eq!(sign(body.clone()).0, 400, "{name}: {what}");
+            assert_eq!(sign(body).1["refusal"]["code"], "NONCE_REPLAYED", "{name}: {what}");
+            let copy = federation.request(kind, fields, wall() + 100);
+            assert_eq!(relay(&copy), (200, json!({"status": "ACCEPTED"})), "{name}: {what}");
+            assert_eq!(sign(copy).1["refusal"]["code"], "NONCE_REPLAYED", "{name}: {what}");
+            let state = runtime.state();
+            assert!(state.sends.is_empty() && state.candidates.is_empty(), "{name}: {what}");
+        }
+    }
+    let (status, reply) = sign(federation.request("spend", spend, wall() + 100));
+    assert!(status == 200 && reply["accepted"].is_object(), "{reply}");
+}
+
 /// `NCH-29`, `SPN-23`: a pair is one holder short when Lockdown latches. The last peer's copy still
 /// counts and brings the pair's decision, with the same reply under both PINs. Nothing new gets in,
 /// and `NCH-37` keeps a stale envelope out.

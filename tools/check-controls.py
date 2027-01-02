@@ -111,6 +111,14 @@ RUST_CONTROLS = [
         "rev5::tests::history_excludes_the_live_replay_index_and_its_pruning",
     ),
     (
+        "longer-length-taken",
+        "policy-node",
+        "policy-btc/src/psbt.rs",
+        "    if value < least {",
+        "    if value < least && false {",
+        "rev5::runtime::drills::a_length_in_a_longer_form_is_refused_on_both_routes",
+    ),
+    (
         "peer-history-number-is-printed",
         "policy-operator",
         "policy-operator/src/poll.rs",

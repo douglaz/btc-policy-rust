@@ -6,7 +6,8 @@ Traceability for the guardian, the operator's program and the verifier. See also
 
 The clause numbers refer to specification commit
 `95948d6b0b1c398d00aecedd447164509f687efe`. A clause without an entry here or in
-`conformance/` is not claimed.
+`conformance/` is not claimed. The row for `WIR-5` already follows commit
+`124c302aa5dc847542e0275754f43cadce09e6c8`.
 
 ## Codec, backup and Recovery
 
@@ -39,6 +40,7 @@ Core signs for the holders.
 | --- | --- | --- |
 | `WIR-15`, `MAN-35`, `OPR-92` canonical vault configuration | `policy-fed::rev5::configuration` | `policy-operator/tests/setup.rs` |
 | `WIR-1`, `MAN-41` strict JSON and sealed integer range | `policy-fed::rev5::{artifact,manifest}` | `setup.rs`, `policy-node/tests/guardian_start.rs` |
+| `WIR-5`, `CNF-75` each length and count of a PSBT in its shortest form | `policy-btc::psbt` | `psbt::tests`; drill `a_length_in_a_longer_form_is_refused_on_both_routes`, on `/sign` and `/channel`; control `longer-length-taken` |
 | `MAN-33` size limits and closed backup index | `policy-fed::rev5::artifact`, `policy-operator::rev5` | `setup.rs`, `artifact::tests` |
 | `MAN-32`, `MAN-40` staged output and modes | `policy-operator::{setup,rev5}` | Live setup drill under umasks 000 and 0777; namespace control | FAT and exFAT are untested |
 | `MAN-10` coordinator role separation | `policy-fed::rev5::manifest` | `setup.rs` |
