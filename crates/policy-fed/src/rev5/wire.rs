@@ -31,7 +31,9 @@ object_only!(SpendFields, RefreshFields);
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct SpendFields {
+    #[serde(deserialize_with = "unescaped")]
     spend: String,
+    #[serde(deserialize_with = "unescaped")]
     escape: String,
     #[serde(default)]
     pin: String,
@@ -54,6 +56,7 @@ impl Drop for SpendFields {
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct RefreshFields {
+    #[serde(deserialize_with = "unescaped")]
     refresh: String,
     #[serde(default)]
     nonce: String,
@@ -63,6 +66,11 @@ pub struct RefreshFields {
     policy_version: u32,
     #[serde(default)]
     coord_sig: String,
+}
+
+/// The text of a PSBT. `WIR-5` allows it no JSON escape, and the parser lends only a text without one.
+fn unescaped<'de, D: serde::Deserializer<'de>>(source: D) -> Result<String, D::Error> {
+    <&str>::deserialize(source).map(str::to_owned)
 }
 
 fn canonical_base64(value: &str) -> bool {
@@ -720,6 +728,16 @@ mod tests {
         ] {
             let object = body.starts_with(r#"{"refresh":{"#);
             assert_eq!(Request::parse(body.as_bytes()).is_ok(), object, "{body}");
+        }
+        // `WIR-5`: only a PSBT has one spelling.
+        for (body, taken) in [
+            (r#"{"refresh":{"refresh":"Y\u0051==","nonce":"n"}}"#, false),
+            (r#"{"refresh":{"refresh":"YQ==","nonce":"\u006e"}}"#, true),
+            (r#"{"spend":{"spend":"YW\/v","escape":"Yg=="}}"#, false),
+            (r#"{"spend":{"spend":"YW/v","escape":"Yg=\u003d"}}"#, false),
+            (r#"{"spend":{"spend":"YW/v","escape":"Yg==","pin":"\u0031"}}"#, true),
+        ] {
+            assert_eq!(Request::parse(body.as_bytes()).is_ok(), taken, "{body}");
         }
     }
 

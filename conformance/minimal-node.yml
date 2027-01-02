@@ -33,9 +33,11 @@ requirements:
     implementation: crates/policy-btc/src/psbt.rs
     tests:
       - crates/policy-btc/src/psbt.rs
+      - crates/policy-fed/src/rev5/wire.rs
       - crates/policy-node/src/rev5/runtime/drills.rs
     controls:
       - longer-length-taken
+      - psbt-with-a-json-escape
   - id: API-5
     status: verified
     implementation: crates/policy-node/src/rev5/http.rs

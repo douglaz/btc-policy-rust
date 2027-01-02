@@ -3,11 +3,9 @@
 use super::{MAX_BODY, WALLET_POLICY};
 use serde::de::{DeserializeOwned, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
-use zeroize::Zeroizing;
 
 /// The largest manifest, trailing newline included.
 pub const MANIFEST_LIMIT: usize = 131_072;
@@ -76,26 +74,22 @@ pub fn trimmed(text: &str) -> &str {
 /// every number an integer that needs no rounding. The typed decoder alone would not look inside
 /// a member that it is about to refuse for another reason, or bound a `u64`.
 pub fn artifact_json<T: DeserializeOwned>(text: &str) -> Result<T, String> {
-    let text = exact_numbers(text)?;
-    serde_json::from_str::<Strict>(&text)
-        .and_then(|Strict| serde_json::from_str(&text))
+    exact_numbers(text)?;
+    serde_json::from_str::<Strict>(text)
+        .and_then(|Strict| serde_json::from_str(text))
         .map_err(|err| err.to_string())
 }
 
 /// Check numbers in a schema whose decoder already refuses unknown and repeated fields.
 pub fn closed_json<T: DeserializeOwned>(text: &str) -> Result<T, String> {
-    let decode = |text: &str| serde_json::from_str(text).map_err(|_| "invalid closed JSON object".into());
-    match exact_numbers(text)? {
-        Cow::Borrowed(text) => decode(text),
-        Cow::Owned(text) => decode(&Zeroizing::new(text)),
-    }
+    exact_numbers(text)?;
+    serde_json::from_str(text).map_err(|_| "invalid closed JSON object".into())
 }
 
-/// Check the number tokens before serde_json can round them. In particular, serde_json would
-/// report `-0` as a float, so give its integer decoder `0` with the same byte offsets.
-fn exact_numbers(text: &str) -> Result<Cow<'_, str>, String> {
+/// Check the number tokens before serde_json can round them. It reads `-0` as a float, and no schema
+/// takes one.
+fn exact_numbers(text: &str) -> Result<(), String> {
     let mut tokens = text.bytes().enumerate().peekable();
-    let mut normalized = Cow::Borrowed(text);
     while let Some((start, byte)) = tokens.next() {
         match byte {
             b'"' => {
@@ -120,20 +114,14 @@ fn exact_numbers(text: &str) -> Result<Cow<'_, str>, String> {
                 if number.contains(['.', 'e', 'E']) {
                     return Err("number has a fraction or exponent".into());
                 }
-                if !number
-                    .parse::<i64>()
-                    .is_ok_and(|value| value.unsigned_abs() <= MAX_INTEGER)
-                {
+                if !number.parse::<i64>().is_ok_and(|value| value.unsigned_abs() <= MAX_INTEGER) {
                     return Err("invalid integer or integer outside the exact JSON range".into());
-                }
-                if number == "-0" {
-                    normalized.to_mut().replace_range(start..start + 1, " ");
                 }
             }
             _ => {}
         }
     }
-    Ok(normalized)
+    Ok(())
 }
 
 struct Strict;
@@ -208,7 +196,7 @@ mod tests {
     fn artifact_numbers_and_names_are_strict_at_every_depth() {
         let read = |text: &str| artifact_json::<Value>(text).is_ok();
         for text in [
-            r#"{"a": 9007199254740991, "b": [-9007199254740991, -0, {"a": null}]}"#,
+            r#"{"a": 9007199254740991, "b": [-9007199254740991, 0, {"a": null}]}"#,
             r#"[{"a": true}, {"a": "9007199254740992"}]"#,
         ] {
             assert!(read(text), "{text}");
@@ -221,6 +209,7 @@ mod tests {
             "1e0",
             "1E2",
             "0.5",
+            "-0",
             "-0.0",
             "-0e0",
             "-00",
@@ -230,7 +219,7 @@ mod tests {
                 assert!(!read(&text), "{text}");
             }
         }
-        assert_eq!(artifact_json::<u64>("-0"), Ok(0));
+        assert!(closed_json::<u64>("-0").is_err() && closed_json::<u64>("0").is_ok());
         assert_eq!(artifact_json::<String>(r#""\"-0""#), Ok("\"-0".into()));
         for text in [
             r#"{"a": 1, "a": 1}"#,

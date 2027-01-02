@@ -6,7 +6,7 @@ Traceability for the guardian, the operator's program and the verifier. See also
 
 The clause numbers refer to specification commit
 `95948d6b0b1c398d00aecedd447164509f687efe`. A clause without an entry here or in
-`conformance/` is not claimed. The rows for `SPN-45` and `WIR-5` already follow commit
+`conformance/` is not claimed. The rows for `SPN-45`, `WIR-1` and `WIR-5` already follow commit
 `124c302aa5dc847542e0275754f43cadce09e6c8`.
 
 ## Codec, backup and Recovery
@@ -39,7 +39,7 @@ Core signs for the holders.
 | Requirement | Rust implementation | Test |
 | --- | --- | --- |
 | `WIR-15`, `MAN-35`, `OPR-92` canonical vault configuration | `policy-fed::rev5::configuration` | `policy-operator/tests/setup.rs` |
-| `WIR-1`, `MAN-41` strict JSON and sealed integer range | `policy-fed::rev5::{artifact,manifest}` | `setup.rs`, `policy-node/tests/guardian_start.rs` |
+| `WIR-1`, `MAN-41` strict JSON and sealed integer range | `policy-fed::rev5::{artifact,manifest}` | `setup.rs`, `policy-node/tests/guardian_start.rs`, `artifact::tests`; control `negative-zero-in-an-artifact` |
 | `MAN-33` size limits and closed backup index | `policy-fed::rev5::artifact`, `policy-operator::rev5` | `setup.rs`, `artifact::tests` |
 | `MAN-32`, `MAN-40` staged output and modes | `policy-operator::{setup,rev5}` | Live setup drill under umasks 000 and 0777; namespace control | FAT and exFAT are untested |
 | `MAN-10` coordinator role separation | `policy-fed::rev5::manifest` | `setup.rs` |
@@ -50,7 +50,7 @@ Core signs for the holders.
 | `MAN-39` descriptor nesting | `policy-btc::destination` | `destination` tests |
 | `WIR-38`, `WIR-39`, `WIR-42` certificates | `policy-fed::rev5::tls` | `tls` tests over the published vectors |
 | `API-2`, `API-3`, `API-5` query strings and reads with a body | `policy-node::rev5::http` | `http` tests |
-| `WIR-5`, `CNF-75` each length and count of a PSBT in its shortest form | `policy-btc::psbt` | `psbt::tests`; drill `a_length_in_a_longer_form_is_refused_on_both_routes`, on `/sign` and `/channel`; control `longer-length-taken` |
+| `WIR-5`, `CNF-75` one spelling of a PSBT: canonical base64 without a JSON escape, and each length and count in its shortest form | `policy-fed::rev5::wire`, `policy-btc::psbt` | `wire::tests`, `psbt::tests`; drill `a_length_in_a_longer_form_is_refused_on_both_routes`, on `/sign` and `/channel`; controls `psbt-with-a-json-escape`, `longer-length-taken` |
 | `SPN-5`, `SPN-8`, `CNF-75` witness script, finalized inputs and the derivation fields of an output | `policy-btc::{rev5,psbt}` | `rev5` tests; control `uncompressed-derivation-key-taken` |
 
 ## Chain reading

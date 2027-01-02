@@ -127,6 +127,22 @@ RUST_CONTROLS = [
         "rev5::runtime::drills::a_length_in_a_longer_form_is_refused_on_both_routes",
     ),
     (
+        "negative-zero-in-an-artifact",
+        "policy-fed",
+        "policy-fed/src/rev5/artifact.rs",
+        "    exact_numbers(text)?;\n    serde_json::from_str::<Strict>(text)",
+        '    exact_numbers(text)?;\n    let text = &text.replace("-0", " 0");\n    serde_json::from_str::<Strict>(text)',
+        "rev5::artifact::tests::artifact_numbers_and_names_are_strict_at_every_depth",
+    ),
+    (
+        "psbt-with-a-json-escape",
+        "policy-fed",
+        "policy-fed/src/rev5/wire.rs",
+        "    <&str>::deserialize(source).map(str::to_owned)",
+        "    String::deserialize(source)",
+        "rev5::wire::tests::a_request_is_an_object_at_every_level",
+    ),
+    (
         "peer-history-number-is-printed",
         "policy-operator",
         "policy-operator/src/poll.rs",

@@ -770,8 +770,8 @@ mod tests {
             timestamp: 1_752_000_000,
             channel_sig: String::new(),
         };
-        let request = |body| -> [u8; 32] {
-            let request: wire::Request = serde_json::from_value(body).unwrap();
+        let request = |body: serde_json::Value| -> [u8; 32] {
+            let request: wire::Request = serde_json::from_str(&body.to_string()).unwrap();
             request.digest(&[0x11; 32])
         };
         let keys = || {
