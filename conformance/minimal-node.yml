@@ -4,13 +4,29 @@ target: btc-policy-node-rs
 requirements:
   - id: DUR-1
     status: partial
-    limits: the theorems cover one clock advance and the refusal of a Refresh; whole answers are compared over one request sequence, without their time
+    limits: the theorems cover one clock advance and each step on a Refresh; whole answers are compared over one request sequence, without their time
     implementation: lean/PolicyCore/Revision5.lean
     theorems:
       - PolicyProofs.revision5_pre_horizon_silence
       - PolicyProofs.revision5_refresh_refusal_ignores_the_arm
+      - PolicyProofs.revision5_refresh_answers_hide_the_arm
     tests:
       - crates/policy-ffi/src/rev5.rs
+  - id: SPN-45
+    spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
+    status: verified
+    implementation: lean/PolicyCore/Revision5.lean
+    theorems:
+      - PolicyProofs.revision5_refresh_answers_hide_the_arm
+      - PolicyProofs.revision5_a_ruling_blocks_refresh
+    tests:
+      - crates/policy-ffi/src/rev5.rs
+      - crates/policy-node/src/rev5/runtime/drills.rs
+      - tests/regtest/mixed_federation.py
+    controls:
+      - refresh-waits-while-armed
+      - refresh-passes-a-pending-spend
+      - refresh-does-not-see-a-spend-in-its-preflight
   - id: WIR-5
     spec_commit: 124c302aa5dc847542e0275754f43cadce09e6c8
     status: verified

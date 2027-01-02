@@ -114,7 +114,7 @@ def configure_lean(operator, key, out, spec, guardians, *, read_out=None):
     return out / "sealed", json.loads((out / "sealed/manifest.json").read_text())
 
 
-def live_setup(stack, folder, core, inventory, ports, host=None, *, lean=False):
+def live_setup(stack, folder, core, inventory, ports, host=None, *, lean=False, timing=TIMING):
     operator = LEAN / "btc-policy-operator" if lean else RUST / "btc-policy-operator-rs"
     key_path = folder / "coordinator.key"
     public = coordinator_key(operator, key_path)
@@ -133,7 +133,7 @@ def live_setup(stack, folder, core, inventory, ports, host=None, *, lean=False):
     spec = {
         "network": "regtest", "coordinator_auth_pubkey": public, "user_pubkey": point(user).hex(),
         "recovery_pubkeys": [point(key).hex() for key in recovery], "recovery_timelock": RECOVERY_LOCK,
-        "escape_descriptor": escape.descriptor, "hot_allowlist": [hot.descriptor], "policy": kit.POLICY | TIMING,
+        "escape_descriptor": escape.descriptor, "hot_allowlist": [hot.descriptor], "policy": kit.POLICY | timing,
         "read_auth": host is not None,
     }
     read_path = folder / "read-credentials" if host is not None else None
@@ -335,6 +335,93 @@ def other_coordinator(core, inventory):
     return children
 
 
+def refreshes(core, inventory):
+    """`SPN-45`: only a pending Spend holds a Refresh off. A refused Spend that reached its quorum does
+    not, nor does a settled one, and with the Duress PIN every guardian answers as with the Normal one.
+
+    The Duress delay is far longer than these steps take, so that all of them come before the cutoff."""
+    timing = TIMING | {"max_commitment_age_secs": 900, "duress_delay_secs": 900, "hold_secs": 30, "combine_slack_secs": 30,
+                       "refresh_min_interval_secs": 60}
+    with ExitStack() as stack:
+        folder = ROOT / "refreshes"
+        folder.mkdir(mode=0o700)
+        ports = [node.port() for _ in range(5)]
+        vault = live_setup(stack, folder, core, inventory, ports, timing=timing)
+        ports = [ports[g.spawn_index] for g in vault.guardians]
+        rust = [index for index, g in enumerate(vault.guardians) if g.spawn_index in RUST_SPAWN]
+        quorum = rust + [index for index in range(5) if index not in rust][:1]
+        normal, pressed = vault.pins
+        expiry = int(time.time()) + 590
+        coins = [core.fund(vault, amount) for amount in (80_000_000, 81_000_000, 82_000_000, 83_000_000, 84_000_000)]
+        core.mine()
+        # A Refresh counts its coin's age in the chain's own time, which an earlier step may have moved ahead.
+        core("setmocktime", max(int(time.time()), core("getblockchaininfo")["mediantime"]) + 600)
+        try:
+            core.mine(11)
+        finally:
+            core("setmocktime", 0)
+        chain_sync(ports, rust)
+
+        def paid(coin, fee):
+            return journey.psbt(vault, [coin], [node.txout(coin[2] - fee, journey.vault_script(vault))])
+
+        def refresh(coin, name):
+            # A fee over the cap is read after the Spends, so its refusal says that none holds a Refresh
+            # off. Until the Spend's quorum is known to a guardian, its in-flight marker still does.
+            dear, _ = paid(coin, 5_000_000)
+
+            def free(port):
+                reply = journey.sign(port, node.signed(vault, "refresh", primary=dear))["refusal"]
+                assert reply["code"] in ("REFRESH_SUBORDINATED", "REFRESH_FEE_EXCEEDS_CAP"), reply
+                return reply["code"] == "REFRESH_FEE_EXCEEDS_CAP"
+
+            for port in ports:
+                journey.until(lambda: free(port), 60, f"the quorum of {name}")
+            body, txid = paid(coin, 10_000)
+            # These three make a quorum only with both of this implementation's guardians.
+            with suspended(vault.guardians, set(range(5)) - set(quorum)):
+                ids = {journey.accepted(ports[index], node.signed(vault, "refresh", primary=body, expiry=expiry), 0)
+                       ["commitment_id"] for index in quorum}
+                journey.until(lambda: txid in core.pool(), timing["combine_slack_secs"], f"the Refresh after {name}")
+            assert len(ids) == 1, ids
+            core.mine()
+            verify_witness(core, vault, txid, coin, quorum)
+            journey.health(ports, False)
+            journey.log(f"Refresh after {name} accepted and confirmed {txid}")
+
+        def refused(coin, pin):
+            fields, _, _ = journey.pair(vault, coin, kit.POLICY["hot_max_per_tx"] + 1, 4000)
+            for port in ports:
+                journey.refused(port, node.signed(vault, "spend", pin=pin, **fields), "HOT_BUDGET_EXCEEDED")
+
+        refused(coins[0], normal)
+        refresh(coins[0], "a refused Spend, Normal PIN")
+
+        fields, txid, _ = journey.pair(vault, coins[1], 10_000_000, 4000)
+        hold = timing["hold_secs"]
+        reply = journey.accepted(ports[0], node.signed(vault, "spend", pin=normal, expiry=expiry, **fields), hold)
+        journey.until(lambda: pending(ports, [reply["commitment_id"]]), 15, "the Spend on every guardian")
+        body, _ = paid(coins[2], 10_000)
+        for port in ports:
+            journey.refused(port, node.signed(vault, "refresh", primary=body), "REFRESH_SUBORDINATED")
+        journey.until(lambda: txid in core.pool(), hold + 20, "the Hot broadcast")
+        core.mine()
+        journey.until(lambda: pending(ports, []), 30, "the Spend to settle")
+        refresh(coins[2], "a settled Spend, Normal PIN")
+
+        # A settled Hot caps the cutoff until its window closes (`DUR-13`); after that the whole delay runs.
+        time.sleep(max(0, reply["first_seen"] + hold + timing["combine_slack_secs"] + 2 - time.time()))
+        for port in ports:
+            again = node.signed(vault, "spend", pin=pressed, expiry=expiry, **fields)
+            assert journey.accepted(port, again, 0)["commitment_id"] == reply["commitment_id"]
+        refresh(coins[3], "a settled Spend, Duress PIN")
+        refused(coins[4], pressed)
+        refresh(coins[4], "a refused Spend, Duress PIN")
+        children = [guardian.process for guardian in vault.guardians]
+    assert all(child.poll() is not None for child in children)
+    return children
+
+
 def loopback(core, inventory):
     with ExitStack() as stack:
         folder = ROOT / "loopback"
@@ -446,15 +533,17 @@ def routable(core, inventory, *, lean=False):
 
 def run():
     inventory = []
-    loopback_only = os.environ.get("BTC_POLICY_MIXED_ONLY") == "loopback"
+    steps = {
+        "loopback": lambda: loopback(core, inventory), "refreshes": lambda: refreshes(core, inventory),
+        "other": lambda: other_coordinator(core, inventory), "routable": lambda: routable(core, inventory),
+        "routable-other": lambda: routable(core, inventory, lean=True),
+    }
+    wanted = os.environ.get("BTC_POLICY_MIXED_ONLY", " ".join(steps)).split()
     core = Core(ROOT, inventory)
     with core.running():
         children = [core.child]
-        children.extend(loopback(core, inventory))
-        children.extend(other_coordinator(core, inventory))
-        if not loopback_only:
-            children.extend(routable(core, inventory))
-            children.extend(routable(core, inventory, lean=True))
+        for name in wanted:
+            children.extend(steps[name]())
     assert all(child.poll() is not None for child in children)
     journey.log(f"All {len(children) - 1} guardians and bitcoind reaped")
 

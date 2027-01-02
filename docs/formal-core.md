@@ -22,6 +22,9 @@ The `revision5_*` theorems cover:
 
 - the observation returned by a policy clock advance before the cutoff `T`,
   whatever `T` either node holds, and that no refusal of a Refresh reads the arm;
+- that before `T` an armed node gives a Refresh the verdict, the release and the published
+  state that its ordinary twin gives, and that both keep the same state except the arm, its
+  cutoff and the Duress bits;
 - Refresh subordination under either PIN, and by a Spend that is still being evaluated: its
   in-flight marker is held from the end of its first step until its own second step or the
   end of its worker, over any other run of steps, and no longer. That the guardian reports

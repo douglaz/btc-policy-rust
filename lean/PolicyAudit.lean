@@ -33,7 +33,6 @@ private def requiredTheorems : List Name :=
   , ``BtcCodec.parseCompactSize_encodeCompactSize
   , ``PolicyProofs.revision5_lockdown_irreversible
   , ``PolicyProofs.revision5_pre_horizon_silence
-  , ``PolicyProofs.revision5_open_intent_covers_refresh
   , ``PolicyProofs.revision5_armed_blocks_hot
   , ``PolicyProofs.revision5_escape_requires_lockdown
   , ``PolicyProofs.revision5_settled_blocks_hot
@@ -59,6 +58,7 @@ private def requiredTheorems : List Name :=
   , ``PolicyProofs.revision5_a_corrected_clock_is_followed
   , ``PolicyProofs.revision5_pruned_nonce_stays_expired
   , ``PolicyProofs.revision5_refresh_refusal_ignores_the_arm
+  , ``PolicyProofs.revision5_refresh_answers_hide_the_arm
   , ``PolicyProofs.revision5_ratchet_outlives_a_corrected_clock
   , ``PolicyProofs.revision5_channel_clock_is_its_own
   , ``PolicyProofs.revision5_no_escape_before_its_window

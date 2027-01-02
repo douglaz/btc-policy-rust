@@ -129,17 +129,16 @@ theorem revision5_channel_clock_is_its_own (s : State) (input : Command) (wall w
 theorem revision5_refresh_refusal_ignores_the_arm (s : State) (input : Command) (armed : Bool) :
     { s with armed }.ruleRefresh input = s.ruleRefresh input := rfl
 
-theorem revision5_open_intent_covers_refresh (s : State) (c : Candidate)
-    (resident : c ∈ s.candidates) (spend : c.refresh = false) (opened : c.opened = true)
-    (before : s.wall < c.firstSeen + s.config.duressDelay) : s.refreshBlocked = true := by
-  have covered : s.candidates.any (fun row =>
-      !row.refresh && row.opened && s.wall < row.firstSeen + s.config.duressDelay) = true := by
-    exact List.any_eq_true.mpr ⟨c, resident, by simp [spend, opened, before]⟩
-  simp [State.refreshBlocked, covered]
-
-theorem revision5_armed_blocks_hot (s : State) (c : Candidate) (elapsed : Nat) (armed : s.armed = true) :
-    s.eligible c false elapsed = false := by
-  simp [State.eligible, armed]
+/-- `DUR-11`: an armed guardian releases no Hot spend. Of a Refresh, the due test does not read the arm. -/
+theorem revision5_armed_blocks_hot (s : State) (c : Candidate) (elapsed : Nat) :
+    (s.armed = true → c.refresh = false → s.eligible c false elapsed = false) ∧
+      (c.refresh = true → ∀ armed deadline,
+        { s with armed, deadline }.eligible c false elapsed = s.eligible c false elapsed) := by
+  constructor
+  · intro armed hot
+    simp [State.eligible, armed, hot]
+  · intro refresh armed deadline
+    simp [State.eligible, State.closeRead, State.closesAt, State.refreshBlocked, State.pending, refresh]
 
 theorem revision5_escape_requires_lockdown (s : State) (c : Candidate) (elapsed : Nat)
     (openState : s.locked = false) :
@@ -1587,7 +1586,7 @@ theorem revision5_a_marked_pair_arms_at_every_decision (s : State) (duress : Com
     c.opened = false → c.holders.contains peer = false → t.wall < c.expiry →
       t.config.threshold ≤ c.holders.length + 1 →
       (t.noteHolder c peer).armed = true ∧
-        ∀ row elapsed, (t.noteHolder c peer).eligible row false elapsed = false := by
+        ∀ row elapsed, row.refresh = false → (t.noteHolder c peer).eligible row false elapsed = false := by
   intro t closed fresh early quorum
   have run : ∀ (inputs : List Command) (u : State),
       KeepsIntents u (inputs.foldl (fun state input => (step state input).1) u) := by
@@ -1613,7 +1612,214 @@ theorem revision5_a_marked_pair_arms_at_every_decision (s : State) (duress : Com
     unfold State.noteHolder
     simp only [either_eq, closed, fresh, counted, decide_false, Bool.or_self, Bool.false_eq_true,
       ite_false, List.length_cons, quorum, decide_true, ite_true, marked, Bool.or_true]
-  exact ⟨arms, fun row elapsed => revision5_armed_blocks_hot _ row elapsed arms⟩
+  exact ⟨arms, fun row elapsed => (revision5_armed_blocks_hot _ row elapsed).1 arms⟩
+
+/-- The ordinary twin of a guardian: the same state without the arm, its cutoff and every Duress bit. -/
+def ordinary (s : State) : State :=
+  { s with
+    armed := false
+    deadline := 0
+    candidates := s.candidates.map fun c => { c with own := false, duress := false }
+    consumed := s.consumed.map fun row => { row with intent := { row.intent with duress := false } } }
+
+/-- No cutoff that this state holds has come when its clock reads `now`. -/
+def BeforeCutoff (s : State) (now : Nat) : Prop :=
+  s.armed = true → max s.ratchet (max s.highWater now) < s.deadline
+
+private theorem ordinary_advance (s : State) (now : Nat) (early : BeforeCutoff s now) :
+    (ordinary s).advance now = ordinary (s.advance now) := by
+  have kept : ∀ c : Candidate, (ordinary s).keeps (max s.highWater now) { c with own := false, duress := false } =
+      s.keeps (max s.highWater now) c := by
+    intro c
+    cases armed : s.armed with
+    | false => simp [ordinary, State.keeps, armed]; rfl
+    | true =>
+      have before := early armed
+      have inside : ¬ s.deadline + s.config.slack < max s.highWater now := by omega
+      simp [ordinary, State.keeps, armed, inside]; rfl
+  have shut : (s.armed && decide (s.deadline ≤ max s.ratchet (max s.highWater now))) = false := by
+    cases armed : s.armed <;> simp
+    have := early armed
+    omega
+  have inside : (decide (s.deadline + s.config.slack < max s.highWater now) && s.armed) = false := by
+    cases armed : s.armed <;> simp
+    have := early armed
+    omega
+  have rows : ((ordinary s).advance now).candidates = (ordinary (s.advance now)).candidates := by
+    simp only [State.advance, ordinary, List.filter_map, List.map_map] at kept ⊢
+    simp only [Function.comp_def, kept]
+    refine List.map_congr_left fun c _ => ?_
+    simp only [inside, Bool.false_and, Bool.and_false, Bool.or_false]
+    split <;> rfl
+  have same : ∀ r : Charge, r.refundable now ((ordinary s).advance now).candidates =
+      r.refundable now (s.advance now).candidates := by
+    intro r
+    rw [rows]
+    simp [ordinary, Charge.refundable, Function.comp_def]
+  have charges : ((ordinary s).advance now).charges = (s.advance now).charges :=
+    List.filter_congr fun r _ => congrArg (!·) (same r)
+  have locked : ((ordinary s).advance now).locked = (s.advance now).locked := by
+    show (s.locked || (false && _)) = (s.locked || (s.armed && decide (s.deadline ≤ max s.ratchet (max s.highWater now))))
+    rw [shut, Bool.false_and]
+  calc (ordinary s).advance now
+      = { (ordinary s).advance now with
+          candidates := ((ordinary s).advance now).candidates
+          charges := ((ordinary s).advance now).charges
+          locked := ((ordinary s).advance now).locked } := rfl
+    _ = ordinary (s.advance now) := by rw [rows, charges, locked]; rfl
+
+section
+variable (s : State) (input : Command)
+
+private theorem ordinary_live (now elapsed : Nat) : (ordinary s).consumed.filter (·.live now elapsed) =
+    (s.consumed.filter (·.live now elapsed)).map fun row =>
+      { row with intent := { row.intent with duress := false } } := List.filter_map
+
+@[simp] private theorem ordinary_pending : (ordinary s).pending = s.pending := by
+  simp only [ordinary, State.pending, List.filter_map, List.map_map]
+  rfl
+
+@[simp] private theorem ordinary_observe (code : String) (seen remaining deadline delay : Nat) :
+    (ordinary s).observe code seen remaining deadline delay = s.observe code seen remaining deadline delay := by
+  simp only [State.observe, ordinary_pending]
+  rfl
+
+@[simp] private theorem ordinary_blocked : (ordinary s).refreshBlocked = s.refreshBlocked := by
+  simp only [State.refreshBlocked, ordinary_pending]
+  simp only [ordinary, List.any_map]
+  rfl
+
+@[simp] private theorem ordinary_gate (first : Bool) :
+    (ordinary s).ingressGate input first = s.ingressGate input first := by
+  have live := ordinary_live s s.wall input.elapsed
+  unfold State.ingressGate
+  rw [show (ordinary s).wall = s.wall from rfl, live]
+  simp only [List.any_map, List.length_map]
+  rfl
+
+private theorem ordinary_consume (firstSeen : Nat) :
+    (ordinary s).consume input 0 { firstSeen } = ordinary (s.consume input 0 { firstSeen }) := by
+  have live := ordinary_live s s.wall input.elapsed
+  have spent : (ordinary s).consumed.filter (!·.live s.wall input.elapsed) =
+    (s.consumed.filter (!·.live s.wall input.elapsed)).map fun row =>
+      { row with intent := { row.intent with duress := false } } := List.filter_map
+  unfold State.consume
+  dsimp only
+  rw [show (ordinary s).wall = s.wall from rfl, live, spent, List.foldl_map]
+  rfl
+
+@[simp] private theorem ordinary_rule : (ordinary s).ruleRefresh input = s.ruleRefresh input := by
+  have taken : (ordinary s).taken input = s.taken input := by
+    simp only [ordinary, State.taken, State.removed, List.any_map]
+    rfl
+  have full : (ordinary s).full = s.full := by
+    simp only [ordinary, State.full, List.countP_map]
+    rfl
+  simp only [State.ruleRefresh, ordinary_blocked, taken, full]
+  rfl
+
+private theorem together (u v : State) (same : u = ordinary v) (code : String)
+    (seen remaining deadline delay : Nat) (relay : Bool) :
+    (u, { u.observe code seen remaining deadline delay with relay }) =
+      (ordinary v, { v.observe code seen remaining deadline delay with relay }) := by
+  rw [same, ordinary_observe]
+
+private theorem ordinary_remember (gate : Gate) (row : Consumed) (refresh : input.refresh = true)
+    (plain : row.intent.duress = false) (early : s.armed = true → s.latest < s.deadline) :
+    (ordinary s).remember input gate row =
+      (ordinary (s.remember input gate row).1, (s.remember input gate row).2) := by
+  have finish : ∀ id escape, (ordinary s).finish input.nonce id escape =
+      ordinary (s.finish input.nonce id escape) := by
+    intro id escape
+    simp only [State.finish, ordinary, List.map_map]
+    congr 1
+    refine List.map_congr_left fun row _ => ?_
+    simp only [Function.comp_def]
+    split <;> rfl
+  have record : ∀ t : State, (ordinary t).record input gate = ordinary (t.record input gate) := by
+    intro t; rfl
+  have shut : ∀ t : State, t.armed = s.armed → t.latest = s.latest → t.deadline = s.deadline →
+      (t.armed && decide (t.deadline ≤ t.latest)) = false := by
+    intro t a b c
+    rw [a, b, c]
+    cases armed : s.armed <;> simp
+    exact early armed
+  unfold State.remember
+  dsimp only
+  rw [finish, record]
+  generalize held : (s.finish input.nonce _ _).record input gate = t
+  have quiet := shut t (by rw [← held]; rfl) (by rw [← held]; rfl) (by rw [← held]; rfl)
+  simp only [refresh, Bool.not_true, Bool.and_false, Bool.false_and, Bool.true_or, Bool.and_true]
+  split
+  · simp only [ordinary_observe]
+    congr 2
+  · have open_ : (ordinary t).armed = false := rfl
+    simp only [open_, Bool.false_and, Bool.or_false, quiet, Bool.false_eq_true, ite_false]
+    obtain ⟨_, _, _, ⟨_, _, _, _, _⟩⟩ := row
+    cases plain
+    symm
+    exact (together _ _ rfl _ _ _ _ _ _).symm
+
+end
+/-- `SPN-45`, `DUR-11`: before `T` a guardian answers a Refresh as its ordinary twin does. That holds
+for the verdict, for the release, for what it publishes meanwhile, and for the state that each step
+leaves. -/
+theorem revision5_refresh_answers_hide_the_arm (s : State) (input : Command)
+    (early : BeforeCutoff s input.now)
+    (kind : ((input.kind = "ingress" ∨ input.kind = "admit") ∧ input.refresh = true) ∨
+      input.kind = "tick" ∨ (input.kind = "release" ∧ ∀ c ∈ s.candidates,
+        c.id = input.id ∨ c.escape = input.id → c.refresh = true ∧ c.escape ≠ input.id)) :
+    step (ordinary s) input = (ordinary (step s input).1, (step s input).2) := by
+  have advanced := ordinary_advance s input.now early
+  have held : (s.advance input.now).armed = true →
+      (s.advance input.now).latest < (s.advance input.now).deadline := early
+  unfold step
+  dsimp only
+  rw [advanced]
+  generalize same : s.advance input.now = t at held
+  rcases kind with ⟨ingress | admit, refresh⟩ | tick | ⟨release, rows⟩
+  · simp only [ingress, State.ingress, ordinary_gate, ordinary_blocked, ordinary_observe]
+    rfl
+  · simp only [admit, State.admit, refresh, ite_true, ordinary_gate, ordinary_observe]
+    split
+    · rfl
+    · rw [show (ordinary t).wall = t.wall from rfl, ordinary_consume, ordinary_rule]
+      exact ordinary_remember _ input _ _ refresh rfl held
+  · simp only [tick, ordinary_observe]
+  · have own : ∀ c ∈ t.candidates, c.id = input.id ∨ c.escape = input.id →
+        c.refresh = true ∧ c.escape ≠ input.id := by
+      intro c known named
+      rw [← same] at known
+      simp only [State.advance, List.mem_map, List.mem_filter] at known
+      obtain ⟨old, ⟨resident, _⟩, rfl⟩ := known
+      have := rows old resident
+      split at named <;> split <;> simp_all
+    have answer : ((ordinary t).release input).2 = (t.release input).2 := by
+      have found : (ordinary t).candidates.find? (fun c => c.admitted && (c.id == input.id || c.escape == input.id)) =
+          (t.candidates.find? (fun c => c.admitted && (c.id == input.id || c.escape == input.id))).map fun c =>
+            { c with own := false, duress := false } := List.find?_map
+      unfold State.release
+      simp only [Id.run, found]
+      cases row : t.candidates.find? (fun c => c.admitted && (c.id == input.id || c.escape == input.id)) with
+      | none => simp [pure]
+      | some c =>
+        have named := List.find?_some row
+        simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at named
+        obtain ⟨refresh, other⟩ := own c (List.mem_of_find?_eq_some row) named.2
+        have hot : (c.escape == input.id) = false := by simp [other]
+        have due : (ordinary t).eligible { c with own := false, duress := false } false input.elapsed =
+            t.eligible c false input.elapsed := by
+          simp only [State.eligible, State.closeRead, State.closesAt, ordinary_blocked, refresh]
+          rfl
+        have read : (ordinary t).closeRead { c with own := false, duress := false } false = t.closeRead c false := rfl
+        simp only [Option.map_some, hot, due, read, pure, Bool.false_and, Bool.false_eq_true, ite_false,
+          State.closesAt]
+        rw [show (ordinary t).config = t.config from rfl,
+          show ∀ fee, Candidate.replaces { c with own := false, duress := false } fee = c.replaces fee from fun _ => rfl]
+        simp only [apply_ite Prod.snd, ordinary_observe]
+        rfl
+    simp only [release, revision5_release_leaves_no_trace, answer]
+    split <;> rfl
 
 /-- `SPN-18`: only a right PIN on a guardian that is not locked out gets as far as a ruling, and so as
 far as the backend. -/

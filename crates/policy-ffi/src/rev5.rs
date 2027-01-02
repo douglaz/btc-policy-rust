@@ -1073,6 +1073,42 @@ mod tests {
         }
     }
 
+    /// `SPN-45`, `SPN-38`, `DUR-11`, `CNF-31`: a Refresh waits for a pending Spend and for nothing else.
+    /// The answers are the same under both PINs until `T`, which the quorum sets at 1060 after a refused
+    /// Spend and at 1014 after an accepted one.
+    #[test]
+    fn a_refresh_waits_for_a_pending_spend_and_for_nothing_else() {
+        for pin in [1, 2] {
+            let ends: [(Edit, &str, &[&str], u64); 3] = [
+                (|c| c.hot_charge = 101, "hot_tx", &[], 1060),
+                (|c| (c.hot_charge, c.expiry) = (101, 1006), "hot_tx", &[], 1060),
+                (|_| (), "accepted", &["subordinated", "waiting"], 1014),
+            ];
+            for (edit, answer, held, cutoff) in ends {
+                let engine = engine();
+                let mut first = Command { pin, ..at(1000, of_coin("a")) };
+                edit(&mut first);
+                open(&engine, &at(1000, refresh("due", 5)));
+                assert_eq!(code(&engine, &first), answer);
+                assert_eq!(code(&engine, &relayed(1000, &first)), "decided");
+                // Admit one more Refresh, and release the newest that was accepted.
+                let mut due = "due";
+                let mut ask = |now, id| {
+                    let admitted = code(&engine, &at(now, refresh(id, 5)));
+                    due = if admitted == "accepted" { id } else { due };
+                    [admitted, code(&engine, &release(&format!("id-{due}"), now))]
+                };
+                let passes = ["accepted", "release"];
+                assert_eq!(ask(1007, "b"), if held.is_empty() { &passes } else { held });
+                code(&engine, &plain("settle", "id-a", 1008));
+                assert_eq!(ask(1008, "c"), passes);
+                assert_eq!(ask(cutoff - 1, "d"), passes);
+                let locked = ["lockdown", "waiting"];
+                assert_eq!(ask(cutoff, "e"), if pin == 2 { locked } else { passes });
+            }
+        }
+    }
+
     #[test]
     fn both_pins_get_the_same_answers_until_the_cutoff() {
         let run = |pin| {
@@ -1105,6 +1141,7 @@ mod tests {
                 plain("settle", "id-a", 1033),
                 plain("sent", "id-old", 1033),
                 at(1034, refresh("c", 5)),
+                release("id-c", 1034),
                 other.clone(),
                 relayed(1035, &other),
                 at(1036, of_coin("d")),
@@ -1117,6 +1154,7 @@ mod tests {
         };
         let (normal, duress) = (run(1), run(2));
         assert_eq!(normal[4].code, "closed");
+        assert_eq!([&normal[9].code, &normal[10].code], ["accepted", "release"]);
         assert_eq!(format!("{normal:?}"), format!("{duress:?}"));
     }
 }

@@ -18,8 +18,8 @@ lists the theorems.
     releases both a Hot spend or a Refresh and an Escape. That one coin confirms once
     is Bitcoin's rule and no theorem here.
   - *Silence.* A clock advance before the cutoff gives the same answer armed or
-    unarmed, and the refusal of a Refresh does not read the arm. The answers to
-    whole request sequences under both PINs are tested, not proved.
+    unarmed, and so do the admission and the release of a Refresh. The answers to
+    whole request sequences with Spends under both PINs are tested, not proved.
   - *Lockdown and Escape.* Lockdown is final, an armed guardian releases no Hot spend,
     an Escape needs Lockdown, is released only inside its window and stays due until that
     closes, the row of a selected Escape lives that long, every row leaves by its own

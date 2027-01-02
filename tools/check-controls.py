@@ -111,6 +111,14 @@ RUST_CONTROLS = [
         "rev5::tests::history_excludes_the_live_replay_index_and_its_pruning",
     ),
     (
+        "refresh-passes-a-pending-spend",
+        "policy-ffi",
+        "../lean/PolicyCore/Revision5.lean",
+        "  !s.pending.isEmpty || s.consumed.any",
+        "  s.consumed.any",
+        "rev5::tests::a_refresh_waits_for_a_pending_spend_and_for_nothing_else",
+    ),
+    (
         "longer-length-taken",
         "policy-node",
         "policy-btc/src/psbt.rs",
@@ -2325,10 +2333,18 @@ def main() -> int:
         (
             "refresh-does-not-see-a-spend-in-its-preflight",
             "PolicyCore/Revision5.lean",
-            "  !s.pending.isEmpty || s.consumed.any (·.intent.ruling) ||",
-            "  !s.pending.isEmpty ||",
+            "  !s.pending.isEmpty || s.consumed.any (·.intent.ruling)\n",
+            "  !s.pending.isEmpty\n",
             ["lake", "build", "PolicyProofs"],
             Theorem("revision5_a_ruling_blocks_refresh"),
+        ),
+        (
+            "refresh-waits-while-armed",
+            "PolicyCore/Revision5.lean",
+            "then !s.refreshBlocked else",
+            "then !s.armed && !s.refreshBlocked else",
+            ["lake", "build", "PolicyProofs"],
+            Theorem("revision5_refresh_answers_hide_the_arm"),
         ),
         (
             "expired-marker-pruned",

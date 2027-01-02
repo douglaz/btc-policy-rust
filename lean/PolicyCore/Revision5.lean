@@ -311,12 +311,10 @@ def Candidate.decided (c : Candidate) : Bool :=
 def State.pending (s : State) : List String :=
   (s.candidates.filter fun c => c.admitted && !c.refresh && !c.settled && s.wall ≤ c.expiry).map (·.id)
 
-/-- `SPN-45`: a Refresh waits for every pending spend, for every spend whose in-flight marker is held
-(`SPN-31`), and until any cutoff a duress twin could have. It reads neither the arm nor a PIN
-result. -/
+/-- `SPN-45`: a Refresh waits for every pending spend and for every spend whose in-flight marker is
+held (`SPN-31`), and for nothing else. It reads neither the arm nor `T` nor a PIN result. -/
 def State.refreshBlocked (s : State) : Bool :=
-  !s.pending.isEmpty || s.consumed.any (·.intent.ruling) || s.wall < s.deadline || s.candidates.any (fun c =>
-    !c.refresh && c.opened && s.wall < c.firstSeen + s.config.duressDelay)
+  !s.pending.isEmpty || s.consumed.any (·.intent.ruling)
 
 def State.observe (s : State) (code : String) (seen remaining deadline delay : Nat := 0) : Reply :=
   ⟨code, seen, remaining, deadline, s.locked, s.pending, delay, false⟩
@@ -738,12 +736,13 @@ def State.closesAt (s : State) (c : Candidate) (escape : Bool) : Nat :=
 /-- A settled pair releases no Hot spend and no Refresh again. Its Escape stays due until the window
 closes, so an eviction or a reorganization is answered with another send (`SPN-39`, `DUR-31`).
 Lockdown does not show that this window is open: it latches at the ratchet, and it stays when the
-clock is corrected to before `T` (`DUR-7`, `DUR-20`). -/
+clock is corrected to before `T` (`DUR-7`, `DUR-20`). The arm freezes a Hot spend and no Refresh, which
+only Lockdown ends (`DUR-11`). -/
 def State.eligible (s : State) (c : Candidate) (escape : Bool) (elapsed : Nat) : Bool :=
   c.admitted && c.opened && !s.poisoned && s.closeRead c escape ≤ s.closesAt c escape &&
     if escape then s.locked && c.duress && !c.closed && s.armed && s.deadline ≤ s.wall
-    else !c.settled && !s.locked && !s.armed && c.fireAt ≤ s.wall &&
-      (if c.refresh then !s.refreshBlocked else c.holdAt ≤ elapsed)
+    else !c.settled && !s.locked && c.fireAt ≤ s.wall &&
+      (if c.refresh then !s.refreshBlocked else !s.armed && c.holdAt ≤ elapsed)
 
 /-- `WTC-25` and `SPN-46`: only a Refresh replaces, and only a cheaper Refresh of exactly the same
 coins in the same order. -/
